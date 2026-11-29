@@ -31,13 +31,16 @@ struct V4Layout {
     size_t  rg_bytes = 0;   // one row group
     size_t  mat_bytes = 0;  // one matrix (padded rows included)
     size_t  bytes = 0;      // all matrices
+    bool    row = false;    // ROW layout: ggml's own row-major bytes (the fork kernels' layout, mv_row.inc)
+    size_t  row_bytes = 0;  // ROW: bytes per row
     int64_t nsb() const { return nsb_full + (rem ? 1 : 0); }
     int     words(int64_t sb) const { return sb < nsb_full ? W : W_tail; }
 };
 
 bool v4_supported(ggml_type t);
 V4Layout v4_layout(ggml_type t, int64_t K, int64_t N, int64_t n_mat = 1);   // throws if unsupported
-// src: GGUF data (n_mat * N rows of ggml_row_size(t, K) bytes); dst: L.bytes
+V4Layout row_layout(ggml_type t, int64_t K, int64_t N, int64_t n_mat = 1);  // ROW: the GGUF bytes as they are
+// src: GGUF data (n_mat * N rows of ggml_row_size(t, K) bytes); dst: L.bytes (ROW: a copy)
 void v4_pack(const V4Layout & L, const uint8_t * src, uint8_t * dst);
 void v4_unpack(const V4Layout & L, const uint8_t * src, uint8_t * dst);
 

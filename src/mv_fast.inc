@@ -273,7 +273,7 @@ static __device__ __forceinline__ void fast_blocks_tail(const uint32_t * wv, con
 
 template <ggml_type T, int NT>
 __global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(G9_FAST_WPE))) k_mv_fast(const uint8_t * __restrict__ Wm, const block_q8_1 * __restrict__ y, int64_t ystride,
-        float * __restrict__ out, int64_t ostride, int N, int nsb_full, int rem, int W_tail, size_t rg_bytes) {
+        float * __restrict__ out, int64_t ostride, int N, int nsb_full, int rem, int W_tail, size_t rg_bytes, int64_t pstride) {
     constexpr int BS = QT<T>::bs, G = g_of(BS), W = G * BS / 4, BPQ = QT<T>::qk / QK8_1;
     extern __shared__ float red[];
     __shared__ uint32_t lds[Fast<T>::lds_words > 0 ? Fast<T>::lds_words : 1];
@@ -281,14 +281,15 @@ __global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(G9_FAS
     __syncthreads();
     const int S = blockDim.x / 64;
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x / 64), lane = threadIdx.x % 64;
+    const int wg = blockIdx.y * S + wave, SG = S * gridDim.y;   // split-K over blockIdx.y too (partials)
     const uint8_t * base = Wm + (size_t) blockIdx.x * rg_bytes;
     const CAS int * y0 = (const CAS int *) y;
     float acc[NT];
 #pragma unroll
     for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
-    for (int j = wave; j < nsb_full; j += S)
+    for (int j = wg; j < nsb_full; j += SG)
         fast_blocks<T, NT, 0, G, BS, BPQ, W>(base + (size_t) j * W * 256, lane, y0, ystride, (int64_t) j * G * BPQ, acc, lds);
-    if (rem && wave == nsb_full % S) {
+    if (rem && wg == nsb_full % SG) {
         const int j = nsb_full;
         uint32_t wv[W];
         const uint8_t * sb = base + (size_t) j * W * 256;
@@ -306,7 +307,7 @@ __global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(G9_FAS
         for (int t = 0; t < NT; ++t) {
             float s = 0.0f;
             for (int w = 0; w < S; ++w) s += red[(t * S + w) * 64 + lane];
-            if (row < N) out[t * ostride + row] = s;
+            if (row < N) out[blockIdx.y * pstride + t * ostride + row] = s;
         }
     }
 }

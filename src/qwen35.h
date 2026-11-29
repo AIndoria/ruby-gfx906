@@ -36,7 +36,9 @@ private:
     void layer_attn(int il, const int pos4[4]);
     void layer_ffn(int il);
     void mv(const std::string & name, const float * x, int64_t K, float * out);   // quantise x (if needed) + matvec
-    void mvq(const DevMat & W, float * out);                                       // matvec on the current q8 buffer
+    void mvq(const DevMat & W, float * out);
+    int mv_split(const std::string & name, const float * x, int64_t K, float * out);   // split-K partials; returns their count
+    void norm_q8(const float * add, const float * w);                              // x += add; xn = rms(x) * w (+ q8)                                       // matvec on the current q8 buffer
 
     const GGUFFile & f_;
     QwenConfig c_;
@@ -50,7 +52,9 @@ private:
     std::vector<DevBuf> kv_k_, kv_v_;      // f16 [n_ctx][n_head_kv][head_dim], attention layers
     std::vector<DevBuf> ssm_, conv_;       // fp32 [v_heads][128][128], [conv_dim][kernel-1], recurrent layers
     // scratch
-    DevBuf x_, xn_, q8_, t_, qkv_, z_, beta_, alpha_, co_, g_, b_, go_, gn_, qg_, kk_, vv_, q_, gate_, ao_, fg_, fu_, fh_, logits_, scores_;
+    DevBuf xres_[2];                       // residual stream, ping-pong (the fused add+norm writes the other one)
+    int cur_ = 0;
+    DevBuf xn_, q8_, t_, qkv_, z_, beta_, alpha_, co_, g_, b_, go_, gn_, qg_, kk_, vv_, q_, gate_, ao_, fg_, fu_, fh_, logits_, scores_;
     std::vector<float> hrow_;
     const float * q8_src_ = nullptr;       // what q8_ currently holds (to reuse a quantisation)
 };

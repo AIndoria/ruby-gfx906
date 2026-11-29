@@ -6,6 +6,7 @@
 #include "vecdotq.cuh"
 #include "mv.h"
 #include "device.h"
+#include <cstring>
 
 namespace g9 {
 
@@ -70,16 +71,17 @@ static __device__ __forceinline__ float block_dot(const void * x, const block_q8
 
 template <ggml_type T, int NT>
 __global__ void __launch_bounds__(512) k_mv_q8(const uint8_t * __restrict__ Wm, const block_q8_1 * __restrict__ y, int64_t ystride,
-        float * __restrict__ out, int64_t ostride, int N, int nsb_full, int rem, int W_tail, size_t rg_bytes) {
+        float * __restrict__ out, int64_t ostride, int N, int nsb_full, int rem, int W_tail, size_t rg_bytes, int64_t pstride) {
     constexpr int BS = QT<T>::bs, G = g_of(BS), W = G * BS / 4, BPQ = QT<T>::qk / QK8_1;
     extern __shared__ float red[];
     const int S = blockDim.x / 64;
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x / 64), lane = threadIdx.x % 64;
+    const int wg = blockIdx.y * S + wave, SG = S * gridDim.y;   // split-K over blockIdx.y too (partials)
     const uint8_t * base = Wm + (size_t) blockIdx.x * rg_bytes;
     float acc[NT];
 #pragma unroll
     for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
-    for (int j = wave; j < nsb_full; j += S) {
+    for (int j = wg; j < nsb_full; j += SG) {
         uint32_t wv[W];
         load_sb<W>(base + (size_t) j * W * 256, lane, wv);
 #pragma unroll
@@ -87,7 +89,7 @@ __global__ void __launch_bounds__(512) k_mv_q8(const uint8_t * __restrict__ Wm, 
 #pragma unroll
             for (int t = 0; t < NT; ++t) acc[t] += block_dot<T>((const uint8_t *) wv + b * BS, y + t * ystride + (int64_t) (j * G + b) * BPQ);
     }
-    if (rem && wave == nsb_full % S) {
+    if (rem && wg == nsb_full % SG) {
         const int j = nsb_full;
         uint32_t wv[W];
         const uint8_t * sb = base + (size_t) j * W * 256;
@@ -108,7 +110,7 @@ __global__ void __launch_bounds__(512) k_mv_q8(const uint8_t * __restrict__ Wm, 
         for (int t = 0; t < NT; ++t) {
             float s = 0.0f;
             for (int w = 0; w < S; ++w) s += red[(t * S + w) * 64 + lane];
-            if (row < N) out[t * ostride + row] = s;
+            if (row < N) out[blockIdx.y * pstride + t * ostride + row] = s;
         }
     }
 }
@@ -121,16 +123,17 @@ template <> struct FT<GGML_TYPE_F16>  { static constexpr int E = 64; static __de
 
 template <ggml_type T, int NT>
 __global__ void __launch_bounds__(512) k_mv_f(const uint8_t * __restrict__ Wm, const float * __restrict__ x, int64_t xstride,
-        float * __restrict__ out, int64_t ostride, int N, int nsb_full, int rem, int W_tail, size_t rg_bytes) {
+        float * __restrict__ out, int64_t ostride, int N, int nsb_full, int rem, int W_tail, size_t rg_bytes, int64_t pstride) {
     constexpr int W = 32, E = FT<T>::E;
     extern __shared__ float red[];
     const int S = blockDim.x / 64;
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x / 64), lane = threadIdx.x % 64;
+    const int wg = blockIdx.y * S + wave, SG = S * gridDim.y;   // split-K over blockIdx.y too (partials)
     const uint8_t * base = Wm + (size_t) blockIdx.x * rg_bytes;
     float acc[NT];
 #pragma unroll
     for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
-    for (int j = wave; j < nsb_full; j += S) {
+    for (int j = wg; j < nsb_full; j += SG) {
         uint32_t wv[W];
         load_sb<W>(base + (size_t) j * W * 256, lane, wv);
 #pragma unroll
@@ -140,7 +143,7 @@ __global__ void __launch_bounds__(512) k_mv_f(const uint8_t * __restrict__ Wm, c
             for (int i = 0; i < E; ++i) acc[t] = fmaf(FT<T>::get(wv, i), xt[i], acc[t]);
         }
     }
-    if (rem && wave == nsb_full % S) {
+    if (rem && wg == nsb_full % SG) {
         const int j = nsb_full;
         uint32_t wv[W];
         const uint8_t * sb = base + (size_t) j * W * 256;
@@ -159,7 +162,7 @@ __global__ void __launch_bounds__(512) k_mv_f(const uint8_t * __restrict__ Wm, c
         for (int t = 0; t < NT; ++t) {
             float s = 0.0f;
             for (int w = 0; w < S; ++w) s += red[(t * S + w) * 64 + lane];
-            if (row < N) out[t * ostride + row] = s;
+            if (row < N) out[blockIdx.y * pstride + t * ostride + row] = s;
         }
     }
 }
@@ -189,6 +192,7 @@ void quantize_q8_1(const float * x, void * y, int64_t K, int nt, hipStream_t s) 
 }
 
 #include "mv_fast.inc"
+#include "mv_row.inc"
 
 static bool g_generic = getenv("G9_GENERIC") != nullptr;
 void mv_force_generic(bool on) { g_generic = on; }
@@ -201,19 +205,66 @@ static int waves_for(const V4Layout & L) {
     return (int) S;
 }
 
+static bool row_type(ggml_type t) {
+    switch (t) {
+#define C(T) case T: return RowOk<T>::ok;
+        C(GGML_TYPE_Q4_K) C(GGML_TYPE_Q5_K) C(GGML_TYPE_IQ4_XS) C(GGML_TYPE_Q6_K) C(GGML_TYPE_IQ4_NL) C(GGML_TYPE_Q3_K)
+        C(GGML_TYPE_IQ3_S) C(GGML_TYPE_Q1_0) C(GGML_TYPE_Q2_0) C(GGML_TYPE_IQ2_S) C(GGML_TYPE_IQ3_XXS) C(GGML_TYPE_IQ2_XXS)
+        C(GGML_TYPE_IQ2_XS) C(GGML_TYPE_Q2_K)
+#undef C
+        default: return false;
+    }
+}
+
+bool row_possible(ggml_type t, int64_t K, int64_t n_mat) {
+    return row_type(t) && n_mat == 1 && K % 256 == 0 && K <= 32768;   // the fork's rules (no expert ids yet)
+}
+
+V4Layout pick_layout(ggml_type t, int64_t K, int64_t N, int64_t n_mat) {
+    static const char * env = getenv("G9_LAYOUT");
+    const bool can = row_possible(t, K, n_mat);
+    // the fork's speed is the floor: ROW wherever it applies, except the shapes where v4 measured faster
+    // (g9-mvtest side by side on the 4 Qwen3.8-27B files, 2026-11-29, baseline/20261129-2137/cmp-all.txt). ffn gate/up
+    // (5120 x 17408) stay ROW for IQ4_XS / Q4_K / Q5_K (v4 0-4% ahead alone) so the fused gate+up+SWIGLU kernel runs.
+    bool row = can;
+    if (can && N > 1024) {
+        const bool down = K > N, gu = K == 5120 && N == 17408;
+        switch (t) {
+            case GGML_TYPE_IQ2_S:  row = false; break;                                  // v4 x1.1-1.3
+            case GGML_TYPE_IQ2_XS: row = N == 5120 || N == 12288; break;                // else v4 x1.1-1.2
+            case GGML_TYPE_IQ4_NL: row = false; break;                                  // v4 x1.1-1.3
+            case GGML_TYPE_IQ4_XS: row = N == 12288 || K == 6144 || N > 65536 || gu; break;
+            case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: row = !(down || N == 6144); break;
+            case GGML_TYPE_Q2_K:   row = N <= 65536; break;                             // the tied 248320-row head: v4
+            default: break;
+        }
+    }
+    if (env && !strcmp(env, "v4")) row = false;
+    if (env && !strcmp(env, "row")) row = can;
+    return row ? row_layout(t, K, N, n_mat) : v4_layout(t, K, N, n_mat);
+}
+
+int mv_splits(const DevMat & W) {
+    const V4Layout & L = W.L;
+    if (L.row) return 1;
+    if (L.n_rg >= 30) return 1;                       // enough row groups to fill the card
+    const int S = waves_for(L);
+    return (int) std::max<int64_t>(1, std::min<int64_t>(16, L.nsb() / S));
+}
+
 template <ggml_type T, int NT>
-static void launch_q8(const DevMat & Wd, int64_t m, const void * y, int64_t ys, float * out, int64_t os, hipStream_t s) {
+static void launch_q8(const DevMat & Wd, int64_t m, const void * y, int64_t ys, float * out, int64_t os, int ks, int64_t ps, hipStream_t s) {
     const V4Layout & L = Wd.L;
     const int S = waves_for(L);
     if constexpr (Fast<T>::ok) {
         if (!g_generic) {
-            k_mv_fast<T, NT><<<(unsigned) L.n_rg, 64 * S, NT * S * 64 * sizeof(float), s>>>(Wd.mat(m), (const block_q8_1 *) y, ys, out, os,
-                (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes);
+            k_mv_fast<T, NT><<<dim3((unsigned) L.n_rg, ks), 64 * S, NT * S * 64 * sizeof(float), s>>>(Wd.mat(m), (const block_q8_1 *) y, ys, out, os,
+                (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes, ps);
             return;
         }
     }
-    k_mv_q8<T, NT><<<(unsigned) L.n_rg, 64 * S, NT * S * 64 * sizeof(float), s>>>(Wd.mat(m), (const block_q8_1 *) y, ys, out, os,
-        (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes);
+    k_mv_q8<T, NT><<<dim3((unsigned) L.n_rg, ks), 64 * S, NT * S * 64 * sizeof(float), s>>>(Wd.mat(m), (const block_q8_1 *) y, ys, out, os,
+        (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes, ps);
 }
 
 template <ggml_type T, int NT>
@@ -221,13 +272,42 @@ static void launch_f(const DevMat & Wd, int64_t m, const float * x, int64_t xs, 
     const V4Layout & L = Wd.L;
     const int S = waves_for(L);
     k_mv_f<T, NT><<<(unsigned) L.n_rg, 64 * S, NT * S * 64 * sizeof(float), s>>>(Wd.mat(m), x, xs, out, os,
-        (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes);
+        (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes, 0);
+}
+
+template <int NC>
+static void dispatch_row(const DevMat & W, int64_t m, const void * y, int64_t ys, float * out, int64_t os, hipStream_t s) {
+    const V4Layout & L = W.L;
+    bool ran = false;
+    switch (L.type) {
+#define C(T) case T: ran = row_launch<T, NC>(W.mat(m), (const block_q8_1 *) y, out, (int) L.K, (int) L.N, L.row_bytes, ys, os, s); break;
+        C(GGML_TYPE_Q4_K) C(GGML_TYPE_Q5_K) C(GGML_TYPE_IQ4_XS) C(GGML_TYPE_Q6_K) C(GGML_TYPE_IQ4_NL) C(GGML_TYPE_Q3_K)
+        C(GGML_TYPE_IQ3_S) C(GGML_TYPE_Q1_0) C(GGML_TYPE_Q2_0) C(GGML_TYPE_IQ2_S) C(GGML_TYPE_IQ3_XXS) C(GGML_TYPE_IQ2_XXS)
+        C(GGML_TYPE_IQ2_XS) C(GGML_TYPE_Q2_K)
+#undef C
+        default: break;
+    }
+    if (!ran) throw std::runtime_error(std::string("mv_q8: ROW layout has no kernel for ") + ggml_type_name(L.type));
+}
+
+bool mv_q8_glu(const DevMat & up, const DevMat & gate, const void * y, float * out, hipStream_t s) {
+    static const bool off = getenv("G9_NO_GLU") != nullptr;
+    const V4Layout & L = up.L;
+    if (off || !L.row || !gate.L.row || gate.L.type != L.type || gate.L.K != L.K || gate.L.N != L.N) return false;
+    switch (L.type) {
+#define C(T) case T: return row_launch_glu<T>(up.mat(0), gate.mat(0), (const block_q8_1 *) y, out, (int) L.K, (int) L.N, L.row_bytes, s);
+        C(GGML_TYPE_Q4_K) C(GGML_TYPE_Q5_K) C(GGML_TYPE_IQ4_XS) C(GGML_TYPE_Q6_K) C(GGML_TYPE_IQ4_NL) C(GGML_TYPE_Q3_K)
+        C(GGML_TYPE_IQ3_S) C(GGML_TYPE_Q1_0) C(GGML_TYPE_Q2_0) C(GGML_TYPE_IQ2_S) C(GGML_TYPE_IQ3_XXS) C(GGML_TYPE_IQ2_XXS)
+        C(GGML_TYPE_IQ2_XS) C(GGML_TYPE_Q2_K)
+#undef C
+        default: return false;
+    }
 }
 
 template <int NT>
-static void dispatch_q8(const DevMat & W, int64_t m, const void * y, int64_t ys, float * out, int64_t os, hipStream_t s) {
+static void dispatch_q8(const DevMat & W, int64_t m, const void * y, int64_t ys, float * out, int64_t os, int ks, int64_t ps, hipStream_t s) {
     switch (W.L.type) {
-#define C(T) case T: launch_q8<T, NT>(W, m, y, ys, out, os, s); break;
+#define C(T) case T: launch_q8<T, NT>(W, m, y, ys, out, os, ks, ps, s); break;
         C(GGML_TYPE_Q4_0) C(GGML_TYPE_Q4_1) C(GGML_TYPE_Q5_0) C(GGML_TYPE_Q5_1) C(GGML_TYPE_Q8_0) C(GGML_TYPE_Q1_0) C(GGML_TYPE_Q2_0)
         C(GGML_TYPE_MXFP4) C(GGML_TYPE_NVFP4) C(GGML_TYPE_Q2_K) C(GGML_TYPE_Q3_K) C(GGML_TYPE_Q4_K) C(GGML_TYPE_Q5_K) C(GGML_TYPE_Q6_K)
         C(GGML_TYPE_IQ2_XXS) C(GGML_TYPE_IQ2_XS) C(GGML_TYPE_IQ2_S) C(GGML_TYPE_IQ3_XXS) C(GGML_TYPE_IQ3_S) C(GGML_TYPE_IQ1_S)
@@ -247,14 +327,25 @@ static void dispatch_f(const DevMat & W, int64_t m, const float * x, int64_t xs,
     }
 }
 
-void mv_q8(const DevMat & W, int64_t m, const void * y, int64_t ys, float * out, int64_t os, int nt, hipStream_t s) {
+void mv_q8(const DevMat & W, int64_t m, const void * y, int64_t ys, float * out, int64_t os, int nt, hipStream_t s, int ks, int64_t ps) {
     const block_q8_1 * yb = (const block_q8_1 *) y;
+    if (W.L.row) {   // ks is always 1 here (mv_splits)
+        while (nt > 0) {
+            const int c = nt >= 4 ? 4 : nt;
+            if (c == 4) dispatch_row<4>(W, m, yb, ys, out, os, s);
+            else if (c == 3) dispatch_row<3>(W, m, yb, ys, out, os, s);
+            else if (c == 2) dispatch_row<2>(W, m, yb, ys, out, os, s);
+            else dispatch_row<1>(W, m, yb, ys, out, os, s);
+            yb += c * ys; out += c * os; nt -= c;
+        }
+        return;
+    }
     while (nt > 0) {
         const int c = nt >= 8 ? 8 : nt >= 4 ? 4 : nt >= 2 ? 2 : 1;
-        if (c == 8) dispatch_q8<8>(W, m, yb, ys, out, os, s);
-        else if (c == 4) dispatch_q8<4>(W, m, yb, ys, out, os, s);
-        else if (c == 2) dispatch_q8<2>(W, m, yb, ys, out, os, s);
-        else dispatch_q8<1>(W, m, yb, ys, out, os, s);
+        if (c == 8) dispatch_q8<8>(W, m, yb, ys, out, os, ks, ps, s);
+        else if (c == 4) dispatch_q8<4>(W, m, yb, ys, out, os, ks, ps, s);
+        else if (c == 2) dispatch_q8<2>(W, m, yb, ys, out, os, ks, ps, s);
+        else dispatch_q8<1>(W, m, yb, ys, out, os, ks, ps, s);
         yb += c * ys; out += c * os; nt -= c;
     }
 }

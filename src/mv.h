@@ -23,9 +23,21 @@ void quantize_q8_1(const float * x, void * y, int64_t K, int nt, hipStream_t s);
 // out[t][n] = sum_k W[n][k] * x[t][k] for t < nt; mat = expert index.
 //   quant types: y = q8_1 of x (y_stride = blocks per token); float types: x fp32 (x_stride = floats per token)
 // out_stride: floats between tokens' outputs.
-void mv_q8(const DevMat & W, int64_t mat, const void * y, int64_t y_stride_blocks, float * out, int64_t out_stride, int nt, hipStream_t s);
+// ks > 1: split K over ks blocks per row group; out gets ks partial results, ps floats apart (sum them in fixed order)
+void mv_q8(const DevMat & W, int64_t mat, const void * y, int64_t y_stride_blocks, float * out, int64_t out_stride, int nt, hipStream_t s,
+           int ks = 1, int64_t ps = 0);
 void mv_f32(const DevMat & W, int64_t mat, const float * x, int64_t x_stride, float * out, int64_t out_stride, int nt, hipStream_t s);
 
+// The layout a matrix is uploaded in: ROW (the fork's kernel, mv_row.inc) or v4. G9_LAYOUT=v4|row overrides; the
+// default per type and shape comes from g9-mvtest side-by-side numbers (the faster one).
+V4Layout pick_layout(ggml_type t, int64_t K, int64_t N, int64_t n_mat);
+bool row_possible(ggml_type t, int64_t K, int64_t n_mat);   // the fork kernel takes this matrix
+
+// out[n] = (up . x)[n] * silu((gate . x)[n]), one token, the fork's fused kernel. false (nothing run) unless both are ROW
+// and of one type and shape. G9_NO_GLU=1 turns it off.
+bool mv_q8_glu(const DevMat & up, const DevMat & gate, const void * y, float * out, hipStream_t s);
+
+int mv_splits(const DevMat & W);   // a good ks for mv_q8 (1 unless the matrix has few row groups)
 void mv_force_generic(bool on);   // A/B: the vecdotq baseline for every type (also G9_GENERIC=1)
 
 } // namespace g9

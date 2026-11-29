@@ -46,7 +46,18 @@ V4Layout v4_layout(ggml_type t, int64_t K, int64_t N, int64_t n_mat) {
     return L;
 }
 
+V4Layout row_layout(ggml_type t, int64_t K, int64_t N, int64_t n_mat) {
+    V4Layout L = v4_layout(t, K, N, n_mat);   // keeps the block fields (n_rg etc.) for callers that size by them
+    L.row = true;
+    L.row_bytes = (size_t) (K / L.blck) * L.bs;
+    L.rg_bytes = 0;
+    L.mat_bytes = L.row_bytes * N;
+    L.bytes = L.mat_bytes * n_mat;
+    return L;
+}
+
 void v4_pack(const V4Layout & L, const uint8_t * src, uint8_t * dst) {
+    if (L.row) { memcpy(dst, src, L.bytes); return; }
     const size_t rb = (size_t) (L.K / L.blck) * L.bs;   // ggml_row_size
     memset(dst, 0, L.bytes);
     #pragma omp parallel for collapse(2) schedule(static)
@@ -64,6 +75,7 @@ void v4_pack(const V4Layout & L, const uint8_t * src, uint8_t * dst) {
 }
 
 void v4_unpack(const V4Layout & L, const uint8_t * src, uint8_t * dst) {
+    if (L.row) { memcpy(dst, src, L.bytes); return; }
     const size_t rb = (size_t) (L.K / L.blck) * L.bs;
     #pragma omp parallel for collapse(2) schedule(static)
     for (int64_t m = 0; m < L.n_mat; ++m) {

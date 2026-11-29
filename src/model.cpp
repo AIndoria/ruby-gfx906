@@ -18,7 +18,7 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
         if (skip(t)) continue;
         Item it{&t, is_mat(t), {}, 0, 0};
         if (it.mat) {
-            it.L = v4_layout(t.type, t.ne[0], t.ne[1], t.ne[2] * t.ne[3]);
+            it.L = pick_layout(t.type, t.ne[0], t.ne[1], t.ne[2] * t.ne[3]);
             it.bytes = it.L.bytes;
         } else {
             it.bytes = (size_t) t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3] * 4;
