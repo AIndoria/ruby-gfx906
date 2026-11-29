@@ -1,0 +1,62 @@
+// Text side, all from vendored llama.cpp (CPU): vocabulary/tokenizer, Jinja chat templates, sampler chain.
+// The vocab is loaded with vocab_only (no weights); our engine never uses llama.cpp's compute graph.
+#pragma once
+#include <memory>
+#include <string>
+#include <vector>
+#include <cstdint>
+
+struct llama_model;
+struct llama_vocab;
+struct llama_sampler;
+struct common_chat_templates;
+struct common_chat_templates_deleter;
+
+namespace g9 {
+
+struct ChatMsg {
+    std::string role, content;
+};
+
+struct SamplerParams {
+    float temp = 0.6f;       // <= 0: greedy
+    int top_k = 20;
+    float top_p = 0.95f;
+    float min_p = 0.0f;
+    uint32_t seed = 0xFFFFFFFF;   // LLAMA_DEFAULT_SEED: random
+};
+
+class Text {
+public:
+    explicit Text(const std::string & gguf_path);
+    ~Text();
+
+    std::vector<int32_t> tokenize(const std::string & s, bool add_special, bool parse_special) const;
+    std::string piece(int32_t tok, bool special = false) const;
+    bool is_eog(int32_t tok) const;
+    int n_vocab() const;
+
+    // render with the model's template; template text may hold special tokens, user content may not.
+    // Returns tokens (BOS per the GGUF's add_bos).
+    std::vector<int32_t> chat_tokens(const std::vector<ChatMsg> & msgs, bool add_generation_prompt, bool enable_thinking,
+                                     std::string * rendered = nullptr) const;
+
+private:
+    llama_model * model_ = nullptr;
+    const llama_vocab * vocab_ = nullptr;
+    common_chat_templates * tmpl_ = nullptr;
+};
+
+class Sampler {
+public:
+    Sampler(const SamplerParams & p, int n_vocab);
+    ~Sampler();
+    int32_t sample(const float * logits);   // host logits, n_vocab
+    void accept(int32_t tok);
+private:
+    llama_sampler * chain_ = nullptr;
+    std::vector<uint8_t> cand_;              // llama_token_data[n_vocab]
+    int n_vocab_;
+};
+
+} // namespace g9

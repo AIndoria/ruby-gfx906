@@ -95,18 +95,36 @@ int main(int argc, char ** argv) {
             }
         }
         const double nq = eq / std::max(sq, 1e-30), nf = ef / std::max(sf, 1e-30);
-        // timing (weights are warm in L2 only when small)
-        const int reps = 50;
-        G9_CK(hipEventRecord(e0, st));
-        for (int i = 0; i < reps; ++i) run();
-        G9_CK(hipEventRecord(e1, st));
-        G9_CK(hipEventSynchronize(e1));
-        float ms; G9_CK(hipEventElapsedTime(&ms, e0, e1));
-        const double us = ms * 1e3 / reps, gbs = (double) (rb * N) / (us * 1e-6) / 1e9;
-        const bool ok = nq < 1e-6 && nf < 5e-4;   // IQ1_S/IQ2/IQ3_XXS: vecdotq rounds scales in integers (llama.cpp GPU math), ~1e-7
+        // timing (weights are warm in L2 only when small); the generic baseline for comparison, and bit-identity
+        auto timeit = [&]() {   // warm-up, then the best of 5 trials of 20 (clocks ramp; other work on the card)
+            const int reps = 20;
+            for (int i = 0; i < 10; ++i) run();
+            double best = 1e30;
+            for (int trial = 0; trial < 5; ++trial) {
+                G9_CK(hipEventRecord(e0, st));
+                for (int i = 0; i < reps; ++i) run();
+                G9_CK(hipEventRecord(e1, st));
+                G9_CK(hipEventSynchronize(e1));
+                float ms; G9_CK(hipEventElapsedTime(&ms, e0, e1));
+                best = std::min(best, ms * 1e3 / reps);
+            }
+            return best;
+        };
+        const double us = timeit(), gbs = (double) (rb * N) / (us * 1e-6) / 1e9;
+        mv_force_generic(true);
+        run();
+        G9_CK(hipStreamSynchronize(st));
+        std::vector<float> outg((size_t) NT * N);
+        G9_CK(hipMemcpy(outg.data(), dout.p, outg.size() * 4, hipMemcpyDeviceToHost));
+        const double usg = timeit();
+        mv_force_generic(false);
+        int64_t diff = 0;
+        for (size_t i = 0; i < out.size(); ++i) diff += memcmp(&out[i], &outg[i], 4) != 0;
+        const bool ok = nq < 1e-6 && nf < 5e-4 && diff == 0;   // IQ1_S/IQ2/IQ3_XXS: vecdotq rounds scales in integers (llama.cpp GPU math), ~1e-7
         bad += !ok; ++n;
         char shape[64]; snprintf(shape, sizeof shape, "%lldx%lld%s", (long long) K, (long long) N, nmat > 1 ? "xE" : "");
-        printf("%-40s %-8s %14s %10.2e %10.2e %8.1f %8.1f %s\n", t.name.c_str(), type_name(t.type), shape, nq, nf, us, gbs, ok ? "" : "<-- FAIL");
+        printf("%-40s %-8s %14s %10.2e %10.2e %8.1f %8.1f  generic %7.1f GB/s  %s%s\n", t.name.c_str(), type_name(t.type), shape, nq, nf, us, gbs,
+               (double) (rb * N) / (usg * 1e-6) / 1e9, diff ? "NOT BIT-IDENTICAL " : "", ok ? "" : "<-- FAIL");
         fflush(stdout);
     }
     printf("MVTEST %s (%d tensors, %d failed)\n", bad ? "FAIL" : "PASS", n, bad);

@@ -45,8 +45,14 @@ target_include_directories(g9core PUBLIC src ${LCPP}/ggml/include ${LCPP}/includ
 target_include_directories(g9core PRIVATE ${LCPP}/ggml/src ${LCPP}/ggml/src/ggml-cuda)
 target_compile_definitions(g9core PRIVATE $<$<COMPILE_LANGUAGE:HIP>:GGML_USE_HIP>)
 target_compile_options(g9core PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unused-result -Wno-unused-function -Wno-pass-failed>)
+# no fma contraction in the matvecs: fast and generic kernels must give bit-identical results
+set_source_files_properties(src/mv.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 find_package(hip REQUIRED)
 target_link_libraries(g9core PUBLIC ggml-base ggml llama hip::host OpenMP::OpenMP_CXX)
+
+# text side (tokenizer, templates, sampler) needs llama-common
+add_library(g9text STATIC src/text.cpp)
+target_link_libraries(g9text PUBLIC g9core llama-common)
 
 function(g9_tool name)
     if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tools/${name}.cpp)
@@ -60,4 +66,4 @@ g9_tool(g9-info)
 g9_tool(g9-repack-test)
 g9_tool(g9-mvtest)
 g9_tool(g9-kld llama-common)
-g9_tool(g9-gen llama-common)
+g9_tool(g9-gen g9text)

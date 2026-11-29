@@ -1,0 +1,83 @@
+#include "text.h"
+#include "llama.h"
+#include "common.h"
+#include "chat.h"
+#include <stdexcept>
+
+namespace g9 {
+
+Text::Text(const std::string & path) {
+    static bool inited = false;
+    if (!inited) { llama_backend_init(); llama_log_set([](ggml_log_level l, const char * t, void *) { if (l >= GGML_LOG_LEVEL_WARN) fputs(t, stderr); }, nullptr); inited = true; }
+    llama_model_params mp = llama_model_default_params();
+    mp.vocab_only = true;
+    model_ = llama_model_load_from_file(path.c_str(), mp);
+    if (!model_) throw std::runtime_error("Text: could not load vocab from " + path);
+    vocab_ = llama_model_get_vocab(model_);
+    tmpl_ = common_chat_templates_init(model_, "").release();
+}
+
+Text::~Text() {
+    if (tmpl_) common_chat_templates_deleter()(tmpl_);
+    if (model_) llama_model_free(model_);
+}
+
+std::vector<int32_t> Text::tokenize(const std::string & s, bool add_special, bool parse_special) const {
+    return common_tokenize(vocab_, s, add_special, parse_special);
+}
+
+std::string Text::piece(int32_t tok, bool special) const { return common_token_to_piece(vocab_, tok, special); }
+bool Text::is_eog(int32_t tok) const { return llama_vocab_is_eog(vocab_, tok); }
+int Text::n_vocab() const { return llama_vocab_n_tokens(vocab_); }
+
+std::vector<int32_t> Text::chat_tokens(const std::vector<ChatMsg> & msgs, bool add_gen, bool thinking, std::string * rendered) const {
+    common_chat_templates_inputs in;
+    for (auto & m : msgs) {
+        common_chat_msg cm;
+        cm.role = m.role;
+        cm.content = m.content;
+        in.messages.push_back(cm);
+    }
+    in.add_generation_prompt = add_gen;
+    in.use_jinja = true;
+    in.enable_thinking = thinking;
+    const common_chat_params p = common_chat_templates_apply(tmpl_, in);
+    if (rendered) *rendered = p.prompt.str();
+    std::vector<int32_t> out;
+    bool first = true;
+    for (auto & part : p.prompt.parts) {
+        // BOS only once, at the start (tokenize adds it when the vocab says so)
+        auto t = common_tokenize(vocab_, part.text, first, !part.is_input);
+        out.insert(out.end(), t.begin(), t.end());
+        first = false;
+    }
+    return out;
+}
+
+Sampler::Sampler(const SamplerParams & p, int n_vocab) : n_vocab_(n_vocab) {
+    chain_ = llama_sampler_chain_init(llama_sampler_chain_default_params());
+    if (p.temp <= 0.f) {
+        llama_sampler_chain_add(chain_, llama_sampler_init_greedy());
+    } else {
+        if (p.top_k > 0) llama_sampler_chain_add(chain_, llama_sampler_init_top_k(p.top_k));
+        if (p.top_p < 1.f) llama_sampler_chain_add(chain_, llama_sampler_init_top_p(p.top_p, 1));
+        if (p.min_p > 0.f) llama_sampler_chain_add(chain_, llama_sampler_init_min_p(p.min_p, 1));
+        llama_sampler_chain_add(chain_, llama_sampler_init_temp(p.temp));
+        llama_sampler_chain_add(chain_, llama_sampler_init_dist(p.seed));
+    }
+    cand_.resize(sizeof(llama_token_data) * n_vocab);
+}
+
+Sampler::~Sampler() { if (chain_) llama_sampler_free(chain_); }
+
+int32_t Sampler::sample(const float * logits) {
+    auto * c = (llama_token_data *) cand_.data();
+    for (int i = 0; i < n_vocab_; ++i) c[i] = {i, logits[i], 0.f};
+    llama_token_data_array a{c, (size_t) n_vocab_, -1, false};
+    llama_sampler_apply(chain_, &a);
+    return a.data[a.selected].id;
+}
+
+void Sampler::accept(int32_t tok) { llama_sampler_accept(chain_, tok); }
+
+} // namespace g9

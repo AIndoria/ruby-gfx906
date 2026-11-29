@@ -69,7 +69,7 @@ static __device__ __forceinline__ float block_dot(const void * x, const block_q8
 }
 
 template <ggml_type T, int NT>
-__global__ void __launch_bounds__(1024) k_mv_q8(const uint8_t * __restrict__ Wm, const block_q8_1 * __restrict__ y, int64_t ystride,
+__global__ void __launch_bounds__(512) k_mv_q8(const uint8_t * __restrict__ Wm, const block_q8_1 * __restrict__ y, int64_t ystride,
         float * __restrict__ out, int64_t ostride, int N, int nsb_full, int rem, int W_tail, size_t rg_bytes) {
     constexpr int BS = QT<T>::bs, G = g_of(BS), W = G * BS / 4, BPQ = QT<T>::qk / QK8_1;
     extern __shared__ float red[];
@@ -120,7 +120,7 @@ template <> struct FT<GGML_TYPE_F16>  { static constexpr int E = 64; static __de
     __half_raw h; h.x = (uint16_t) (i & 1 ? w[i / 2] >> 16 : w[i / 2] & 0xFFFFu); return __half2float(__half(h)); } };
 
 template <ggml_type T, int NT>
-__global__ void __launch_bounds__(1024) k_mv_f(const uint8_t * __restrict__ Wm, const float * __restrict__ x, int64_t xstride,
+__global__ void __launch_bounds__(512) k_mv_f(const uint8_t * __restrict__ Wm, const float * __restrict__ x, int64_t xstride,
         float * __restrict__ out, int64_t ostride, int N, int nsb_full, int rem, int W_tail, size_t rg_bytes) {
     constexpr int W = 32, E = FT<T>::E;
     extern __shared__ float red[];
@@ -188,9 +188,15 @@ void quantize_q8_1(const float * x, void * y, int64_t K, int nt, hipStream_t s) 
     k_quantize_q8_1<<<(unsigned) ((n + 255) / 256), 256, 0, s>>>(x, (block_q8_1 *) y, K, n);
 }
 
+#include "mv_fast.inc"
+
+static bool g_generic = getenv("G9_GENERIC") != nullptr;
+void mv_force_generic(bool on) { g_generic = on; }
+
 static int waves_for(const V4Layout & L) {
-    const int64_t want = (480 + L.n_rg - 1) / L.n_rg;
-    int64_t S = std::min<int64_t>(16, std::max<int64_t>(1, want));
+    static const int64_t target = getenv("G9_WAVES") ? atoi(getenv("G9_WAVES")) : 960;   // total waves per matvec
+    const int64_t want = (target + L.n_rg - 1) / L.n_rg;
+    int64_t S = std::min<int64_t>(8, std::max<int64_t>(1, want));
     S = std::min<int64_t>(S, std::max<int64_t>(1, L.nsb()));
     return (int) S;
 }
@@ -199,6 +205,13 @@ template <ggml_type T, int NT>
 static void launch_q8(const DevMat & Wd, int64_t m, const void * y, int64_t ys, float * out, int64_t os, hipStream_t s) {
     const V4Layout & L = Wd.L;
     const int S = waves_for(L);
+    if constexpr (Fast<T>::ok) {
+        if (!g_generic) {
+            k_mv_fast<T, NT><<<(unsigned) L.n_rg, 64 * S, NT * S * 64 * sizeof(float), s>>>(Wd.mat(m), (const block_q8_1 *) y, ys, out, os,
+                (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes);
+            return;
+        }
+    }
     k_mv_q8<T, NT><<<(unsigned) L.n_rg, 64 * S, NT * S * 64 * sizeof(float), s>>>(Wd.mat(m), (const block_q8_1 *) y, ys, out, os,
         (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes);
 }

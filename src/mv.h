@@ -26,4 +26,6 @@ void quantize_q8_1(const float * x, void * y, int64_t K, int nt, hipStream_t s);
 void mv_q8(const DevMat & W, int64_t mat, const void * y, int64_t y_stride_blocks, float * out, int64_t out_stride, int nt, hipStream_t s);
 void mv_f32(const DevMat & W, int64_t mat, const float * x, int64_t x_stride, float * out, int64_t out_stride, int nt, hipStream_t s);
 
+void mv_force_generic(bool on);   // A/B: the vecdotq baseline for every type (also G9_GENERIC=1)
+
 } // namespace g9
