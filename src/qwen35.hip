@@ -170,6 +170,142 @@ __global__ void k_gated_norm(const float * __restrict__ x, const float * __restr
     y[o] = (scale * v * w[threadIdx.x]) * (zz / (1.0f + expf(-zz)));
 }
 
+
+// The whole GDN mixer after the qkv / z matvecs, one block (512 threads) per v head h (replaces the alpha / beta
+// matvecs, conv, l2norm, gates, step, gated norm and the q8 of ssm_out's input: 8 launches -> 1):
+//  1. alpha_h, beta_h: q8_0 rows (ROW layout, 34-byte blocks) . q8_1 xn, vec_dot_q8_0_q8_1 math, fixed-order sums;
+//     g = softplus(alpha + dt) * a, b = sigmoid(beta) (k_gdn_gates formulas)
+//  2. conv + silu of the head's q / k (k head hk = h % Hk) and v channels; state ping-pong (read sin, write sout) so
+//     blocks sharing hk never race; q / k state is written by the block with h < Hk
+//  3. l2norm q, k (k_l2norm formula); 4. the step (k_gdn_step math and lane order); 5. rms norm * w * silu(z)
+//     (k_gated_norm), written fp32 and q8_1 (ggml quantize math)
+template <int SV>
+__global__ void __launch_bounds__(512) k_gdn_head(const block_q8_1 * __restrict__ xq, const uint8_t * __restrict__ wa,
+        const uint8_t * __restrict__ wb, int nbE, int64_t rowb, const float * __restrict__ dt, const float * __restrict__ sa,
+        const float * __restrict__ qkv, const float * __restrict__ sin, float * __restrict__ sout, const float * __restrict__ cw,
+        int KC, int key_dim, float * __restrict__ S, const float * __restrict__ z, const float * __restrict__ nw,
+        float * __restrict__ y, block_q8_1 * __restrict__ yq, int Hk, float eps, float scale) {
+    __shared__ float sq[SV], sk[SV], sv[SV], so[SV], red[16], gb[2];
+    const int t = threadIdx.x, h = blockIdx.x, hk = h % Hk, wv = t / 64;
+    // 1. alpha (threads 0..255), beta (threads 256..511)
+    {
+        const int i = t & 255;
+        float p = 0.0f;
+        if (i < nbE) {
+            const uint8_t * w = (t < 256 ? wa : wb) + (int64_t) h * rowb + (int64_t) i * 34;
+            __half_raw hr; hr.x = *(const uint16_t *) w;
+            const float d8_0 = __half2float(__half(hr));
+            int sumi = 0;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) sumi = __builtin_amdgcn_sdot4(*(const int *) (w + 2 + 4 * k), *(const int *) (xq[i].qs + 4 * k), sumi, false);
+            p = d8_0 * __low2float(xq[i].ds) * (float) sumi;
+        }
+#pragma unroll
+        for (int o = 32; o > 0; o >>= 1) p += __shfl_xor(p, o, 64);
+        if ((t & 63) == 0) red[wv] = p;
+        __syncthreads();
+        if (t == 0 || t == 256) {
+            float s = 0.0f;
+            for (int w = t / 64; w < t / 64 + 4; ++w) s += red[w];
+            if (t == 0) { const float x = s + dt[h]; const float sp = x > 20.0f ? x : log1pf(expf(x)); gb[0] = sp * sa[h]; }
+            else gb[1] = 1.0f / (1.0f + expf(-s));
+        }
+    }
+    // 2. conv + silu
+    if (t < 3 * SV) {
+        const int part = t / SV, j = t % SV;
+        const int ch = part == 0 ? hk * SV + j : part == 1 ? key_dim + hk * SV + j : 2 * key_dim + h * SV + j;
+        float win[8];
+        for (int i = 0; i < KC - 1; ++i) win[i] = sin[ch * (KC - 1) + i];
+        win[KC - 1] = qkv[ch];
+        float s = 0.0f;
+        for (int i = 0; i < KC; ++i) s += win[i] * cw[ch * KC + i];
+        const float o = s / (1.0f + expf(-s));
+        if (part == 0) sq[j] = o; else if (part == 1) sk[j] = o; else sv[j] = o;
+        if (part == 2 || h < Hk)
+            for (int i = 0; i < KC - 1; ++i) sout[ch * (KC - 1) + i] = win[i + 1];
+    }
+    __syncthreads();
+    // 3. l2norm q (waves 0-1), k (waves 2-3)
+    {
+        float v = 0.0f;
+        if (t < 2 * SV) v = t < SV ? sq[t] : sk[t - SV];
+        float s = v * v;
+#pragma unroll
+        for (int o = 32; o > 0; o >>= 1) s += __shfl_xor(s, o, 64);
+        if ((t & 63) == 0) red[wv] = s;
+        __syncthreads();
+        float r = 0.0f;
+        if (t < 2 * SV) {
+            const int b0 = t < SV ? 0 : SV / 64;
+            float ss = 0.0f;
+            for (int i = 0; i < SV / 64; ++i) ss += red[b0 + i];
+            const float sc = rsqrtf(ss / SV + eps / SV);
+            r = (v * sc) * (1.0f / sqrtf((float) SV));
+        }
+        __syncthreads();
+        if (t < SV) sq[t] = r; else if (t < 2 * SV) sk[t - SV] = r;
+    }
+    __syncthreads();
+    // 4. the step: 16 lanes a column, 32 columns a pass
+    {
+        constexpr int LPC = 16, RPL = SV / LPC;
+        const float eg = expf(gb[0]), be = gb[1];
+        const int lc = t % LPC;
+        for (int c0 = 0; c0 < SV; c0 += 512 / LPC) {
+            const int col = c0 + t / LPC;
+            float * row = S + ((int64_t) h * SV + col) * SV;
+            float m[RPL];
+            float kv = 0.0f;
+#pragma unroll
+            for (int r = 0; r < RPL; ++r) m[r] = row[r * LPC + lc];
+#pragma unroll
+            for (int r = 0; r < RPL; ++r) kv += m[r] * sk[r * LPC + lc];
+#pragma unroll
+            for (int o = LPC / 2; o > 0; o >>= 1) kv += __shfl_xor(kv, o, 64);
+            const float delta = (sv[col] - eg * kv) * be;
+            float at = 0.0f;
+#pragma unroll
+            for (int r = 0; r < RPL; ++r) { m[r] = eg * m[r] + sk[r * LPC + lc] * delta; at += m[r] * sq[r * LPC + lc]; }
+#pragma unroll
+            for (int o = LPC / 2; o > 0; o >>= 1) at += __shfl_xor(at, o, 64);
+            if (lc == 0) so[col] = at * scale;
+#pragma unroll
+            for (int r = 0; r < RPL; ++r) row[r * LPC + lc] = m[r];
+        }
+    }
+    __syncthreads();
+    // 5. gated rms norm + q8_1
+    {
+        const float v = t < SV ? so[t] : 0.0f;
+        float s = v * v;
+#pragma unroll
+        for (int o = 32; o > 0; o >>= 1) s += __shfl_xor(s, o, 64);
+        if ((t & 63) == 0) red[wv] = s;
+        __syncthreads();
+        if (t < SV) {
+            float ss = 0.0f;
+            for (int i = 0; i < SV / 64; ++i) ss += red[i];
+            const float sc = rsqrtf(ss / SV + eps);
+            const float zz = z[h * SV + t];
+            const float yi = (sc * v * nw[t]) * (zz / (1.0f + expf(-zz)));
+            const int i = h * SV + t;
+            y[i] = yi;
+            float amax = fabsf(yi);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+            const float d = amax / 127.0f;
+            const int8_t q = amax == 0.0f ? 0 : roundf(yi / d);
+            int sum = q;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 32);
+            block_q8_1 * bq = yq + i / 32;
+            bq->qs[i % 32] = q;
+            if (i % 32 == 0) bq->ds = make_half2(d, d * sum);
+        }
+    }
+}
+
 struct RopeP { float theta_scale; int n_dims; int sec[4]; };
 
 // q: per-head rms norm, imrope; k: per-head rms norm, imrope, -> f16 cache; v -> f16 cache. One block (head_dim) per head.
@@ -275,6 +411,7 @@ static std::string L(int il, const char * n) { return "blk." + std::to_string(il
 
 Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) : f_(f), c_(c), o_(o) {
     G9_CK(hipStreamCreateWithFlags(&st_, hipStreamNonBlocking));
+    fuse_ = getenv("G9_NO_FUSE") == nullptr;
     emb_ = &f.at("token_embd.weight");
     const bool tied = f.find("output.weight") == nullptr;
     const int n_trunk = c.n_layer;
@@ -294,12 +431,13 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) 
             kv_v_[il].alloc((size_t) o.n_ctx * c.n_head_kv * hd * 2);
         } else {
             ssm_[il].alloc((size_t) c.ssm_v_heads * c.ssm_state * c.ssm_state * 4);
-            conv_[il].alloc((size_t) c.conv_dim() * (c.ssm_conv - 1) * 4);
+            conv_[il].alloc((size_t) c.conv_dim() * (c.ssm_conv - 1) * 4 * 2);   // ping-pong halves (k_gdn_head; the old path uses half 0)
         }
     }
     const size_t E = c.n_embd, F = c.n_ff;
     xres_[0].alloc(E * 4); xres_[1].alloc(E * 4); xn_.alloc(E * 4); t_.alloc(E * 4);
     q8_.alloc(q8_bytes(std::max<int64_t>(F, 2 * E)) + 64);
+    q8b_.alloc(q8_bytes(std::max<int64_t>(F, 2 * E)) + 64);
     qkv_.alloc(c.conv_dim() * 4); co_.alloc(c.conv_dim() * 4);
     z_.alloc(c.ssm_inner * 4); go_.alloc(c.ssm_inner * 4); gn_.alloc(std::max(c.ssm_inner, c.n_head * hd) * 4);
     beta_.alloc(16 * c.ssm_v_heads * 4); alpha_.alloc(16 * c.ssm_v_heads * 4);   // up to 16 split-K partials
@@ -325,7 +463,10 @@ void Qwen35::reset() {
 void Qwen35::norm_q8(const float * add, const float * w) {
     const int E = c_.n_embd;
     float * xi = xres_[cur_].as<float>(), * xo = xres_[cur_ ^ 1].as<float>();
-    k_add_norm_q8<256><<<(E + 255) / 256, 256, 0, st_>>>(xi, add, xo, w, xn_.as<float>(), (block_q8_1 *) q8_.p, E, c_.eps);
+    static const int nbs = getenv("G9_NORM_BS") ? atoi(getenv("G9_NORM_BS")) : 1024;
+    if (nbs == 256) k_add_norm_q8<256><<<(E + 255) / 256, 256, 0, st_>>>(xi, add, xo, w, xn_.as<float>(), (block_q8_1 *) q8_.p, E, c_.eps);
+    else if (nbs == 512) k_add_norm_q8<512><<<(E + 511) / 512, 512, 0, st_>>>(xi, add, xo, w, xn_.as<float>(), (block_q8_1 *) q8_.p, E, c_.eps);
+    else k_add_norm_q8<1024><<<(E + 1023) / 1024, 1024, 0, st_>>>(xi, add, xo, w, xn_.as<float>(), (block_q8_1 *) q8_.p, E, c_.eps);
     if (add) cur_ ^= 1;
     q8_src_ = xn_.as<float>();
 }
@@ -357,6 +498,19 @@ void Qwen35::layer_gdn(int il) {
     const int E = c.n_embd, H = c.ssm_v_heads, Hk = c.ssm_k_heads, SV = c.ssm_state;
     mv(L(il, "attn_qkv.weight"), xn_.as<float>(), E, qkv_.as<float>());
     mv(L(il, "attn_gate.weight"), xn_.as<float>(), E, z_.as<float>());
+    const DevMat & Wa = w_.mat(L(il, "ssm_alpha.weight")), & Wb = w_.mat(L(il, "ssm_beta.weight"));
+    if (fuse_ && Wa.L.row && Wb.L.row && Wa.L.type == GGML_TYPE_Q8_0 && Wb.L.type == GGML_TYPE_Q8_0 && SV == 128 && c.ssm_conv <= 8) {
+        const size_t half = (size_t) c.conv_dim() * (c.ssm_conv - 1);
+        float * cs = conv_[il].as<float>();
+        const int p = n_past_ & 1;
+        k_gdn_head<128><<<H, 512, 0, st_>>>((const block_q8_1 *) q8_.p, Wa.mat(0), Wb.mat(0), E / 32, (int64_t) Wa.L.row_bytes,
+            w_.vec(L(il, "ssm_dt.bias")), w_.vec(L(il, "ssm_a")), qkv_.as<float>(), cs + p * half, cs + (p ^ 1) * half,
+            w_.vec(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), ssm_[il].as<float>(), z_.as<float>(),
+            w_.vec(L(il, "ssm_norm.weight")), gn_.as<float>(), (block_q8_1 *) q8b_.p, Hk, c.eps, 1.0f / sqrtf((float) SV));
+        const DevMat & Wo = w_.mat(L(il, "ssm_out.weight"));
+        mv_q8(Wo, 0, q8b_.p, Wo.L.K / QK8, t_.as<float>(), Wo.L.N, 1, st_);
+        return;
+    }
     const int kb = mv_split(L(il, "ssm_beta.weight"), xn_.as<float>(), E, beta_.as<float>());     // tiny N: split K over blocks
     const int ka = mv_split(L(il, "ssm_alpha.weight"), xn_.as<float>(), E, alpha_.as<float>());
     const int C = c.conv_dim();

@@ -226,6 +226,8 @@ V4Layout pick_layout(ggml_type t, int64_t K, int64_t N, int64_t n_mat) {
     // the fork's speed is the floor: ROW wherever it applies, except the shapes where v4 measured faster
     // (g9-mvtest side by side on the 4 Qwen3.8-27B files, 2026-11-29, baseline/20261129-2137/cmp-all.txt). ffn gate/up
     // (5120 x 17408) stay ROW for IQ4_XS / Q4_K / Q5_K (v4 0-4% ahead alone) so the fused gate+up+SWIGLU kernel runs.
+    // q8_0 matrices of <= 64 rows (ssm_alpha / ssm_beta): raw rows for the fused GDN kernel (no matvec takes them)
+    if (t == GGML_TYPE_Q8_0 && N <= 64 && n_mat == 1 && !getenv("G9_NO_FUSE")) return row_layout(t, K, N, n_mat);
     bool row = can;
     if (can && N > 1024) {
         const bool down = K >= 2 * N, gu = K == 5120 && N == 17408;   // down: the ffn_down shape (17408 x 5120)

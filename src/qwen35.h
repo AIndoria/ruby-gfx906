@@ -56,6 +56,8 @@ private:
     int cur_ = 0;
     DevBuf xn_, q8_, t_, qkv_, z_, beta_, alpha_, co_, g_, b_, go_, gn_, qg_, kk_, vv_, q_, gate_, ao_, fg_, fu_, fh_, logits_, scores_;
     std::vector<float> hrow_;
+    DevBuf q8b_;                           // a second q8_1 buffer (fused kernels write it while q8_ is still read)
+    bool fuse_ = true;                     // fused small-op kernels (G9_NO_FUSE=1: the separate kernels, for A/B)
     const float * q8_src_ = nullptr;       // what q8_ currently holds (to reuse a quantisation)
 };
 
