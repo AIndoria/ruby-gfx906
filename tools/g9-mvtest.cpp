@@ -103,7 +103,7 @@ int main(int argc, char ** argv) {
         G9_CK(hipEventSynchronize(e1));
         float ms; G9_CK(hipEventElapsedTime(&ms, e0, e1));
         const double us = ms * 1e3 / reps, gbs = (double) (rb * N) / (us * 1e-6) / 1e9;
-        const bool ok = nq < 1e-8 && nf < 5e-4;
+        const bool ok = nq < 1e-6 && nf < 5e-4;   // IQ1_S/IQ2/IQ3_XXS: vecdotq rounds scales in integers (llama.cpp GPU math), ~1e-7
         bad += !ok; ++n;
         char shape[64]; snprintf(shape, sizeof shape, "%lldx%lld%s", (long long) K, (long long) N, nmat > 1 ? "xE" : "");
         printf("%-40s %-8s %14s %10.2e %10.2e %8.1f %8.1f %s\n", t.name.c_str(), type_name(t.type), shape, nq, nf, us, gbs, ok ? "" : "<-- FAIL");

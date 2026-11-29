@@ -1,0 +1,378 @@
+// Qwen3.8 plain decode graph. Small ops follow ggml-cuda's formulas (rms_norm rsqrtf, softplus log1pf with the
+// 20 threshold, silu x / (1 + exp(-x)), rope powf(theta_scale, i)) so the KLD gate measures our kernels, not formula
+// drift. Order of a layer, from llama.cpp src/models/qwen35.cpp:
+//   x += mixer(rms(x) * attn_norm); x += mlp(rms(x) * post_attention_norm); logits = output(rms(x) * output_norm)
+#include "qwen35.h"
+#include "device.h"
+#include <hip/hip_fp16.h>
+#include <cmath>
+#include <cstring>
+#include <stdexcept>
+
+namespace g9 {
+
+// ---------------------------------------------------------------- kernels
+
+template <int BS>
+static __device__ __forceinline__ float block_sum(float v, float * sh) {
+#pragma unroll
+    for (int o = 32; o > 0; o >>= 1) v += __shfl_xor(v, o, 64);
+    if (BS > 64) {
+        const int w = threadIdx.x / 64, l = threadIdx.x % 64;
+        __syncthreads();
+        if (l == 0) sh[w] = v;
+        __syncthreads();
+        v = 0.0f;
+        for (int i = 0; i < BS / 64; ++i) v += sh[i];
+    }
+    return v;
+}
+
+// y = x * rsqrt(mean(x^2) + eps) * w; one block per row
+template <int BS>
+__global__ void k_rmsnorm(const float * __restrict__ x, const float * __restrict__ w, float * __restrict__ y, int n, float eps,
+                          int64_t xs, int64_t ys) {
+    __shared__ float sh[BS / 64];
+    const float * xr = x + blockIdx.x * xs;
+    float * yr = y + blockIdx.x * ys;
+    float s = 0.0f;
+    for (int i = threadIdx.x; i < n; i += BS) s += xr[i] * xr[i];
+    s = block_sum<BS>(s, sh);
+    const float scale = rsqrtf(s / n + eps);
+    for (int i = threadIdx.x; i < n; i += BS) yr[i] = w ? scale * xr[i] * w[i] : scale * xr[i];
+}
+
+// ggml_ssm_conv + silu for one token: window = [state (kernel-1, oldest first), x]; state shifts by one
+__global__ void k_conv_step(const float * __restrict__ x, float * __restrict__ state, const float * __restrict__ cw,
+                            float * __restrict__ out, int C, int KC) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    float win[8];
+    for (int i = 0; i < KC - 1; ++i) win[i] = state[c * (KC - 1) + i];
+    win[KC - 1] = x[c];
+    float s = 0.0f;
+    for (int i = 0; i < KC; ++i) s += win[i] * cw[c * KC + i];
+    out[c] = s / (1.0f + expf(-s));
+    for (int i = 0; i < KC - 1; ++i) state[c * (KC - 1) + i] = win[i + 1];
+}
+
+// build_gdn_l2_norm: ggml_scale(ggml_rms_norm(x, eps / n), 1 / sqrt(n)); one block (n threads) per head
+__global__ void k_l2norm(float * __restrict__ x, int n, float eps) {
+    __shared__ float sh[4];
+    float * xr = x + (int64_t) blockIdx.x * n;
+    const float v = threadIdx.x < n ? xr[threadIdx.x] : 0.0f;
+    float s = v * v;
+#pragma unroll
+    for (int o = 32; o > 0; o >>= 1) s += __shfl_xor(s, o, 64);
+    if (threadIdx.x % 64 == 0) sh[threadIdx.x / 64] = s;
+    __syncthreads();
+    s = 0.0f;
+    for (int i = 0; i < (int) (blockDim.x + 63) / 64; ++i) s += sh[i];
+    const float scale = rsqrtf(s / n + eps / n);
+    if (threadIdx.x < n) xr[threadIdx.x] = (v * scale) * (1.0f / sqrtf((float) n));
+}
+
+// gate g = softplus(alpha + dt_bias) * ssm_a ; beta = sigmoid(beta)
+__global__ void k_gdn_gates(const float * __restrict__ alpha, const float * __restrict__ beta, const float * __restrict__ dt,
+                            const float * __restrict__ a, float * __restrict__ g, float * __restrict__ b, int H) {
+    const int h = threadIdx.x;
+    if (h >= H) return;
+    const float x = alpha[h] + dt[h];
+    const float sp = x > 20.0f ? x : log1pf(expf(x));
+    g[h] = sp * a[h];
+    b[h] = 1.0f / (1.0f + expf(-beta[h]));
+}
+
+// ggml_gated_delta_net, one token. State M[h][j][i] (= S[i][j]); thread j owns row j.
+// v head h reads q/k head h % Hk (ggml: iq1 = iv1 % neq1).
+template <int SV>
+__global__ void __launch_bounds__(SV) k_gdn_step(float * __restrict__ S, const float * __restrict__ qc, const float * __restrict__ kc,
+                                                const float * __restrict__ vc, const float * __restrict__ g, const float * __restrict__ beta,
+                                                float * __restrict__ out, int Hk, float scale) {
+    __shared__ float qs[SV], ks[SV];
+    const int h = blockIdx.x, j = threadIdx.x, hk = h % Hk;
+    qs[j] = qc[hk * SV + j];
+    ks[j] = kc[hk * SV + j];
+    __syncthreads();
+    float * row = S + ((int64_t) h * SV + j) * SV;
+    float m[SV];
+    const float eg = expf(g[h]);
+#pragma unroll
+    for (int i = 0; i < SV; i += 4) {
+        const float4 v = *(const float4 *) (row + i);
+        m[i] = v.x * eg; m[i + 1] = v.y * eg; m[i + 2] = v.z * eg; m[i + 3] = v.w * eg;
+    }
+    float s = 0.0f;
+#pragma unroll
+    for (int i = 0; i < SV; ++i) s += m[i] * ks[i];
+    const float delta = (vc[h * SV + j] - s) * beta[h];
+#pragma unroll
+    for (int i = 0; i < SV; ++i) m[i] += ks[i] * delta;
+    float o = 0.0f;
+#pragma unroll
+    for (int i = 0; i < SV; ++i) o += m[i] * qs[i];
+    out[h * SV + j] = o * scale;
+#pragma unroll
+    for (int i = 0; i < SV; i += 4) *(float4 *) (row + i) = make_float4(m[i], m[i + 1], m[i + 2], m[i + 3]);
+}
+
+// o = rms_norm(x_head) * w * silu(z); one block of n threads per head
+__global__ void k_gated_norm(const float * __restrict__ x, const float * __restrict__ w, const float * __restrict__ z,
+                             float * __restrict__ y, int n, float eps) {
+    __shared__ float sh[4];
+    const int64_t o = (int64_t) blockIdx.x * n + threadIdx.x;
+    const float v = x[o];
+    float s = v * v;
+#pragma unroll
+    for (int k = 32; k > 0; k >>= 1) s += __shfl_xor(s, k, 64);
+    if (threadIdx.x % 64 == 0) sh[threadIdx.x / 64] = s;
+    __syncthreads();
+    s = 0.0f;
+    for (int i = 0; i < (int) (blockDim.x + 63) / 64; ++i) s += sh[i];
+    const float scale = rsqrtf(s / n + eps);
+    const float zz = z[o];
+    y[o] = (scale * v * w[threadIdx.x]) * (zz / (1.0f + expf(-zz)));
+}
+
+struct RopeP { float theta_scale; int n_dims; int sec[4]; };
+
+// q: per-head rms norm, imrope; k: per-head rms norm, imrope, -> f16 cache; v -> f16 cache. One block (head_dim) per head.
+__global__ void k_attn_prep(const float * __restrict__ qg, const float * __restrict__ kin, const float * __restrict__ vin,
+                            const float * __restrict__ qn, const float * __restrict__ kn, float * __restrict__ qout, float * __restrict__ gate,
+                            __half * __restrict__ kc, __half * __restrict__ vc, int n_head, int n_head_kv, int hd, float eps,
+                            RopeP rp, int p0, int p1, int p2, int p3) {
+    extern __shared__ float sh[];   // hd + 8
+    const int b = blockIdx.x, t = threadIdx.x;
+    const bool isq = b < n_head;
+    const int h = isq ? b : b - n_head;
+    const float x = isq ? qg[(int64_t) h * 2 * hd + t] : kin[h * hd + t];
+    float s = x * x;
+#pragma unroll
+    for (int o = 32; o > 0; o >>= 1) s += __shfl_xor(s, o, 64);
+    if (t % 64 == 0) sh[hd + t / 64] = s;
+    __syncthreads();
+    s = 0.0f;
+    for (int i = 0; i < hd / 64; ++i) s += sh[hd + i];
+    const float xn = rsqrtf(s / hd + eps) * x * (isq ? qn[t] : kn[t]);
+    sh[t] = xn;
+    __syncthreads();
+    float r = xn;
+    const int half = rp.n_dims / 2;
+    if (t < rp.n_dims) {
+        const int i = t < half ? t : t - half;             // pair index; iw / 2
+        const int sect = rp.sec[0] + rp.sec[1] + rp.sec[2] + rp.sec[3];
+        const int sector = i % sect;
+        int p;
+        if (sector % 3 == 1 && sector < 3 * rp.sec[1]) p = p1;
+        else if (sector % 3 == 2 && sector < 3 * rp.sec[2]) p = p2;
+        else if (sector % 3 == 0 && sector < 3 * rp.sec[0]) p = p0;
+        else p = p3;
+        const float theta = p * powf(rp.theta_scale, (float) i);
+        const float cs = cosf(theta), sn = sinf(theta);
+        const float x0 = sh[i], x1 = sh[i + half];
+        r = t < half ? x0 * cs - x1 * sn : x0 * sn + x1 * cs;
+    }
+    if (isq) {
+        qout[h * hd + t] = r;
+        gate[h * hd + t] = qg[(int64_t) h * 2 * hd + hd + t];
+    } else {
+        kc[h * hd + t] = __float2half(r);
+        vc[h * hd + t] = __float2half(vin[h * hd + t]);
+    }
+}
+
+// plain decode attention: one block (hd threads) per q head; scores in global scratch [n_head][n_ctx]
+__global__ void k_attn_decode(const float * __restrict__ q, const __half * __restrict__ K, const __half * __restrict__ V,
+                              const float * __restrict__ gate, float * __restrict__ out, float * __restrict__ scores,
+                              int n_kv, int n_head_kv, int hd, int gqa, float scale, int n_ctx) {
+    __shared__ float qs[512];
+    __shared__ float red[8];
+    const int h = blockIdx.x, t = threadIdx.x, kvh = h / gqa, nw = blockDim.x / 64;
+    qs[t] = q[h * hd + t];
+    __syncthreads();
+    float * sc = scores + (int64_t) h * n_ctx;
+    float mx = -INFINITY;
+    for (int p = t; p < n_kv; p += blockDim.x) {
+        const __half * kr = K + ((int64_t) p * n_head_kv + kvh) * hd;
+        float s = 0.0f;
+        for (int i = 0; i < hd; ++i) s += qs[i] * __half2float(kr[i]);
+        s *= scale;
+        sc[p] = s;
+        mx = fmaxf(mx, s);
+    }
+#pragma unroll
+    for (int o = 32; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor(mx, o, 64));
+    if (t % 64 == 0) red[t / 64] = mx;
+    __syncthreads();
+    mx = red[0];
+    for (int i = 1; i < nw; ++i) mx = fmaxf(mx, red[i]);
+    __syncthreads();
+    float sum = 0.0f;
+    for (int p = t; p < n_kv; p += blockDim.x) { const float e = expf(sc[p] - mx); sc[p] = e; sum += e; }
+#pragma unroll
+    for (int o = 32; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 64);
+    if (t % 64 == 0) red[t / 64] = sum;
+    __syncthreads();
+    sum = 0.0f;
+    for (int i = 0; i < nw; ++i) sum += red[i];
+    __threadfence_block();
+    __syncthreads();
+    float acc = 0.0f;
+    for (int p = 0; p < n_kv; ++p) acc += sc[p] * __half2float(V[((int64_t) p * n_head_kv + kvh) * hd + t]);
+    const float gg = gate[h * hd + t];
+    out[h * hd + t] = (acc / sum) * (1.0f / (1.0f + expf(-gg)));
+}
+
+__global__ void k_silu_mul(const float * __restrict__ g, const float * __restrict__ u, float * __restrict__ y, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = (g[i] / (1.0f + expf(-g[i]))) * u[i];
+}
+
+__global__ void k_add(float * __restrict__ x, const float * __restrict__ a, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] = a[i] + x[i];
+}
+
+// ---------------------------------------------------------------- host
+
+static std::string L(int il, const char * n) { return "blk." + std::to_string(il) + "." + n; }
+
+Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) : f_(f), c_(c), o_(o) {
+    G9_CK(hipStreamCreateWithFlags(&st_, hipStreamNonBlocking));
+    emb_ = &f.at("token_embd.weight");
+    const bool tied = f.find("output.weight") == nullptr;
+    const int n_trunk = c.n_layer;
+    w_.load(f,
+        [](const TensorInfo & t) { return t.n_dims >= 2 && t.name.find("ssm_conv1d") == std::string::npos; },
+        [&](const TensorInfo & t) {
+            if (t.name == "token_embd.weight") return !tied;
+            if (!o.load_mtp && t.name.rfind("blk.", 0) == 0 && std::stoi(t.name.substr(4)) >= n_trunk) return true;
+            return false;
+        });
+    const int hd = c.head_dim;
+    kv_k_.resize(c.n_layer_all); kv_v_.resize(c.n_layer_all); ssm_.resize(c.n_layer_all); conv_.resize(c.n_layer_all);
+    for (int il = 0; il < c.n_layer_all; ++il) {
+        if (!c.is_recr[il]) {
+            if (il >= c.n_layer && !o.load_mtp) continue;
+            kv_k_[il].alloc((size_t) o.n_ctx * c.n_head_kv * hd * 2);
+            kv_v_[il].alloc((size_t) o.n_ctx * c.n_head_kv * hd * 2);
+        } else {
+            ssm_[il].alloc((size_t) c.ssm_v_heads * c.ssm_state * c.ssm_state * 4);
+            conv_[il].alloc((size_t) c.conv_dim() * (c.ssm_conv - 1) * 4);
+        }
+    }
+    const size_t E = c.n_embd, F = c.n_ff;
+    x_.alloc(E * 4); xn_.alloc(E * 4); t_.alloc(E * 4);
+    q8_.alloc(q8_bytes(std::max<int64_t>(F, 2 * E)) + 64);
+    qkv_.alloc(c.conv_dim() * 4); co_.alloc(c.conv_dim() * 4);
+    z_.alloc(c.ssm_inner * 4); go_.alloc(c.ssm_inner * 4); gn_.alloc(std::max(c.ssm_inner, c.n_head * hd) * 4);
+    beta_.alloc(c.ssm_v_heads * 4); alpha_.alloc(c.ssm_v_heads * 4); g_.alloc(c.ssm_v_heads * 4); b_.alloc(c.ssm_v_heads * 4);
+    qg_.alloc((size_t) 2 * c.n_head * hd * 4); kk_.alloc((size_t) c.n_head_kv * hd * 4); vv_.alloc((size_t) c.n_head_kv * hd * 4);
+    q_.alloc((size_t) c.n_head * hd * 4); gate_.alloc((size_t) c.n_head * hd * 4); ao_.alloc((size_t) c.n_head * hd * 4);
+    fg_.alloc(F * 4); fu_.alloc(F * 4); fh_.alloc(F * 4);
+    logits_.alloc((size_t) c.n_vocab * 4);
+    scores_.alloc((size_t) c.n_head * o.n_ctx * 4);
+    hrow_.resize(E);
+    reset();
+}
+
+Qwen35::~Qwen35() { if (st_) (void) hipStreamDestroy(st_); }
+
+void Qwen35::reset() {
+    for (auto & b : ssm_) if (b.p) G9_CK(hipMemsetAsync(b.p, 0, b.n, st_));
+    for (auto & b : conv_) if (b.p) G9_CK(hipMemsetAsync(b.p, 0, b.n, st_));
+    n_past_ = 0;
+    G9_CK(hipStreamSynchronize(st_));
+}
+
+void Qwen35::mvq(const DevMat & W, float * out) {
+    mv_q8(W, 0, q8_.p, W.L.K / QK8, out, W.L.N, 1, st_);
+}
+
+void Qwen35::mv(const std::string & name, const float * x, int64_t K, float * out) {
+    const DevMat & W = w_.mat(name);
+    if (W.L.K != K) throw std::runtime_error("qwen35: " + name + " K mismatch");
+    if (!W.quant()) { mv_f32(W, 0, x, K, out, W.L.N, 1, st_); return; }
+    if (q8_src_ != x) { quantize_q8_1(x, q8_.p, K, 1, st_); q8_src_ = x; }
+    mvq(W, out);
+}
+
+void Qwen35::layer_gdn(int il) {
+    const QwenConfig & c = c_;
+    const int E = c.n_embd, H = c.ssm_v_heads, Hk = c.ssm_k_heads, SV = c.ssm_state;
+    mv(L(il, "attn_qkv.weight"), xn_.as<float>(), E, qkv_.as<float>());
+    mv(L(il, "attn_gate.weight"), xn_.as<float>(), E, z_.as<float>());
+    mv(L(il, "ssm_beta.weight"), xn_.as<float>(), E, beta_.as<float>());
+    mv(L(il, "ssm_alpha.weight"), xn_.as<float>(), E, alpha_.as<float>());
+    const int C = c.conv_dim();
+    k_conv_step<<<(C + 255) / 256, 256, 0, st_>>>(qkv_.as<float>(), conv_[il].as<float>(), w_.vec(L(il, "ssm_conv1d.weight")), co_.as<float>(), C, c.ssm_conv);
+    k_l2norm<<<2 * Hk, SV, 0, st_>>>(co_.as<float>(), SV, c.eps);   // q heads then k heads, contiguous
+    k_gdn_gates<<<1, 64 * ((H + 63) / 64), 0, st_>>>(alpha_.as<float>(), beta_.as<float>(), w_.vec(L(il, "ssm_dt.bias")), w_.vec(L(il, "ssm_a")),
+                                                    g_.as<float>(), b_.as<float>(), H);
+    if (SV != 128) throw std::runtime_error("qwen35: gdn kernel built for state 128");
+    const float* cq = co_.as<float>();
+    k_gdn_step<128><<<H, 128, 0, st_>>>(ssm_[il].as<float>(), cq, cq + c.key_dim(), cq + 2 * c.key_dim(), g_.as<float>(), b_.as<float>(),
+                                        go_.as<float>(), Hk, 1.0f / sqrtf((float) SV));
+    k_gated_norm<<<H, c.head_v_dim(), 0, st_>>>(go_.as<float>(), w_.vec(L(il, "ssm_norm.weight")), z_.as<float>(), gn_.as<float>(), c.head_v_dim(), c.eps);
+    mv(L(il, "ssm_out.weight"), gn_.as<float>(), c.ssm_inner, t_.as<float>());
+}
+
+void Qwen35::layer_attn(int il, const int pos4[4]) {
+    const QwenConfig & c = c_;
+    const int E = c.n_embd, hd = c.head_dim;
+    mv(L(il, "attn_q.weight"), xn_.as<float>(), E, qg_.as<float>());
+    mv(L(il, "attn_k.weight"), xn_.as<float>(), E, kk_.as<float>());
+    mv(L(il, "attn_v.weight"), xn_.as<float>(), E, vv_.as<float>());
+    if (n_past_ >= o_.n_ctx) throw std::runtime_error("qwen35: context full");
+    __half * kc = kv_k_[il].as<__half>() + (size_t) n_past_ * c.n_head_kv * hd;
+    __half * vc = kv_v_[il].as<__half>() + (size_t) n_past_ * c.n_head_kv * hd;
+    RopeP rp{powf(c.rope_base, -2.0f / c.rope_dims), c.rope_dims, {c.rope_sections[0], c.rope_sections[1], c.rope_sections[2], c.rope_sections[3]}};
+    k_attn_prep<<<c.n_head + c.n_head_kv, hd, (hd + 8) * 4, st_>>>(qg_.as<float>(), kk_.as<float>(), vv_.as<float>(),
+        w_.vec(L(il, "attn_q_norm.weight")), w_.vec(L(il, "attn_k_norm.weight")), q_.as<float>(), gate_.as<float>(), kc, vc,
+        c.n_head, c.n_head_kv, hd, c.eps, rp, pos4[0], pos4[1], pos4[2], pos4[3]);
+    k_attn_decode<<<c.n_head, hd, 0, st_>>>(q_.as<float>(), kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), gate_.as<float>(),
+        ao_.as<float>(), scores_.as<float>(), n_past_ + 1, c.n_head_kv, hd, c.n_head / c.n_head_kv, c.attn_scale, o_.n_ctx);
+    mv(L(il, "attn_output.weight"), ao_.as<float>(), (int64_t) c.n_head * hd, t_.as<float>());
+}
+
+void Qwen35::layer_ffn(int il) {
+    const QwenConfig & c = c_;
+    const int E = c.n_embd, F = c.n_ff;
+    mv(L(il, "ffn_gate.weight"), xn_.as<float>(), E, fg_.as<float>());
+    mv(L(il, "ffn_up.weight"), xn_.as<float>(), E, fu_.as<float>());
+    k_silu_mul<<<(F + 255) / 256, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), fh_.as<float>(), F);
+    mv(L(il, "ffn_down.weight"), fh_.as<float>(), F, t_.as<float>());
+}
+
+const float * Qwen35::decode(int token, const float * embd, const int * pos4in) {
+    const QwenConfig & c = c_;
+    const int E = c.n_embd;
+    if (token >= 0) { embed_row(f_, *emb_, token, hrow_.data()); embd = hrow_.data(); }
+    G9_CK(hipMemcpyAsync(x_.p, embd, E * 4, hipMemcpyHostToDevice, st_));
+    int pos4[4] = {n_past_, n_past_, n_past_, n_past_};
+    if (pos4in) for (int i = 0; i < 4; ++i) pos4[i] = pos4in[i];
+    float * x = x_.as<float>();
+    for (int il = 0; il < c.n_layer; ++il) {
+        k_rmsnorm<256><<<1, 256, 0, st_>>>(x, w_.vec(L(il, "attn_norm.weight")), xn_.as<float>(), E, c.eps, 0, 0);
+        q8_src_ = nullptr;
+        if (c.is_recr[il]) layer_gdn(il); else layer_attn(il, pos4);
+        k_add<<<(E + 255) / 256, 256, 0, st_>>>(x, t_.as<float>(), E);
+        k_rmsnorm<256><<<1, 256, 0, st_>>>(x, w_.vec(L(il, "post_attention_norm.weight")), xn_.as<float>(), E, c.eps, 0, 0);
+        q8_src_ = nullptr;
+        layer_ffn(il);
+        k_add<<<(E + 255) / 256, 256, 0, st_>>>(x, t_.as<float>(), E);
+    }
+    k_rmsnorm<256><<<1, 256, 0, st_>>>(x, w_.vec("output_norm.weight"), xn_.as<float>(), E, c.eps, 0, 0);
+    q8_src_ = nullptr;
+    const bool tied = f_.find("output.weight") == nullptr;
+    mv(tied ? "token_embd.weight" : "output.weight", xn_.as<float>(), E, logits_.as<float>());
+    ++n_past_;
+    return logits_.as<float>();
+}
+
+void Qwen35::logits_to_host(float * out) const {
+    G9_CK(hipMemcpyAsync(out, logits_.p, (size_t) c_.n_vocab * 4, hipMemcpyDeviceToHost, st_));
+    G9_CK(hipStreamSynchronize(st_));
+}
+
+} // namespace g9
