@@ -917,6 +917,105 @@ __global__ void __launch_bounds__(MAXT) G906_WPE_ATTR mmvq1_kernel(const void * 
 #endif
 }
 
+template <ggml_type type, int NC, bool GATE, bool BIAS, int R, int CPT, int MAXT = 256>
+__global__ void __launch_bounds__(MAXT) G906_WPE_ATTR mmvq1_persist(const void * vx, const void * vgate, const float * bias, const block_q8_1 * y,
+                                                    float * dst, int nch, int nrows, int stride_row_bytes, int stride_col_y,
+                                                    int stride_col_dst) {
+#if G906_DEVICE
+    using Q = kq<type>;
+    using Q2 = kq2<type>;
+    const int t = threadIdx.x, lane = t & 63, base = lane & ~7;
+    const int TPB = blockDim.x;
+    if constexpr (ktab<type>::N > 0) { ktab<type>::fill(t, TPB); __syncthreads(); }
+    typename Q::Y Y[CPT][NC];
+    int cc[CPT], sbk[CPT];
+    bool live[CPT];
+#pragma unroll
+    for (int k = 0; k < CPT; ++k) {
+        const int i = t + TPB * k;
+        live[k] = i < nch;
+        const int ic = live[k] ? i : nch - 1;
+        cc[k] = ic & 7;
+        sbk[k] = ic >> 3;
+#pragma unroll
+        for (int j = 0; j < NC; ++j) Q::load_y(y + (size_t) j * stride_col_y + sbk[k] * 8, cc[k], Y[k][j]);
+    }
+    constexpr int NV = NC + (GATE ? 1 : 0);
+    __shared__ float part[2][MAXT / 64][R][NV];
+    int pp = 0;
+    for (int row0 = blockIdx.x * R; row0 < nrows; row0 += gridDim.x * R, pp ^= 1) {
+    typename Q2::Wr W[R][CPT], WG[GATE ? R : 1][GATE ? CPT : 1];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int row = min(row0 + r, nrows - 1);
+        const uint8_t * wx = (const uint8_t *) vx + (size_t) row * stride_row_bytes;
+#pragma unroll
+        for (int k = 0; k < CPT; ++k) Q2::load(wx + (size_t) sbk[k] * Q::BS, cc[k], W[r][k]);
+        if constexpr (GATE) {
+            const uint8_t * wg = (const uint8_t *) vgate + (size_t) row * stride_row_bytes;
+#pragma unroll
+            for (int k = 0; k < CPT; ++k) Q2::load(wg + (size_t) sbk[k] * Q::BS, cc[k], WG[r][k]);
+        }
+    }
+    float acc[R][NC], accg[GATE ? R : 1];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+#pragma unroll
+        for (int j = 0; j < NC; ++j) acc[r][j] = 0.0f;
+        if constexpr (GATE) accg[r] = 0.0f;
+#pragma unroll
+        for (int k = 0; k < CPT; ++k) {
+            typename Q::W w;
+            typename Q::S sc;
+            Q2::full(W[r][k], base, cc[k], w);
+            Q::prep(w, cc[k], sc);
+#pragma unroll
+            for (int j = 0; j < NC; ++j) {
+                const float v = Q::dot(w, sc, Y[k][j], cc[k]);
+                acc[r][j] += live[k] ? v : 0.0f;
+            }
+            if constexpr (GATE) {
+                Q2::full(WG[r][k], base, cc[k], w);
+                Q::prep(w, cc[k], sc);
+                const float vg = Q::dot(w, sc, Y[k][0], cc[k]);
+                accg[r] += live[k] ? vg : 0.0f;
+            }
+        }
+    }
+#pragma unroll
+    for (int o = 32; o > 0; o >>= 1)
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+#pragma unroll
+            for (int j = 0; j < NC; ++j) acc[r][j] += __shfl_xor(acc[r][j], o, 64);
+            if constexpr (GATE) accg[r] += __shfl_xor(accg[r], o, 64);
+        }
+    const int wv = t >> 6, nw = (TPB + 63) >> 6;
+    if (lane == 0)
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+#pragma unroll
+            for (int j = 0; j < NC; ++j) part[pp][wv][r][j] = acc[r][j];
+            if constexpr (GATE) part[pp][wv][r][NC] = accg[r];
+        }
+    __syncthreads();
+    if (t < R * NC) {
+        const int r = t / NC, j = t - r * NC;
+        if (row0 + r < nrows) {
+            float a = 0.0f, g = 0.0f;
+            for (int w = 0; w < nw; ++w) {
+                a += part[pp][w][r][j];
+                if constexpr (GATE) g += part[pp][w][r][NC];
+            }
+            if constexpr (BIAS) a += bias[row0 + r];
+            if constexpr (GATE) a *= g / (1.0f + __expf(-g));
+            dst[(size_t) j * stride_col_dst + row0 + r] = a;
+        }
+    }
+    }   // part[] ping-pongs: one barrier a pass
+#endif
+}
+
 // rows a block for 1 column, by type and shape (kernel-lab mmvq27, MI50): more rows share the activations in registers,
 // but long rows (the down projections, 3 chunks a thread) run out of registers above 3
 static int pick_r(ggml_type type, bool gate, bool bias, int ncols_x, int nrows_x) {
@@ -931,6 +1030,130 @@ static int pick_r(ggml_type type, bool gate, bool bias, int ncols_x, int nrows_x
             return bias || gate ? 4 : 8;   // kernel-lab mmvqgsq: the LDS grid fill is shared by more rows (x1.17 at K 5120-6144)
         default:               return 2;
     }
+}
+
+// the fork's pipelined fixed-grid variant (off in the fork: GGML_G906_MMVQ_PIPE), for the ruby megakernel test
+// pipelined: a fixed grid (a few blocks a CU); each block loops over its row groups and issues the next
+// group's weight loads before the math of the current one, so a CU always has loads in flight
+template <ggml_type type, int NC, bool GATE, bool BIAS, int R, int CPT, int MAXT = 256>
+__global__ void __launch_bounds__(MAXT) mmvq1p_kernel(const void * vx, const void * vgate, const float * bias, const block_q8_1 * y,
+                                                     float * dst, int nch, int nrows, int stride_row_bytes, int stride_col_y,
+                                                     int stride_col_dst) {
+#if G906_DEVICE
+    using Q = kq<type>;
+    using Q2 = kq2<type>;
+    using Wr = typename Q2::Wr;
+    constexpr int RG = GATE ? R : 1, CG = GATE ? CPT : 1;
+    const int t = threadIdx.x, lane = t & 63, base = lane & ~7;
+    const int TPB = blockDim.x;
+    typename Q::Y Y[CPT][NC];
+    int cc[CPT], sbk[CPT];
+    bool live[CPT];
+#pragma unroll
+    for (int k = 0; k < CPT; ++k) {
+        const int i = t + TPB * k;
+        live[k] = i < nch;
+        const int ic = live[k] ? i : nch - 1;
+        cc[k] = ic & 7;
+        sbk[k] = ic >> 3;
+#pragma unroll
+        for (int j = 0; j < NC; ++j) Q::load_y(y + (size_t) j * stride_col_y + sbk[k] * 8, cc[k], Y[k][j]);
+    }
+    Wr W[R][CPT], WG[RG][CG];
+    auto loadw = [&](int row0, Wr (&Wd)[R][CPT], Wr (&WGd)[RG][CG]) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int row = min(row0 + r, nrows - 1);
+            const uint8_t * wx = (const uint8_t *) vx + (size_t) row * stride_row_bytes;
+#pragma unroll
+            for (int k = 0; k < CPT; ++k) Q2::load(wx + (size_t) sbk[k] * Q::BS, cc[k], Wd[r][k]);
+            if constexpr (GATE) {
+                const uint8_t * wg = (const uint8_t *) vgate + (size_t) row * stride_row_bytes;
+#pragma unroll
+                for (int k = 0; k < CPT; ++k) Q2::load(wg + (size_t) sbk[k] * Q::BS, cc[k], WGd[r][k]);
+            }
+        }
+    };
+    constexpr int NV = NC + (GATE ? 1 : 0);
+    __shared__ float part[2][MAXT / 64][R][NV];
+    const int wv = t >> 6, nw = (TPB + 63) >> 6;
+    const int step = gridDim.x * R;
+    int row0 = blockIdx.x * R;
+    if (row0 >= nrows) return;
+    loadw(row0, W, WG);
+    for (int it = 0; row0 < nrows; row0 += step, ++it) {
+        Wr Wn[R][CPT], WGn[RG][CG];
+        const bool more = row0 + step < nrows;
+        if (more) loadw(row0 + step, Wn, WGn);
+        float acc[R][NC], accg[RG];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+#pragma unroll
+            for (int j = 0; j < NC; ++j) acc[r][j] = 0.0f;
+            if constexpr (GATE) accg[r] = 0.0f;
+#pragma unroll
+            for (int k = 0; k < CPT; ++k) {
+                typename Q::W w;
+                typename Q::S sc;
+                Q2::full(W[r][k], base, cc[k], w);
+                Q::prep(w, cc[k], sc);
+#pragma unroll
+                for (int j = 0; j < NC; ++j) {
+                    const float v = Q::dot(w, sc, Y[k][j], cc[k]);
+                    acc[r][j] += live[k] ? v : 0.0f;
+                }
+                if constexpr (GATE) {
+                    Q2::full(WG[r][k], base, cc[k], w);
+                    Q::prep(w, cc[k], sc);
+                    const float vg = Q::dot(w, sc, Y[k][0], cc[k]);
+                    accg[r] += live[k] ? vg : 0.0f;
+                }
+            }
+        }
+#pragma unroll
+        for (int o = 32; o > 0; o >>= 1)
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+#pragma unroll
+                for (int j = 0; j < NC; ++j) acc[r][j] += __shfl_xor(acc[r][j], o, 64);
+                if constexpr (GATE) accg[r] += __shfl_xor(accg[r], o, 64);
+            }
+        const int p = it & 1;
+        if (lane == 0)
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+#pragma unroll
+                for (int j = 0; j < NC; ++j) part[p][wv][r][j] = acc[r][j];
+                if constexpr (GATE) part[p][wv][r][NC] = accg[r];
+            }
+        __syncthreads();
+        if (t < R * NC) {
+            const int r = t / NC, j = t - r * NC;
+            if (row0 + r < nrows) {
+                float a = 0.0f, g = 0.0f;
+                for (int w2 = 0; w2 < nw; ++w2) {
+                    a += part[p][w2][r][j];
+                    if constexpr (GATE) g += part[p][w2][r][NC];
+                }
+                if constexpr (BIAS) a += bias[row0 + r];
+                if constexpr (GATE) a *= g / (1.0f + __expf(-g));
+                dst[(size_t) j * stride_col_dst + row0 + r] = a;
+            }
+        }
+        if (more) {
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+#pragma unroll
+                for (int k = 0; k < CPT; ++k) W[r][k] = Wn[r][k];
+            if constexpr (GATE) {
+#pragma unroll
+                for (int r = 0; r < R; ++r)
+#pragma unroll
+                    for (int k = 0; k < CPT; ++k) WG[r][k] = WGn[r][k];
+            }
+        }
+    }
+#endif
 }
 
 } // namespace fk
@@ -948,8 +1171,13 @@ static bool row_launch1(const uint8_t * vx, const uint8_t * vgate, const block_q
     const int cpt = (nch + 255) / 256;
     if (cpt * NC > 8) return false;
     const int tpb = ((nch + cpt - 1) / cpt + 7) / 8 * 8;
-    const dim3 grid((N + R - 1) / R), block(tpb);
-#define G9_L1(C) fk::mmvq1_kernel<T, NC, GATE, false, R, C><<<grid, block, 0, s>>>(vx, vgate, nullptr, y, dst, nch, N, \
+    static const int pb = getenv("G9_ROW_PERSIST") ? atoi(getenv("G9_ROW_PERSIST")) : 0;
+    const dim3 grid(pb > 0 ? std::min((N + R - 1) / R, 60 * pb) : (N + R - 1) / R), block(tpb);
+#define G9_L1(C) if (pb < 0) fk::mmvq1p_kernel<T, NC, GATE, false, R, C><<<dim3(std::min((N + R - 1) / R, -60 * pb)), block, 0, s>>>(vx, vgate, nullptr, y, dst, nch, N, \
+                                                                                   (int) row_bytes, (int) ys, (int) os); else \
+                 if (pb > 0) fk::mmvq1_persist<T, NC, GATE, false, R, C><<<grid, block, 0, s>>>(vx, vgate, nullptr, y, dst, nch, N, \
+                                                                                   (int) row_bytes, (int) ys, (int) os); else \
+                 fk::mmvq1_kernel<T, NC, GATE, false, R, C><<<grid, block, 0, s>>>(vx, vgate, nullptr, y, dst, nch, N, \
                                                                                    (int) row_bytes, (int) ys, (int) os)
     switch (cpt) {
         case 1: G9_L1(1); break;
