@@ -1,0 +1,237 @@
+#include "config.h"
+#include <stdexcept>
+#include <sstream>
+#include <set>
+#include <cmath>
+#include <cstdio>
+
+namespace g9 {
+
+static void need(bool c, const std::string & what) {
+    if (!c) throw std::runtime_error("config: " + what);
+}
+
+int QwenConfig::n_attn_layers() const {
+    int n = 0;
+    for (int i = 0; i < n_layer; ++i) n += !is_recr[i];
+    return n;
+}
+
+size_t QwenConfig::gdn_state_bytes() const {
+    size_t n_recr = 0;
+    for (int i = 0; i < n_layer; ++i) n_recr += is_recr[i];
+    const size_t ssm = (size_t) ssm_v_heads * head_v_dim() * ssm_state * 4;
+    const size_t conv = (size_t) (ssm_conv - 1) * conv_dim() * 4;
+    return n_recr * (ssm + conv);
+}
+
+size_t QwenConfig::kv_bytes_per_token(int kx2, int vx2) const {
+    const size_t per = (size_t) n_head_kv * head_dim;
+    return (size_t) n_attn_layers() * per * (kx2 + vx2) / 2;
+}
+
+static int count_blocks(const GGUFFile & f) {
+    std::set<int> b;
+    for (auto & t : f.tensors())
+        if (t.name.rfind("blk.", 0) == 0) b.insert(std::stoi(t.name.substr(4)));
+    int n = b.empty() ? 0 : *b.rbegin() + 1;
+    need((int) b.size() == n, "block indices are not contiguous");
+    return n;
+}
+
+static QwenConfig load_qwen(const GGUFFile & f) {
+    QwenConfig c;
+    c.n_layer_all = (int) f.get_int(".block_count");
+    c.n_nextn = (int) f.get_int(".nextn_predict_layers", 0);
+    c.n_layer = c.n_layer_all - c.n_nextn;
+    c.n_embd = (int) f.get_int(".embedding_length");
+    c.n_ff = (int) f.get_int(".feed_forward_length");
+    c.n_ctx_train = (int) f.get_int(".context_length");
+    c.n_head = (int) f.get_int(".attention.head_count");
+    c.n_head_kv = (int) f.get_int(".attention.head_count_kv");
+    c.head_dim = (int) f.get_int(".attention.key_length", c.n_embd / c.n_head);
+    need((int) f.get_int(".attention.value_length", c.head_dim) == c.head_dim, "key_length != value_length");
+    c.eps = (float) f.get_f(".attention.layer_norm_rms_epsilon");
+    c.rope_base = (float) f.get_f(".rope.freq_base", 10000.0);
+    c.rope_dims = (int) f.get_int(".rope.dimension_count", c.head_dim);
+    if (f.has(".rope.dimension_sections")) {
+        auto s = f.get_int_arr(".rope.dimension_sections");
+        need(s.size() <= 4, "rope sections");
+        for (size_t i = 0; i < s.size(); ++i) c.rope_sections[i] = (int) s[i];
+    }
+    const double sc = f.get_f(".attention.scale", 0.0);
+    c.attn_scale = sc != 0.0 ? (float) sc : 1.0f / sqrtf((float) c.head_dim);
+    c.ssm_conv = (int) f.get_int(".ssm.conv_kernel");
+    c.ssm_inner = (int) f.get_int(".ssm.inner_size");
+    c.ssm_state = (int) f.get_int(".ssm.state_size");
+    c.ssm_v_heads = (int) f.get_int(".ssm.time_step_rank");
+    c.ssm_k_heads = (int) f.get_int(".ssm.group_count");
+    need(c.ssm_inner % c.ssm_v_heads == 0, "ssm inner % v heads");
+    need(c.head_v_dim() == c.ssm_state, "head_v_dim != state size (ggml_gated_delta_net needs S_k == S_v)");
+    need(c.ssm_v_heads % c.ssm_k_heads == 0, "v heads % k heads");
+    c.is_recr.assign(c.n_layer_all, false);
+    if (f.has(".attention.recurrent_layers")) {
+        auto r = f.get_int_arr(".attention.recurrent_layers", c.n_layer_all);
+        for (int i = 0; i < c.n_layer_all; ++i) c.is_recr[i] = r[i] != 0;
+    } else {
+        const int iv = (int) f.get_int(".full_attention_interval", 4);
+        for (int i = 0; i < c.n_layer_all; ++i) c.is_recr[i] = i < c.n_layer && (i + 1) % iv != 0;
+    }
+    const TensorInfo & emb = f.at("token_embd.weight");
+    need(emb.ne[0] == c.n_embd, "token_embd width");
+    c.n_vocab = (int) emb.ne[1];
+    need(count_blocks(f) == c.n_layer_all || count_blocks(f) == c.n_layer, "block count vs tensors");
+    c.has_mtp = c.n_nextn > 0 && f.find("blk." + std::to_string(c.n_layer) + ".nextn.eh_proj.weight") != nullptr;
+    // shape checks against the tensor table
+    for (int il = 0; il < c.n_layer; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        if (c.is_recr[il]) {
+            const TensorInfo & qkv = f.at(p + "attn_qkv.weight");
+            need(qkv.ne[0] == c.n_embd && qkv.ne[1] == c.conv_dim(), p + "attn_qkv shape");
+            need(f.at(p + "attn_gate.weight").ne[1] == c.ssm_inner, p + "attn_gate shape");
+            need(f.at(p + "ssm_conv1d.weight").ne[0] == c.ssm_conv, p + "conv kernel");
+            need(f.at(p + "ssm_out.weight").ne[0] == c.ssm_inner, p + "ssm_out shape");
+        } else {
+            need(f.at(p + "attn_q.weight").ne[1] == 2 * c.n_head * c.head_dim, p + "attn_q shape (q+gate)");
+            need(f.at(p + "attn_k.weight").ne[1] == c.n_head_kv * c.head_dim, p + "attn_k shape");
+            need(f.at(p + "attn_output.weight").ne[0] == c.n_head * c.head_dim, p + "attn_output shape");
+        }
+        need(f.at(p + "ffn_up.weight").ne[1] == c.n_ff, p + "ffn_up shape");
+    }
+    return c;
+}
+
+std::vector<int> InklingConfig::eval_block() const {
+    std::vector<int> r;
+    for (int b = 0; b < loop_start; ++b) r.push_back(b);
+    for (int l = 0; l < loop_count; ++l)
+        for (int b = loop_start; b < loop_end; ++b) r.push_back(b);
+    for (int b = loop_end; b < n_block; ++b) r.push_back(b);
+    return r;
+}
+
+static InklingConfig load_inkling(const GGUFFile & f) {
+    InklingConfig c;
+    c.arch_key = f.arch();
+    c.n_block = count_blocks(f);
+    const int bc = (int) f.get_int(".block_count");
+    if (f.arch() == "inkling2_loop") {
+        c.loop_start = (int) f.get_int(".loop.start");
+        c.loop_end = (int) f.get_int(".loop.end");
+        c.loop_count = (int) f.get_int(".loop.count");
+        c.loop_varying = f.get_int(".loop.varying", 0) != 0;
+        c.gate_rank = (int) f.get_int(".loop.gate_rank", 0);
+        need(bc == c.n_block, "inkling2_loop block_count != stored blocks");
+    } else {
+        c.loop_start = (int) f.get_int(".loop.core_start");
+        c.loop_end = (int) f.get_int(".loop.core_end");
+        c.loop_count = (int) f.get_int(".num_loops");
+        c.gate_rank = (int) f.get_int(".loop.gate_rank", 0);
+    }
+    need(0 <= c.loop_start && c.loop_start < c.loop_end && c.loop_end <= c.n_block && c.loop_count >= 1, "loop range");
+    need(!c.loop_varying, "loop.varying = true is not supported");
+    c.n_eval = c.n_block + (c.loop_count - 1) * (c.loop_end - c.loop_start);
+    // inkling2 (old) writes per-evaluation arrays (block_count = n_eval); inkling2_loop per block
+    const int n_arr = (f.arch() == "inkling2_loop") ? c.n_block : bc;
+    need(n_arr == c.n_block || n_arr == c.n_eval, "per-layer array length");
+    const auto eb = c.eval_block();
+    auto per_block = [&](const std::string & key) {
+        auto a = f.get_int_arr(key, n_arr);
+        if (n_arr == c.n_block) return a;
+        std::vector<int64_t> r(c.n_block, -1);
+        for (int e = 0; e < c.n_eval; ++e) {
+            if (r[eb[e]] == -1) r[eb[e]] = a[e];
+            need(r[eb[e]] == a[e], key + " differs between loop iterations");
+        }
+        return r;
+    };
+    auto nh = per_block(".attention.head_count"), nkv = per_block(".attention.head_count_kv"), swa = per_block(".attention.sliding_window_pattern");
+    for (int b = 0; b < c.n_block; ++b) {
+        c.n_head.push_back((int) nh[b]);
+        c.n_head_kv.push_back((int) nkv[b]);
+        c.is_swa.push_back(swa[b] != 0);
+    }
+    c.n_embd = (int) f.get_int(".embedding_length");
+    c.n_ff = (int) f.get_int(".feed_forward_length");
+    c.n_ctx_train = (int) f.get_int(".context_length");
+    c.n_vocab = (int) f.get_int(".vocab_size");
+    c.n_vocab_unpadded = (int) f.get_int(".vocab_size_unpadded");
+    c.n_expert = (int) f.get_int(".expert_count");
+    c.n_expert_used = (int) f.get_int(".expert_used_count");
+    c.expert_ff = (int) f.get_int(".expert_feed_forward_length");
+    c.head_dim = (int) f.get_int(".attention.key_length");
+    c.head_dim_swa = (int) f.get_int(".attention.key_length_swa", c.head_dim);
+    need(c.head_dim == c.head_dim_swa, "swa head dim differs (unsupported)");
+    c.n_swa = (int) f.get_int(".attention.sliding_window");
+    c.l_cache = (int) f.get_int(".shortconv.l_cache");
+    c.attn_res_block = (int) f.get_int(".attn_res.block_size");
+    c.rel_length = (int) f.get_int(".attention.relative_length");
+    c.rel_extent = (int) f.get_int(".attention.relative_extent");
+    c.log_scale_floor = (int) f.get_int(".attention.log_scale_floor");
+    c.eps = (float) f.get_f(".attention.layer_norm_rms_epsilon");
+    c.expert_weights_scale = (float) f.get_f(".expert_weights_scale");
+    c.situ_beta = (float) f.get_f(".activation.situ_beta");
+    c.situ_linear_beta = (float) f.get_f(".activation.situ_linear_beta");
+    c.softcap = (float) f.get_f(".final_logit_softcapping");
+    c.qk_clip = (float) f.get_f(".attention.qk_clip");
+    c.rel_clip = (float) f.get_f(".attention.relative_clip");
+    c.log_scale_alpha = (float) f.get_f(".attention.log_scale_alpha");
+    c.rope_dims = (int) f.get_int(".rope.dimension_count", 0);
+    need(c.rope_dims == 0, "inkling with RoPE is not supported");
+    const TensorInfo & emb = f.at("token_embd.weight");
+    need(emb.ne[0] == c.n_embd && emb.ne[1] == c.n_vocab, "token_embd shape");
+    for (int b = 0; b < c.n_block; ++b) {
+        const std::string p = "blk." + std::to_string(b) + ".";
+        need(f.at(p + "attn_q.weight").ne[1] == c.n_head[b] * c.head_dim, p + "attn_q shape");
+        const TensorInfo & gu = f.at(p + "ffn_gate_up_exps.weight");
+        need(gu.ne[0] == c.n_embd && gu.ne[1] == 2 * c.expert_ff && gu.ne[2] == c.n_expert, p + "gate_up_exps shape");
+    }
+    return c;
+}
+
+ModelConfig load_config(const GGUFFile & f) {
+    ModelConfig m;
+    if (f.arch() == "qwen35") {
+        m.arch = Arch::QWEN35;
+        m.qwen = load_qwen(f);
+    } else if (f.arch() == "inkling2" || f.arch() == "inkling2_loop") {
+        m.arch = Arch::INKLING;
+        m.ink = load_inkling(f);
+    } else {
+        throw std::runtime_error("config: unsupported architecture " + f.arch());
+    }
+    return m;
+}
+
+std::string ModelConfig::summary() const {
+    std::ostringstream o;
+    if (arch == Arch::QWEN35) {
+        const auto & c = qwen;
+        o << "qwen35: " << c.n_layer << " layers (+" << c.n_nextn << " nextn, mtp " << (c.has_mtp ? "present" : "absent") << ")"
+          << ", embd " << c.n_embd << ", ff " << c.n_ff << ", vocab " << c.n_vocab << ", ctx " << c.n_ctx_train << "\n"
+          << "  attention: " << c.n_attn_layers() << " layers, " << c.n_head << " q / " << c.n_head_kv << " kv heads x " << c.head_dim
+          << ", rope " << c.rope_dims << " dims base " << c.rope_base << " sections [" << c.rope_sections[0] << "," << c.rope_sections[1]
+          << "," << c.rope_sections[2] << "," << c.rope_sections[3] << "], scale " << c.attn_scale << "\n"
+          << "  gdn: " << (c.n_layer - c.n_attn_layers()) << " layers, " << c.ssm_v_heads << " v / " << c.ssm_k_heads << " k heads x "
+          << c.ssm_state << ", conv " << c.ssm_conv << " x " << c.conv_dim() << "\n"
+          << "  state per sequence " << c.gdn_state_bytes() / 1e6 << " MB, f16 KV " << c.kv_bytes_per_token(4, 4) / 1024.0 << " KiB/token"
+          << ", eps " << c.eps << "\n  attention blocks:";
+        for (int i = 0; i < c.n_layer_all; ++i) if (!c.is_recr[i]) o << " " << i;
+    } else {
+        const auto & c = ink;
+        o << c.arch_key << ": " << c.n_block << " blocks, " << c.n_eval << " evaluations (blocks " << c.loop_start << "-" << c.loop_end - 1
+          << " x" << c.loop_count << ", gate rank " << c.gate_rank << "), embd " << c.n_embd << ", vocab " << c.n_vocab << " ("
+          << c.n_vocab_unpadded << " used), ctx " << c.n_ctx_train << "\n"
+          << "  moe: " << c.n_expert << " experts, top " << c.n_expert_used << ", expert ff " << c.expert_ff << ", weights scale "
+          << c.expert_weights_scale << ", situ beta " << c.situ_beta << " / " << c.situ_linear_beta << "\n"
+          << "  attention: heads " << c.n_head[0] << " q / " << c.n_head_kv[0] << " kv x " << c.head_dim << ", swa " << c.n_swa
+          << ", rel " << c.rel_length << " x " << c.rel_extent << ", qk clip " << c.qk_clip << ", rel clip " << c.rel_clip
+          << ", log scale floor " << c.log_scale_floor << " alpha " << c.log_scale_alpha << "\n"
+          << "  shortconv " << c.l_cache << ", attn_res block " << c.attn_res_block << ", softcap " << c.softcap << ", eps " << c.eps
+          << "\n  full-attention blocks:";
+        for (int b = 0; b < c.n_block; ++b) if (!c.is_swa[b]) o << " " << b;
+    }
+    return o.str();
+}
+
+} // namespace g9

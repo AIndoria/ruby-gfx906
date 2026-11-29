@@ -1,0 +1,71 @@
+// Model configs, every shape read from GGUF metadata (nothing hard-coded).
+#pragma once
+#include <string>
+#include <vector>
+#include <cstdint>
+#include "gguf_file.h"
+
+namespace g9 {
+
+enum class Arch { QWEN35, INKLING };
+
+// Qwen3.8 dense hybrid (arch "qwen35"): gated-delta-net layers + full attention every N, optional MTP (nextn) blocks.
+struct QwenConfig {
+    int n_layer_all = 0;       // block_count (trunk + nextn)
+    int n_nextn = 0;           // nextn_predict_layers (MTP blocks after the trunk)
+    int n_layer = 0;           // trunk layers
+    int n_embd = 0, n_ff = 0, n_vocab = 0, n_ctx_train = 0;
+    int n_head = 0, n_head_kv = 0, head_dim = 0;   // full attention; q projection is 2*head_dim per head (q + gate)
+    float eps = 0;
+    float rope_base = 0;
+    int rope_dims = 0;         // rotated dims of head_dim
+    int rope_sections[4] = {0, 0, 0, 0};
+    int ssm_conv = 0;          // conv kernel
+    int ssm_inner = 0;         // value dim (= n_v_heads * head_v_dim)
+    int ssm_state = 0;         // head_k_dim = head_v_dim(state)
+    int ssm_v_heads = 0;       // time_step_rank
+    int ssm_k_heads = 0;       // group_count
+    std::vector<bool> is_recr; // per block (n_layer_all); nextn blocks are attention
+    bool has_mtp = false;      // the nextn block's tensors are present
+    float attn_scale = 0;      // 1/sqrt(head_dim) unless attention.scale is given
+
+    int head_v_dim() const { return ssm_inner / ssm_v_heads; }
+    int key_dim() const { return ssm_state * ssm_k_heads; }
+    int conv_dim() const { return 2 * key_dim() + ssm_inner; }
+    int n_attn_layers() const;
+    size_t gdn_state_bytes() const;   // one sequence, all recurrent layers: ssm (fp32) + conv
+    size_t kv_bytes_per_token(int k_bytes_x2, int v_bytes_x2) const;   // per token, bytes x2 (to allow 8.5/32 types)
+};
+
+// Inkling 2 Mini, arch "inkling2" (num_loops/loop.core_*) or "inkling2_loop" (loop.count/start/end/varying).
+// Blocks are stored once; blocks [loop_start, loop_end) run loop_count times. Per-block arrays are normalised to n_block.
+struct InklingConfig {
+    std::string arch_key;
+    int n_block = 0;           // stored blocks (tensor table)
+    int n_eval = 0;            // layer evaluations per token
+    int loop_start = 0, loop_end = 0, loop_count = 1, gate_rank = 0;
+    bool loop_varying = false;
+    int n_embd = 0, n_ff = 0, n_vocab = 0, n_vocab_unpadded = 0, n_ctx_train = 0;
+    int n_expert = 0, n_expert_used = 0, expert_ff = 0;
+    std::vector<int> n_head, n_head_kv;   // per block
+    std::vector<bool> is_swa;             // per block
+    int head_dim = 0, head_dim_swa = 0;
+    int n_swa = 0, l_cache = 0, attn_res_block = 0;
+    int rel_length = 0, rel_extent = 0, log_scale_floor = 0;
+    float eps = 0, expert_weights_scale = 0, situ_beta = 0, situ_linear_beta = 0, softcap = 0;
+    float qk_clip = 0, rel_clip = 0, log_scale_alpha = 0;
+    int rope_dims = 0;
+
+    std::vector<int> eval_block() const;  // block index for each evaluation
+};
+
+struct ModelConfig {
+    Arch arch;
+    QwenConfig qwen;
+    InklingConfig ink;
+    std::string summary() const;
+};
+
+ModelConfig load_config(const GGUFFile & f);   // throws on anything inconsistent
+
+} // namespace g9

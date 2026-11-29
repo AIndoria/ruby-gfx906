@@ -1,0 +1,63 @@
+cmake_minimum_required(VERSION 3.21)
+project(g9 LANGUAGES C CXX HIP)
+
+# g9: a gfx906 (MI50) inference engine. Our own GPU code; llama.cpp (vendored, CPU only) provides the GGUF reader,
+# the reference dequantisers (the correctness oracle), the tokenizer, chat templates and the sampler.
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_HIP_STANDARD 17)
+if (NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release)
+endif()
+set(CMAKE_HIP_ARCHITECTURES gfx906)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+# ---- vendored llama.cpp, CPU only ----
+set(BUILD_SHARED_LIBS     OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_TESTS     OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_TOOLS     OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_EXAMPLES  OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_SERVER    OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_APP       OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_COMMON    ON  CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_MTMD      OFF CACHE BOOL "" FORCE)
+set(LLAMA_OPENSSL         OFF CACHE BOOL "" FORCE)
+set(LLAMA_ALL_WARNINGS    OFF CACHE BOOL "" FORCE)
+set(GGML_HIP              OFF CACHE BOOL "" FORCE)
+set(GGML_CUDA             OFF CACHE BOOL "" FORCE)
+set(GGML_NATIVE           ON  CACHE BOOL "" FORCE)
+set(GGML_OPENMP           ON  CACHE BOOL "" FORCE)
+add_subdirectory(third_party/llama.cpp EXCLUDE_FROM_ALL)
+
+set(LCPP ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp)
+
+# ---- our library ----
+set(G9_SOURCES src/gguf_file.cpp src/config.cpp src/repack.cpp)
+foreach(f src/planner.cpp src/ckpt.cpp src/device.hip src/mv.hip src/ops.hip src/model.cpp src/qwen35.hip)
+    if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${f})
+        list(APPEND G9_SOURCES ${f})
+    endif()
+endforeach()
+find_package(OpenMP REQUIRED)
+add_library(g9core STATIC ${G9_SOURCES})
+target_include_directories(g9core PUBLIC src ${LCPP}/ggml/include ${LCPP}/include ${LCPP}/common)
+target_include_directories(g9core PRIVATE ${LCPP}/ggml/src ${LCPP}/ggml/src/ggml-cuda)
+target_compile_definitions(g9core PRIVATE $<$<COMPILE_LANGUAGE:HIP>:GGML_USE_HIP>)
+target_compile_options(g9core PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unused-result -Wno-unused-function -Wno-pass-failed>)
+find_package(hip REQUIRED)
+target_link_libraries(g9core PUBLIC ggml-base ggml llama hip::host OpenMP::OpenMP_CXX)
+
+function(g9_tool name)
+    if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tools/${name}.cpp)
+        add_executable(${name} tools/${name}.cpp)
+        target_link_libraries(${name} PRIVATE g9core ${ARGN})
+        set_target_properties(${name} PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    endif()
+endfunction()
+
+g9_tool(g9-info)
+g9_tool(g9-repack-test)
+g9_tool(g9-mvtest)
+g9_tool(g9-kld llama-common)
+g9_tool(g9-gen llama-common)

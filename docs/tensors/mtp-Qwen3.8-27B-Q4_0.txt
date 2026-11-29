@@ -1,0 +1,18 @@
+output.weight Q3_K [5120, 248320] 546304000
+output_norm.weight F32 [5120] 20480
+token_embd.weight Q3_K [5120, 248320] 546304000
+blk.64.attn_k.weight Q6_K [5120, 1024] 4300800
+blk.64.attn_k_norm.weight F32 [256] 1024
+blk.64.attn_norm.weight F32 [5120] 20480
+blk.64.attn_output.weight Q6_K [6144, 5120] 25804800
+blk.64.attn_q.weight Q6_K [5120, 12288] 51609600
+blk.64.attn_q_norm.weight F32 [256] 1024
+blk.64.attn_v.weight Q6_K [5120, 1024] 4300800
+blk.64.ffn_down.weight Q4_K [17408, 5120] 50135040
+blk.64.ffn_gate.weight Q4_K [5120, 17408] 50135040
+blk.64.ffn_up.weight Q4_K [5120, 17408] 50135040
+blk.64.nextn.eh_proj.weight Q4_K [10240, 5120] 29491200
+blk.64.nextn.enorm.weight F32 [5120] 20480
+blk.64.nextn.hnorm.weight F32 [5120] 20480
+blk.64.nextn.shared_head_norm.weight F32 [5120] 20480
+blk.64.post_attention_norm.weight F32 [5120] 20480
