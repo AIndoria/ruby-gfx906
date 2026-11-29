@@ -228,9 +228,9 @@ V4Layout pick_layout(ggml_type t, int64_t K, int64_t N, int64_t n_mat) {
     // (5120 x 17408) stay ROW for IQ4_XS / Q4_K / Q5_K (v4 0-4% ahead alone) so the fused gate+up+SWIGLU kernel runs.
     bool row = can;
     if (can && N > 1024) {
-        const bool down = K > N, gu = K == 5120 && N == 17408;
+        const bool down = K >= 2 * N, gu = K == 5120 && N == 17408;   // down: the ffn_down shape (17408 x 5120)
         switch (t) {
-            case GGML_TYPE_IQ2_S:  row = false; break;                                  // v4 x1.1-1.3
+            case GGML_TYPE_IQ2_S:  row = N == 12288; break;                             // else v4 x1.1-1.3
             case GGML_TYPE_IQ2_XS: row = N == 5120 || N == 12288; break;                // else v4 x1.1-1.2
             case GGML_TYPE_IQ4_NL: row = false; break;                                  // v4 x1.1-1.3
             case GGML_TYPE_IQ4_XS: row = N == 12288 || K == 6144 || N > 65536 || gu; break;
