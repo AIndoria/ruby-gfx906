@@ -44,6 +44,10 @@ std::vector<int32_t> Text::chat_tokens(const std::vector<ChatMsg> & msgs, bool a
     in.enable_thinking = thinking;
     const common_chat_params p = common_chat_templates_apply(tmpl_, in);
     if (rendered) *rendered = p.prompt.str();
+    return prompt_tokens(p);
+}
+
+std::vector<int32_t> Text::prompt_tokens(const common_chat_params & p) const {
     std::vector<int32_t> out;
     bool first = true;
     for (auto & part : p.prompt.parts) {

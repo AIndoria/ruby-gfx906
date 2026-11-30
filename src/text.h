@@ -11,6 +11,7 @@ struct llama_vocab;
 struct llama_sampler;
 struct common_chat_templates;
 struct common_chat_templates_deleter;
+struct common_chat_params;
 
 namespace g9 {
 
@@ -40,6 +41,9 @@ public:
     // Returns tokens (BOS per the GGUF's add_bos).
     std::vector<int32_t> chat_tokens(const std::vector<ChatMsg> & msgs, bool add_generation_prompt, bool enable_thinking,
                                      std::string * rendered = nullptr) const;
+
+    common_chat_templates * templates() const { return tmpl_; }
+    std::vector<int32_t> prompt_tokens(const common_chat_params & p) const;   // a rendered template's tokens
 
 private:
     llama_model * model_ = nullptr;
