@@ -52,6 +52,6 @@
 <text x="652.0" y="520" font-size="11" text-anchor="middle" fill="#898781">11-30</text>
 <circle cx="652.0" cy="387.8" r="4" fill="#2A78D6" stroke="#FCFCFB" stroke-width="2"/>
 <text x="661.0" y="391.8" font-size="12" font-weight="400" fill="#52514E">34.4</text>
-<circle cx="652.0" cy="357.2" r="4" fill="#D4143F" stroke="#FCFCFB" stroke-width="2"/>
-<text x="661.0" y="361.2" font-size="12" font-weight="600" fill="#0B0B0B">43.6</text>
+<circle cx="652.0" cy="357.6" r="4" fill="#D4143F" stroke="#FCFCFB" stroke-width="2"/>
+<text x="661.0" y="361.6" font-size="12" font-weight="600" fill="#0B0B0B">43.5</text>
 </svg>

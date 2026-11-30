@@ -23,11 +23,11 @@ the mean KL divergence of Ruby's output against a llama.cpp reference (lower is 
 
 | | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
 |---|--:|--:|--:|--:|---|
-| Decode with MTP depth 1 (prose) | **47.6** | 34.3 | **1.39×** | 0.00055 | 2026-11-30 · `fa86023` |
-| Decode | **38.6** | 29.9 | **1.29×** | 0.00055 | 2026-11-30 · `fa86023` |
+| Decode with MTP depth 1 (prose) | **47.6** | 34.3 | **1.39×** | 0.00055 | 2026-11-30 · `3bb62bf` |
+| Decode | **38.5** | 29.9 | **1.29×** | 0.00055 | 2026-11-30 · `3bb62bf` |
 | Prefill, 512 tokens | **298.2** | 232 | **1.29×** | 0.00049 | 2026-11-30 · `a24bca4` |
 | Prefill, 8K tokens (sustained) | **254.9** | 191 | **1.33×** |  | 2026-11-30 · `a24bca4` |
-| MTP depth 1 verify a cycle, ms (lower is better) | **32.52** |  |  | 0.00055 | 2026-11-30 · `fa86023` |
+| MTP depth 1 verify a cycle, ms (lower is better) | **32.42** |  |  | 0.00055 | 2026-11-30 · `3bb62bf` |
 | pp24 | **61.1** |  |  |  | 2026-11-30 · `ab8ae71` |
 | pp8 | **62.5** |  |  |  | 2026-11-30 · `ab8ae71` |
 
@@ -42,10 +42,20 @@ At long context:
 | Decode at 128K | **17.3** |  |  |  | 2026-11-30 · `2577fe6` |
 | Decode at 258K | **11.9** |  |  |  | 2026-11-30 · `2577fe6` |
 
-<details><summary>All 57 runs</summary>
+<details><summary>All 67 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-11-30 | `3bb62bf` | mtp_verify_ms | empty | 49.15 |  | 0.00055 | MTP depth 3 prose; verify body ms a cycle (G9_MTP_PROF); cycle total 57.91 ms; ROW reduce-scatter at 3 columns |
+| 2026-11-30 | `3bb62bf` | mtp_verify_ms | empty | 41.5 |  | 0.00055 | MTP depth 2 prose; verify body ms a cycle (G9_MTP_PROF); cycle total 47.52 ms; ROW reduce-scatter at 3 columns |
+| 2026-11-30 | `3bb62bf` | mtp_verify_ms | empty | 32.42 |  | 0.00055 | MTP depth 1 prose; verify body ms a cycle (G9_MTP_PROF); cycle total 36.17 ms; ROW reduce-scatter at 3 columns |
+| 2026-11-30 | `3bb62bf` | Decode with MTP | empty | 52.5 |  | 0.00055 | MTP depth 3 code; 69.0 % accepted; token-identical to plain greedy; ROW reduce-scatter at 3 columns |
+| 2026-11-30 | `3bb62bf` | Decode with MTP | empty | 54.9 |  | 0.00055 | MTP depth 2 code; 82.7 % accepted; token-identical to plain greedy; ROW reduce-scatter at 3 columns |
+| 2026-11-30 | `3bb62bf` | Decode with MTP | empty | 52 | 35.2 | 0.00055 | MTP depth 1 code; 89.7 % accepted; token-identical to plain greedy; fork llama-server draft-mtp n-max 1; ROW reduce-scatter at 3 columns |
+| 2026-11-30 | `3bb62bf` | Decode with MTP | empty | 39.4 |  | 0.00055 | MTP depth 3 prose; 42.9 % accepted; token-identical to plain greedy; ROW reduce-scatter at 3 columns |
+| 2026-11-30 | `3bb62bf` | Decode with MTP | empty | 43.3 |  | 0.00055 | MTP depth 2 prose; 54.8 % accepted; token-identical to plain greedy; ROW reduce-scatter at 3 columns |
+| 2026-11-30 | `3bb62bf` | Decode with MTP | empty | 47.6 | 34.3 | 0.00055 | MTP depth 1 prose; 73.0 % accepted; token-identical to plain greedy; fork llama-server draft-mtp n-max 1; ROW reduce-scatter at 3 columns |
+| 2026-11-30 | `3bb62bf` | Decode | empty | 38.5 | 29.9 | 0.00055 | tg128 prose run 1 38.5 run 2 38.5; ROW reduce-scatter at 3 columns |
 | 2026-11-30 | `fa86023` | mtp_verify_ms | empty | 49.25 |  | 0.00055 | MTP depth 3 prose; verify body ms a cycle (G9_MTP_PROF); cycle total 57.98 ms; ROW reduce-scatter epilogue |
 | 2026-11-30 | `fa86023` | mtp_verify_ms | empty | 42.89 |  | 0.00055 | MTP depth 2 prose; verify body ms a cycle (G9_MTP_PROF); cycle total 49.02 ms; ROW reduce-scatter epilogue |
 | 2026-11-30 | `fa86023` | mtp_verify_ms | empty | 32.52 |  | 0.00055 | MTP depth 1 prose; verify body ms a cycle (G9_MTP_PROF); cycle total 36.26 ms; ROW reduce-scatter epilogue |
@@ -110,8 +120,8 @@ At long context:
 
 | | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
 |---|--:|--:|--:|--:|---|
-| Decode with MTP depth 1 (prose) | **47.3** | 30.2 | **1.57×** | 0.00033 | 2026-11-30 · `fa86023` |
-| Decode | **38.8** | 29.9 | **1.30×** | 0.00033 | 2026-11-30 · `fa86023` |
+| Decode with MTP depth 1 (prose) | **47.3** | 30.2 | **1.57×** | 0.00033 | 2026-11-30 · `3bb62bf` |
+| Decode | **38.7** | 29.9 | **1.29×** | 0.00033 | 2026-11-30 · `3bb62bf` |
 | Prefill, 512 tokens | **288.1** | 191 | **1.51×** | 0.00034 | 2026-11-30 · `a24bca4` |
 | Prefill, 8K tokens (sustained) | **231** | 190 | **1.22×** |  | 2026-11-30 · `0c9aa0a` |
 
@@ -122,10 +132,17 @@ At long context:
 | Decode with MTP at 32K | **35** |  |  |  | 2026-11-30 · `2577fe6` |
 | Decode at 32K | **29.6** | 18.2 | **1.63×** |  | 2026-11-30 · `2577fe6` |
 
-<details><summary>All 33 runs</summary>
+<details><summary>All 40 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-11-30 | `3bb62bf` | Decode with MTP | empty | 50.1 |  | 0.00033 | MTP depth 3 code; 74.2 % accepted; token-identical to plain greedy; ROW reduce-scatter at 3 columns |
+| 2026-11-30 | `3bb62bf` | Decode with MTP | empty | 52.3 |  | 0.00033 | MTP depth 2 code; 80.6 % accepted; token-identical to plain greedy; ROW reduce-scatter at 3 columns |
+| 2026-11-30 | `3bb62bf` | Decode with MTP | empty | 50.8 | 34.2 | 0.00033 | MTP depth 1 code; 88.2 % accepted; token-identical to plain greedy; fork llama-server draft-mtp n-max 1; ROW reduce-scatter at 3 columns |
+| 2026-11-30 | `3bb62bf` | Decode with MTP | empty | 37.8 |  | 0.00033 | MTP depth 3 prose; 49.1 % accepted; token-identical to plain greedy; ROW reduce-scatter at 3 columns |
+| 2026-11-30 | `3bb62bf` | Decode with MTP | empty | 44.2 |  | 0.00033 | MTP depth 2 prose; 62.1 % accepted; token-identical to plain greedy; ROW reduce-scatter at 3 columns |
+| 2026-11-30 | `3bb62bf` | Decode with MTP | empty | 47.3 | 30.2 | 0.00033 | MTP depth 1 prose; 76.7 % accepted; token-identical to plain greedy; fork llama-server draft-mtp n-max 1; ROW reduce-scatter at 3 columns |
+| 2026-11-30 | `3bb62bf` | Decode | empty | 38.7 | 29.9 | 0.00033 | tg128 prose run 1 38.6 run 2 38.7; ROW reduce-scatter at 3 columns |
 | 2026-11-30 | `fa86023` | Decode with MTP | empty | 49.9 |  | 0.00033 | MTP depth 3 code; 74.2 % accepted; token-identical to plain greedy; ROW reduce-scatter epilogue |
 | 2026-11-30 | `fa86023` | Decode with MTP | empty | 50.6 |  | 0.00033 | MTP depth 2 code; 80.6 % accepted; token-identical to plain greedy; ROW reduce-scatter epilogue |
 | 2026-11-30 | `fa86023` | Decode with MTP | empty | 50.8 | 34.2 | 0.00033 | MTP depth 1 code; 88.2 % accepted; token-identical to plain greedy; fork llama-server draft-mtp n-max 1; ROW reduce-scatter epilogue |
@@ -166,8 +183,8 @@ At long context:
 
 | | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
 |---|--:|--:|--:|--:|---|
-| Decode with MTP depth 1 (prose) | **48** | 31.6 | **1.52×** | 0.00042 | 2026-11-30 · `fa86023` |
-| Decode | **38.7** | 29.3 | **1.32×** | 0.00042 | 2026-11-30 · `fa86023` |
+| Decode with MTP depth 1 (prose) | **48** | 31.6 | **1.52×** | 0.00042 | 2026-11-30 · `3bb62bf` |
+| Decode | **38.7** | 29.3 | **1.32×** | 0.00042 | 2026-11-30 · `3bb62bf` |
 | Prefill, 512 tokens | **287** | 195.5 | **1.47×** | 0.00045 | 2026-11-30 · `a24bca4` |
 | Prefill, 8K tokens (sustained) | **227.6** | 192.6 | **1.18×** |  | 2026-11-30 · `0c9aa0a` |
 
@@ -178,10 +195,17 @@ At long context:
 | Decode with MTP at 32K | **33.7** |  |  |  | 2026-11-30 · `2577fe6` |
 | Decode at 32K | **29.8** | 17.4 | **1.71×** |  | 2026-11-30 · `2577fe6` |
 
-<details><summary>All 39 runs</summary>
+<details><summary>All 46 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-11-30 | `3bb62bf` | Decode with MTP | empty | 53.2 |  | 0.00042 | MTP depth 3 code; 74.2 % accepted; token-identical to plain greedy; ROW reduce-scatter at 3 columns |
+| 2026-11-30 | `3bb62bf` | Decode with MTP | empty | 55.1 |  | 0.00042 | MTP depth 2 code; 84.4 % accepted; token-identical to plain greedy; ROW reduce-scatter at 3 columns |
+| 2026-11-30 | `3bb62bf` | Decode with MTP | empty | 53 | 34.4 | 0.00042 | MTP depth 1 code; 93.9 % accepted; token-identical to plain greedy; fork llama-server draft-mtp n-max 1; ROW reduce-scatter at 3 columns |
+| 2026-11-30 | `3bb62bf` | Decode with MTP | empty | 42.7 |  | 0.00042 | MTP depth 3 prose; 52.0 % accepted; token-identical to plain greedy; ROW reduce-scatter at 3 columns |
+| 2026-11-30 | `3bb62bf` | Decode with MTP | empty | 44.9 |  | 0.00042 | MTP depth 2 prose; 58.5 % accepted; token-identical to plain greedy; ROW reduce-scatter at 3 columns |
+| 2026-11-30 | `3bb62bf` | Decode with MTP | empty | 48 | 31.6 | 0.00042 | MTP depth 1 prose; 75.3 % accepted; token-identical to plain greedy; fork llama-server draft-mtp n-max 1; ROW reduce-scatter at 3 columns |
+| 2026-11-30 | `3bb62bf` | Decode | empty | 38.7 | 29.3 | 0.00042 | tg128 prose run 1 38.1 run 2 38.7; ROW reduce-scatter at 3 columns |
 | 2026-11-30 | `fa86023` | Decode with MTP | empty | 53.3 |  | 0.00042 | MTP depth 3 code; 74.2 % accepted; token-identical to plain greedy; ROW reduce-scatter epilogue |
 | 2026-11-30 | `fa86023` | Decode with MTP | empty | 53.5 |  | 0.00042 | MTP depth 2 code; 84.4 % accepted; token-identical to plain greedy; ROW reduce-scatter epilogue |
 | 2026-11-30 | `fa86023` | Decode with MTP | empty | 53 | 34.4 | 0.00042 | MTP depth 1 code; 93.9 % accepted; token-identical to plain greedy; fork llama-server draft-mtp n-max 1; ROW reduce-scatter epilogue |
@@ -228,8 +252,8 @@ At long context:
 
 | | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
 |---|--:|--:|--:|--:|---|
-| Decode with MTP depth 1 (prose) | **43.6** | 34.4 | **1.27×** | 0.0005 | 2026-11-30 · `fa86023` |
-| Decode | **34.9** | 30.3 | **1.15×** | 0.0005 | 2026-11-30 · `fa86023` |
+| Decode with MTP depth 1 (prose) | **43.5** | 34.4 | **1.26×** | 0.0005 | 2026-11-30 · `3bb62bf` |
+| Decode | **34.9** | 30.3 | **1.15×** | 0.0005 | 2026-11-30 · `3bb62bf` |
 | Prefill, 512 tokens | **278.9** | 208.6 | **1.34×** | 0.00047 | 2026-11-30 · `a24bca4` |
 | Prefill, 8K tokens (sustained) | **239** | 203 | **1.18×** |  | 2026-11-30 · `0c9aa0a` |
 | pp8 | **52.6** |  |  |  | 2026-11-30 · `ab8ae71` |
@@ -241,10 +265,17 @@ At long context:
 | Decode with MTP at 32K | **31.8** |  |  |  | 2026-11-30 · `2577fe6` |
 | Decode at 32K | **27.6** | 17.2 | **1.60×** |  | 2026-11-30 · `2577fe6` |
 
-<details><summary>All 34 runs</summary>
+<details><summary>All 41 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-11-30 | `3bb62bf` | Decode with MTP | empty | 47.8 |  | 0.0005 | MTP depth 3 code; 78.9 % accepted; token-identical to plain greedy; ROW reduce-scatter at 3 columns |
+| 2026-11-30 | `3bb62bf` | Decode with MTP | empty | 45.3 |  | 0.0005 | MTP depth 2 code; 80.6 % accepted; token-identical to plain greedy; ROW reduce-scatter at 3 columns |
+| 2026-11-30 | `3bb62bf` | Decode with MTP | empty | 45.4 | 34 | 0.0005 | MTP depth 1 code; 89.7 % accepted; token-identical to plain greedy; fork llama-server draft-mtp n-max 1; ROW reduce-scatter at 3 columns |
+| 2026-11-30 | `3bb62bf` | Decode with MTP | empty | 38.4 |  | 0.0005 | MTP depth 3 prose; 58.2 % accepted; token-identical to plain greedy; ROW reduce-scatter at 3 columns |
+| 2026-11-30 | `3bb62bf` | Decode with MTP | empty | 39.4 |  | 0.0005 | MTP depth 2 prose; 65.2 % accepted; token-identical to plain greedy; ROW reduce-scatter at 3 columns |
+| 2026-11-30 | `3bb62bf` | Decode with MTP | empty | 43.5 | 34.4 | 0.0005 | MTP depth 1 prose; 80.3 % accepted; token-identical to plain greedy; fork llama-server draft-mtp n-max 1; ROW reduce-scatter at 3 columns |
+| 2026-11-30 | `3bb62bf` | Decode | empty | 34.9 | 30.3 | 0.0005 | tg128 prose run 1 33.5 run 2 34.9; ROW reduce-scatter at 3 columns |
 | 2026-11-30 | `fa86023` | Decode with MTP | empty | 47.8 |  | 0.0005 | MTP depth 3 code; 78.9 % accepted; token-identical to plain greedy; ROW reduce-scatter epilogue |
 | 2026-11-30 | `fa86023` | Decode with MTP | empty | 43.6 |  | 0.0005 | MTP depth 2 code; 80.6 % accepted; token-identical to plain greedy; ROW reduce-scatter epilogue |
 | 2026-11-30 | `fa86023` | Decode with MTP | empty | 45.3 | 34 | 0.0005 | MTP depth 1 code; 89.7 % accepted; token-identical to plain greedy; fork llama-server draft-mtp n-max 1; ROW reduce-scatter epilogue |
