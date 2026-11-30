@@ -578,6 +578,37 @@ G9_DQ8(GGML_TYPE_IQ1_M, true, false) {
         for (int j = 0; j < 8; ++j) q[8 * l + j] = 8 * g1(g, j) + dq[l];
     }
 }
+// V3 (ruby): D of the 256-weight superblock at b such that every sub-block scale is D times a small integer, exactly
+// (the 0.5 / 0.25 / 0.125 factors are powers of two). The per-16 GEMM then accumulates integer sub-scale products in
+// units of D and rescales once a superblock. QK-32 types (Q8_0, Q4_0, ...) have a scale a block: not V3.
+template <ggml_type T> struct DQ8D { static constexpr bool ok = false; static __device__ __forceinline__ float d(const uint8_t *) { return 0.0f; } };
+#define G9_DQ8D(T, EXPR) template <> struct DQ8D<T> { static constexpr bool ok = true; \
+    static __device__ __forceinline__ float d(const uint8_t * b) { return EXPR; } };
+G9_DQ8D(GGML_TYPE_Q2_K, ldh(b + 80))
+G9_DQ8D(GGML_TYPE_Q3_K, ldh(b + 108))
+G9_DQ8D(GGML_TYPE_Q4_K, ldh(b))
+G9_DQ8D(GGML_TYPE_Q5_K, ldh(b))
+G9_DQ8D(GGML_TYPE_Q6_K, ldh(b + 208))
+G9_DQ8D(GGML_TYPE_IQ4_XS, ldh(b))
+G9_DQ8D(GGML_TYPE_IQ2_XXS, ldh(b) * 0.125f)
+G9_DQ8D(GGML_TYPE_IQ2_XS, ldh(b) * 0.125f)
+G9_DQ8D(GGML_TYPE_IQ2_S, ldh(b) * 0.125f)
+G9_DQ8D(GGML_TYPE_IQ3_XXS, ldh(b) * 0.25f)
+G9_DQ8D(GGML_TYPE_IQ3_S, ldh(b))
+G9_DQ8D(GGML_TYPE_IQ1_S, ldh(b) * 0.125f)
+#undef G9_DQ8D
+template <> struct DQ8D<GGML_TYPE_IQ1_M> { static constexpr bool ok = true;
+    static __device__ __forceinline__ float d(const uint8_t * b) {
+        uint32_t scw[4];
+        for (int k = 0; k < 4; ++k) scw[k] = ld16(b + 48 + 2 * k);
+        __half_raw hr; hr.x = (uint16_t) ((scw[0] >> 12) | ((scw[1] >> 8) & 0x00f0) | ((scw[2] >> 4) & 0x0f00) | (scw[3] & 0xf000));
+        return __half2float(__half(hr)) * 0.125f;
+    } };
+static __device__ __forceinline__ float dq8d_r4(const uint8_t * b, int kind) {   // R4: kind 1 IQ3_XXS, 2 IQ3_S, else IQ2
+    const float d = ldh(b);
+    return kind == 1 ? d * 0.25f : kind == 2 ? d : d * 0.125f;
+}
+
 static __device__ __forceinline__ void dq8_r4(const uint8_t * b, int kind, int s, int * q, float * sc) {
     const float d = ldh(b);
     const bool H = kind >= 4;
@@ -599,27 +630,33 @@ static __device__ __forceinline__ void dq8_r4(const uint8_t * b, int kind, int s
 // one 32-weight sub-block a thread (consecutive threads: consecutive sub-blocks of a row). wq [N][K]; ws [N][K/32 * SP];
 // wm [N][K/16] (nullptr: none)
 template <ggml_type T>
+// V3 (wsi != nullptr): wsi int8 [N][K/16] sub-scales and wsd [N][K/256] superblock D instead of ws
 __global__ void __launch_bounds__(256) k_q8w(const uint8_t * __restrict__ mat, DqP p, int8_t * __restrict__ wq, float * __restrict__ ws,
-                                             float * __restrict__ wm, int sp) {
+                                             float * __restrict__ wm, int sp, int8_t * __restrict__ wsi, float * __restrict__ wsd) {
     const int64_t ns = p.K / 32, i = (int64_t) blockIdx.x * 256 + threadIdx.x;
     if (i >= p.N * ns) return;
     const int64_t n = i / ns;
     const int s = (int) (i % ns);
     int q[32];
-    float sc[2], mn[2] = {0.0f, 0.0f};
+    float sc[2], mn[2] = {0.0f, 0.0f}, D = 0.0f;
     if (p.layout == 2) {
         const int rbs = p.r4 >= 4 ? 144 : 136;
-        dq8_r4(mat + n * p.row_bytes + (int64_t) (s / 8) * rbs, p.r4, s % 8, q, sc);
+        const uint8_t * b = mat + n * p.row_bytes + (int64_t) (s / 8) * rbs;
+        dq8_r4(b, p.r4, s % 8, q, sc);
+        if (wsi) D = dq8d_r4(b, p.r4);
     } else {
         constexpr int QK = DQ<T>::qk, BS = DQ<T>::bs;
         const int64_t blk = (int64_t) s * 32 / QK;
         const int sub = (s * 32 % QK) / 32;
-        if (p.layout == 0) DQ8<T>::run(mat + n * p.row_bytes + blk * BS, sub, q, sc, mn);
-        else {
+        if (p.layout == 0) {
+            DQ8<T>::run(mat + n * p.row_bytes + blk * BS, sub, q, sc, mn);
+            if (wsi) D = DQ8D<T>::d(mat + n * p.row_bytes + blk * BS);
+        } else {
             uint32_t lb[(BS + 3) / 4 + 1];
             const int64_t off = blk * BS, w0 = off / 4, w1 = (off + BS - 1) / 4;
             for (int64_t w = w0; w <= w1; ++w) lb[w - w0] = v4_word(mat, p, n, 4 * w);
             DQ8<T>::run((const uint8_t *) lb + (off & 3), sub, q, sc, mn);
+            if (wsi) D = DQ8D<T>::d((const uint8_t *) lb + (off & 3));
         }
     }
     int pk[8];
@@ -627,9 +664,15 @@ __global__ void __launch_bounds__(256) k_q8w(const uint8_t * __restrict__ mat, D
     for (int k = 0; k < 8; ++k) pk[k] = (q[4 * k] & 0xFF) | (q[4 * k + 1] & 0xFF) << 8 | (q[4 * k + 2] & 0xFF) << 16 | (q[4 * k + 3] & 0xFF) << 24;
     int4 * o = (int4 *) (wq + n * p.K + (int64_t) s * 32);
     o[0] = make_int4(pk[0], pk[1], pk[2], pk[3]); o[1] = make_int4(pk[4], pk[5], pk[6], pk[7]);
-    float * so = ws + n * (ns * sp) + (int64_t) s * sp;
-    so[0] = sc[0];
-    if (sp == 2) so[1] = sc[1];
+    if (wsi) {   // sc = D * integer exactly; a zero superblock gets zero sub-scales (k_wr replaces its D)
+        wsi[n * (p.K / 16) + 2 * s] = (int8_t) (D == 0.0f ? 0 : (int) rintf(sc[0] / D));
+        wsi[n * (p.K / 16) + 2 * s + 1] = (int8_t) (D == 0.0f ? 0 : (int) rintf(sc[1] / D));
+        if (s % 8 == 0) wsd[n * (p.K / 256) + s / 8] = D;
+    } else {
+        float * so = ws + n * (ns * sp) + (int64_t) s * sp;
+        so[0] = sc[0];
+        if (sp == 2) so[1] = sc[1];
+    }
     if (wm) { wm[n * (p.K / 16) + 2 * s] = mn[0]; wm[n * (p.K / 16) + 2 * s + 1] = mn[1]; }
 }
 
@@ -751,6 +794,104 @@ k_mmq(const int8_t * __restrict__ wq, const float * __restrict__ ws, const int8_
     }
 }
 
+// V3: wr [N][nsb + 1] from wsd [N][nsb]: wr[s] = D'(s - 1) / D'(s) (wr[0] = 1), wr[nsb] = D'(nsb - 1); D' = the last
+// nonzero D (zero superblocks have zero sub-scales, so any D' works for them)
+__global__ void k_wr(const float * __restrict__ wsd, float * __restrict__ wr, int N, int nsb) {
+    const int n = blockIdx.x * 256 + threadIdx.x;
+    if (n >= N) return;
+    float prev = 1.0f;
+    for (int s = 0; s < nsb; ++s) {
+        const float d = wsd[(size_t) n * nsb + s], de = d != 0.0f ? d : prev;
+        wr[(size_t) n * (nsb + 1) + s] = s ? prev / de : 1.0f;
+        prev = de;
+    }
+    wr[(size_t) n * (nsb + 1) + nsb] = prev;
+}
+
+// V3 per-16 GEMM (ruby): as k_mmq<2>, but the sub-scales are int8 in units of the superblock D: a 16-weight dot times
+// its sub-scale is an integer, the two of a 32-block are summed as ints and take one fmaf with the activation scale;
+// acc is rescaled by D_prev / D_cur at every superblock and multiplied by the last D at the end. 18.1 vs 15.5 TOPS in
+// isolation (scratch mmq5). K % 256 == 0.
+__global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(2, 2), amdgpu_num_vgpr(128)))
+k_mmq3(const int8_t * __restrict__ wq, const int8_t * __restrict__ wsi, const float * __restrict__ wr, const int8_t * __restrict__ xq,
+       const float * __restrict__ xd, SplitOut so, int N, int K, int T) {
+    constexpr int BN = 128, BT = 64, KS = 128, KB = KS / 32;
+    __shared__ int4 lw[BN][KS / 16 + 1];
+    __shared__ int4 lx[BT][KS / 16 + 1];
+    __shared__ short lsm[KB * 2][BN];
+    __shared__ float lxd[KB][BT], lr[BN];
+    const int tid = threadIdx.x, n0 = blockIdx.x * BN, t0 = blockIdx.y * BT;
+    const int rg = tid % 16, tg = tid / 16;
+    const int nsb = K / 256;
+    float acc[8][4] = {};
+    for (int k0 = 0; k0 < K; k0 += KS) {
+        for (int i = tid; i < BN * KS / 16; i += 256) {
+            const int r = i / (KS / 16), c = i % (KS / 16);
+            lw[r][c] = *(const int4 *) (wq + (size_t) min(n0 + r, N - 1) * K + k0 + c * 16);
+        }
+        for (int i = tid; i < BT * KS / 16; i += 256) {
+            const int r = i / (KS / 16), c = i % (KS / 16);
+            lx[r][c] = *(const int4 *) (xq + (size_t) min(t0 + r, T - 1) * K + k0 + c * 16);
+        }
+        {   // 8 sub-scales a row: two ints a row, one a thread
+            const int r = tid / 2, c = tid % 2;
+            const int v = *(const int *) (wsi + (size_t) min(n0 + r, N - 1) * (K / 16) + k0 / 16 + 4 * c);
+#pragma unroll
+            for (int e = 0; e < 4; ++e) lsm[4 * c + e][r] = (short) (int8_t) (v >> 8 * e);
+        }
+        for (int i = tid; i < BT * KB; i += 256) { const int r = i / KB, c = i % KB; lxd[c][r] = xd[(size_t) min(t0 + r, T - 1) * (K / 32) + k0 / 32 + c]; }
+        const bool sb = (k0 & 255) == 0;
+        if (sb && tid < BN) lr[tid] = wr[(size_t) min(n0 + tid, N - 1) * (nsb + 1) + k0 / 256];
+        __syncthreads();
+        if (sb) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float r = lr[rg + 16 * i];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[i][j] *= r;
+            }
+        }
+#pragma unroll
+        for (int b = 0; b < KB; ++b) {
+            int4 x[4][2];
+            float d[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) { x[j][0] = lx[tg + 16 * j][2 * b]; x[j][1] = lx[tg + 16 * j][2 * b + 1]; d[j] = lxd[b][tg + 16 * j]; }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int4 w0 = lw[rg + 16 * i][2 * b], w1 = lw[rg + 16 * i][2 * b + 1];
+                const int m0 = lsm[2 * b][rg + 16 * i], m1 = lsm[2 * b + 1][rg + 16 * i];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    int s0 = 0, s1 = 0;
+                    s0 = __builtin_amdgcn_sdot4(w0.x, x[j][0].x, s0, false); s0 = __builtin_amdgcn_sdot4(w0.y, x[j][0].y, s0, false);
+                    s0 = __builtin_amdgcn_sdot4(w0.z, x[j][0].z, s0, false); s0 = __builtin_amdgcn_sdot4(w0.w, x[j][0].w, s0, false);
+                    s1 = __builtin_amdgcn_sdot4(w1.x, x[j][1].x, s1, false); s1 = __builtin_amdgcn_sdot4(w1.y, x[j][1].y, s1, false);
+                    s1 = __builtin_amdgcn_sdot4(w1.z, x[j][1].z, s1, false); s1 = __builtin_amdgcn_sdot4(w1.w, x[j][1].w, s1, false);
+                    const int sm = __mul24(s0, m0) + __mul24(s1, m1);   // |sm| < 2^24 for every V3 type: exact as a float
+                    acc[i][j] = fmaf((float) sm, d[j], acc[i][j]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int n = n0 + rg + 16 * i;
+        if (n >= N) continue;
+        const float D = wr[(size_t) n * (nsb + 1) + nsb];
+        int jj = 0;
+        while (jj + 1 < so.n && n >= so.c0[jj + 1]) ++jj;
+        const int64_t w = so.c0[jj + 1] - so.c0[jj];
+        float * y = so.y[jj] + (n - so.c0[jj]);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int t = t0 + tg + 16 * j;
+            if (t < T) y[(int64_t) t * w] = acc[i][j] * D;
+        }
+    }
+}
+
 bool dq8_supported(ggml_type t) {
     switch (t) {
         case GGML_TYPE_Q8_0: case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1: case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1: case GGML_TYPE_IQ4_NL:
@@ -779,18 +920,32 @@ static bool dq8_min(const V4Layout & L) {
         default: return false;
     }
 }
-// matrix 0 of W -> int8 weights at wq (+ scales ws, SP a 32-block; mins wm if not null)
-void dq8(const DevMat & W, int8_t * wq, float * ws, float * wm, int sp, hipStream_t st) {
+bool dq8_v3(const V4Layout & L) {   // superblock D x integer sub-scales (k_mmq3)
+    if (L.K % 256) return false;
+    if (L.row && L.r4) return true;
+    switch (L.type) {
+#define G9_C(T) case T: return DQ8D<T>::ok;
+        G9_C(GGML_TYPE_Q2_K) G9_C(GGML_TYPE_Q3_K) G9_C(GGML_TYPE_Q4_K) G9_C(GGML_TYPE_Q5_K) G9_C(GGML_TYPE_Q6_K) G9_C(GGML_TYPE_IQ4_XS)
+        G9_C(GGML_TYPE_IQ2_XXS) G9_C(GGML_TYPE_IQ2_XS) G9_C(GGML_TYPE_IQ2_S) G9_C(GGML_TYPE_IQ3_XXS) G9_C(GGML_TYPE_IQ3_S)
+        G9_C(GGML_TYPE_IQ1_S) G9_C(GGML_TYPE_IQ1_M)
+#undef G9_C
+        default: return false;
+    }
+}
+// matrix 0 of W -> int8 weights at wq (+ scales ws, SP a 32-block; mins wm if not null). V3 (wsi): int8 sub-scales a 16
+// at wsi [N][K/16] and the superblock D at wsd [N][K/256] instead of ws (sp must be 2)
+void dq8(const DevMat & W, int8_t * wq, float * ws, float * wm, int sp, hipStream_t st, int8_t * wsi, float * wsd) {
     const V4Layout & L = W.L;
     if (L.K % 32) throw std::runtime_error("dq8: K % 32");
     if (sp == 1 && dq8_s16(L)) throw std::runtime_error("dq8: a scale a 16 weights needs SP 2");
+    if (wsi && (sp != 2 || !dq8_v3(L))) throw std::runtime_error("dq8: V3 needs SP 2 and a superblock type");
     DqP p{L.N, L.K, L.row_bytes, L.row ? (L.r4 ? 2 : 0) : 1, L.r4, L.W, L.nsb_full, L.rg_bytes, L.blck, L.bs, L.N};
     const int64_t n = L.N * (L.K / 32);
     const dim3 gr((unsigned) ((n + 255) / 256));
     const uint8_t * mat = W.mat(0);
     float * m = dq8_min(L) ? wm : nullptr;
     switch (L.type) {
-#define G9_C(T) case T: k_q8w<T><<<gr, 256, 0, st>>>(mat, p, wq, ws, m, sp); break;
+#define G9_C(T) case T: k_q8w<T><<<gr, 256, 0, st>>>(mat, p, wq, ws, m, sp, wsi, wsd); break;
         G9_C(GGML_TYPE_Q8_0) G9_C(GGML_TYPE_Q4_0) G9_C(GGML_TYPE_Q4_1) G9_C(GGML_TYPE_Q5_0) G9_C(GGML_TYPE_Q5_1) G9_C(GGML_TYPE_IQ4_NL)
         G9_C(GGML_TYPE_IQ4_XS) G9_C(GGML_TYPE_Q2_K) G9_C(GGML_TYPE_Q3_K) G9_C(GGML_TYPE_Q4_K) G9_C(GGML_TYPE_Q5_K) G9_C(GGML_TYPE_Q6_K)
         G9_C(GGML_TYPE_IQ2_XXS) G9_C(GGML_TYPE_IQ2_XS) G9_C(GGML_TYPE_IQ2_S) G9_C(GGML_TYPE_IQ3_XXS) G9_C(GGML_TYPE_IQ3_S)
@@ -832,11 +987,27 @@ static void grow(DevBuf & b, size_t bytes, hipStream_t s) {
 size_t Gemm::Grp::bytes() const {
     const int64_t Nt = N(), K = w[0]->L.K;
     if (!i8) return (size_t) Nt * K * 2;
+    if (v3) return (size_t) Nt * K + (mn ? (size_t) Nt * (K / 16) * 4 : 0) + (size_t) Nt * (K / 16) + (size_t) Nt * (K / 256) * 4 +
+                   (size_t) Nt * (K / 256 + 1) * 4;
     return (size_t) Nt * K + (size_t) Nt * (K / 32) * sp * 4 + (mn ? (size_t) Nt * (K / 16) * 4 : 0);
 }
 
 void Gemm::dq_group(const Grp & g, void * dst, bool trans, hipStream_t s) {
     const int64_t Nt = g.N(), K = g.w[0]->L.K;
+    if (g.i8 && g.v3) {   // [wq Nt x K][wm Nt x K/16 f32 (affine only)][wsi Nt x K/16 i8][wsd Nt x K/256][wr Nt x (K/256 + 1)]
+        int8_t * wq = (int8_t *) dst;
+        float * wm = (float *) (wq + (size_t) Nt * K);
+        int8_t * wsi = (int8_t *) (wm + (g.mn ? (size_t) Nt * (K / 16) : 0));
+        float * wsd = (float *) (wsi + (size_t) Nt * (K / 16)), * wr = wsd + (size_t) Nt * (K / 256);
+        int64_t c = 0;
+        for (int j = 0; j < g.n; ++j) {
+            dq8(*g.w[j], wq + (size_t) c * K, nullptr, g.mn ? wm + (size_t) c * (K / 16) : nullptr, 2, s, wsi + (size_t) c * (K / 16),
+                wsd + (size_t) c * (K / 256));
+            c += g.w[j]->L.N;
+        }
+        k_wr<<<(unsigned) ((Nt + 255) / 256), 256, 0, s>>>(wsd, wr, (int) Nt, (int) (K / 256));
+        return;
+    }
     if (g.i8) {   // [wq Nt x K][ws Nt x K/32 sp][wm Nt x K/16]
         int8_t * wq = (int8_t *) dst;
         float * ws = (float *) (wq + (size_t) Nt * K), * wm = g.mn ? ws + (size_t) Nt * (K / 32) * g.sp : nullptr;
@@ -895,6 +1066,11 @@ void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t 
     }
     if (g.i8)
         for (int j = 0; j < nw; ++j) { if (dq8_s16(W[j]->L)) g.sp = 2; if (dq8_min(W[j]->L)) g.mn = true; }
+    static const bool v3on = !(getenv("G9_GEMM_V3") && !strcmp(getenv("G9_GEMM_V3"), "0"));   // per-16 groups on k_mmq3
+    if (g.i8 && g.sp == 2 && v3on) {
+        g.v3 = true;
+        for (int j = 0; j < nw; ++j) g.v3 = g.v3 && dq8_v3(W[j]->L);
+    }
     const int64_t N = g.N(), K = W[0]->L.K;
     static const bool f32out = getenv("G9_GEMM_OUT") && !strcmp(getenv("G9_GEMM_OUT"), "f32");
     static const bool notrans = getenv("G9_GEMM_NT") != nullptr;   // weights [N][K] (T, N GEMM) instead of [K][N] (N, N)
@@ -980,12 +1156,16 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
     }
     if (prof_) G9_CK(hipEventRecord(e1, st_));
     const int8_t * wq = (const int8_t *) wp;
-    const float * ws = (const float *) (wq + (size_t) N * K), * wm = ws + (size_t) N * (K / 32) * g.sp;
+    const float * ws = (const float *) (wq + (size_t) N * K), * wm = g.v3 ? ws : ws + (size_t) N * (K / 32) * g.sp;
     SplitOut so{};
     so.n = g.n; so.c0[0] = 0;
     for (int j = 0; j < g.n; ++j) { so.y[j] = out[j]; so.c0[j + 1] = so.c0[j] + g.w[j]->L.N; }
     const dim3 gr((unsigned) ((N + 127) / 128), (unsigned) ((nt + 63) / 64));
-    if (g.sp == 2) k_mmq<2><<<gr, 256, 0, st_>>>(wq, ws, xq, xd, so, (int) N, (int) K, nt);
+    if (g.v3) {
+        const int8_t * wsi = (const int8_t *) (ws + (g.mn ? (size_t) N * (K / 16) : 0));
+        const float * wr = (const float *) (wsi + (size_t) N * (K / 16)) + (size_t) N * (K / 256);
+        k_mmq3<<<gr, 256, 0, st_>>>(wq, wsi, wr, xq, xd, so, (int) N, (int) K, nt);
+    } else if (g.sp == 2) k_mmq<2><<<gr, 256, 0, st_>>>(wq, ws, xq, xd, so, (int) N, (int) K, nt);
     else k_mmq<1><<<gr, 256, 0, st_>>>(wq, ws, xq, xd, so, (int) N, (int) K, nt);
     if (g.mn) {   // + sum_k16 wm[n][k16] xs[t][k16], per affine member
         rocblas_handle h = (rocblas_handle) h_;

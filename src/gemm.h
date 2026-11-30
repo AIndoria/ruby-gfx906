@@ -13,7 +13,8 @@ bool dq_supported(ggml_type t);
 bool dq8_supported(ggml_type t);
 // int8 weights of matrix 0 of W (ruby): wq [N][K], ws [N][K/32 * sp] (scale a 32 or, sp 2, a 16 weights), wm [N][K/16]
 // (the additive constants of the affine types; untouched for the others)
-void dq8(const DevMat & W, int8_t * wq, float * ws, float * wm, int sp, hipStream_t st);
+void dq8(const DevMat & W, int8_t * wq, float * ws, float * wm, int sp, hipStream_t st, int8_t * wsi = nullptr, float * wsd = nullptr);
+bool dq8_v3(const V4Layout & L);   // superblock types: the V3 per-16 GEMM (int8 sub-scales x a D a superblock)
 // matrix mat of W -> out, fp16. trans = false: [N][K] row-major; trans = true: [K][N] row-major
 // ldo (trans only): fp16 values between k rows (0: N), for matrices concatenated along N
 void dq_f16(const DevMat & W, int64_t mat, void * out, bool trans, hipStream_t s, int64_t ldo = 0);   // out: fp16
@@ -41,6 +42,7 @@ private:
         const DevMat * w[4] = {};
         int n = 0;
         bool i8 = false, mn = false;   // int8 path; affine member(s)
+        bool v3 = false;               // int8 per-16 group on k_mmq3 (G9_GEMM_V3=0: off)
         int sp = 1;                    // int8: scales a 32-block
         size_t bytes() const;          // slot bytes
         int64_t N() const { int64_t s = 0; for (int j = 0; j < n; ++j) s += w[j]->L.N; return s; }
