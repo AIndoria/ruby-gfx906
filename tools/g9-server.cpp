@@ -1,4 +1,6 @@
 // g9-server MODEL.gguf [--host H] [--port P] [--ctx N] [--mtp D] [--mtp-file F] [--alias NAME] [--no-think]
+//                 [--kv q8_0] [--api-key KEY | --api-key-file F]
+// Listens on 127.0.0.1 unless --host says otherwise; with an API key every route but /health needs "Authorization: Bearer KEY".
 // OpenAI-compatible HTTP server on ruby: GET /health, GET /v1/models, POST /v1/chat/completions (streaming SSE and
 // not). Chat template, tool calls and the reasoning split come from llama.cpp common/chat (Jinja + its output parser
 // + its streaming diffs), so they behave as in llama-server. One slot: requests run one at a time, later ones wait.
@@ -15,6 +17,8 @@
 #include "ckpt.h"
 #include <hip/hip_runtime.h>
 #include <algorithm>
+#include <cctype>
+#include <cstdlib>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -275,14 +279,31 @@ static std::string rand_id(const char * pre) {
 }
 
 int main(int argc, char ** argv) {
-    if (argc < 2) { fprintf(stderr, "usage: g9-server MODEL.gguf [--host H] [--port P] [--ctx N] [--mtp D] [--mtp-file F] [--alias NAME]\n"); return 1; }
-    std::string host = "0.0.0.0", alias, mtp_file;
+    if (argc < 2) {
+        fprintf(stderr, "usage: g9-server MODEL.gguf [--host H] [--port P] [--ctx N] [--mtp D] [--mtp-file F] [--alias NAME] [--no-think]\n"
+                        "                 [--kv q8_0] [--api-key KEY | --api-key-file F]\n");
+        return 1;
+    }
+    std::string host = "127.0.0.1", alias, mtp_file, api_key;
     int port = 8080, n_ctx = 32768, mtp_d = 0;
     bool think_default = true, kv_q8 = false;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
-        auto next = [&]() { return std::string(argv[++i]); };
+        auto next = [&]() {
+            if (i + 1 >= argc) { fprintf(stderr, "g9-server: %s needs a value\n", a.c_str()); exit(1); }
+            return std::string(argv[++i]);
+        };
         if (a == "--host") host = next();
+        else if (a == "--api-key") api_key = next();
+        else if (a == "--api-key-file") {   // keeps the key out of the process list
+            const std::string p = next();
+            FILE * f = fopen(p.c_str(), "rb");
+            if (!f) { fprintf(stderr, "g9-server: cannot read %s\n", p.c_str()); return 1; }
+            char buf[512]; const size_t n = fread(buf, 1, sizeof buf, f); fclose(f);
+            api_key.assign(buf, n);
+            while (!api_key.empty() && isspace((unsigned char) api_key.back())) api_key.pop_back();
+            if (api_key.empty()) { fprintf(stderr, "g9-server: %s is empty\n", p.c_str()); return 1; }
+        }
         else if (a == "--port") port = std::stoi(next());
         else if (a == "--ctx") n_ctx = std::stoi(next());
         else if (a == "--mtp") mtp_d = std::stoi(next());
@@ -297,6 +318,20 @@ int main(int argc, char ** argv) {
     Text & tx = *eng.tx;
 
     httplib::Server svr;
+    if (!api_key.empty())   // every route but /health needs "Authorization: Bearer KEY" (compared in constant time)
+        svr.set_pre_routing_handler([&](const httplib::Request & rq, httplib::Response & res) {
+            if (rq.path == "/health") return httplib::Server::HandlerResponse::Unhandled;
+            const std::string h = rq.get_header_value("Authorization"), want = "Bearer " + api_key;
+            unsigned diff = (unsigned) (h.size() ^ want.size());
+            for (size_t i = 0; i < want.size(); ++i) diff |= (unsigned) (unsigned char) want[i] ^ (unsigned) (i < h.size() ? (unsigned char) h[i] : 0);
+            if (diff == 0) return httplib::Server::HandlerResponse::Unhandled;
+            res.status = 401;
+            res.set_content("{\"error\":{\"message\":\"invalid or missing API key\",\"type\":\"invalid_request_error\",\"code\":\"invalid_api_key\"}}",
+                            "application/json");
+            return httplib::Server::HandlerResponse::Handled;
+        });
+    else if (host != "127.0.0.1" && host != "localhost" && host != "::1")
+        fprintf(stderr, "g9-server: warning: listening on %s with no --api-key; anyone who can reach this port can use it\n", host.c_str());
     svr.Get("/health", [](const httplib::Request &, httplib::Response & res) { res.set_content("{\"status\":\"ok\"}", "application/json"); });
     svr.Get("/v1/models", [&](const httplib::Request &, httplib::Response & res) {
         json j = {{"object", "list"}, {"data", json::array({json{{"id", alias}, {"object", "model"}, {"created", (int64_t) time(nullptr)}, {"owned_by", "ruby"}}})}};
