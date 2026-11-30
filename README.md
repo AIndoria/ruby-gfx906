@@ -1,25 +1,40 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/ruby-logo-dark.svg">
-    <img alt="ruby" src="assets/brand/ruby-logo-light.svg" width="420">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/banner-dark.svg">
+    <img alt="Ruby: fast LLM inference for AMD gfx906 GPUs" src="assets/brand/banner-light.svg" width="100%">
   </picture>
 </p>
 
-<p align="center"><b>A fast LLM inference engine for AMD gfx906 GPUs (Instinct MI50).</b></p>
+<h3 align="center">An LLM inference engine written only for the AMD MI50 / MI60 / Radeon VII.</h3>
+<p align="center">Loads the GGUF files you already use, matches llama.cpp's output quality, and runs faster.</p>
+
+<p align="center">
+  <a href="#status"><b>Status</b></a> · <a href="docs/architecture-light.svg">Architecture</a> ·
+  <a href="#benchmarks">Benchmarks</a> · <a href="docs/env.md">Settings</a> ·
+  <a href="https://github.com/G0ldd1/ruby-gfx906/discussions">Discussions</a>
+</p>
+
+<p align="center">
+  <img alt="gfx906" src="https://img.shields.io/badge/GPU-MI50%20%2F%20MI60%20%2F%20Radeon%20VII-d4143f">
+  <img alt="ROCm 7.14" src="https://img.shields.io/badge/ROCm-7.14-informational">
+  <img alt="tested on MI50 32 GB" src="https://img.shields.io/badge/tested%20on-MI50%2032%20GB-success">
+  <img alt="status: pre-release" src="https://img.shields.io/badge/status-pre--release-orange">
+  <a href="LICENSE"><img alt="MIT licence" src="https://img.shields.io/badge/licence-MIT-blue"></a>
+  <a href="https://ko-fi.com/g0ldd1"><img alt="Support on Ko-fi" src="https://img.shields.io/badge/Ko--fi-support%20Ruby-ff5e5b?logo=ko-fi&logoColor=white"></a>
+</p>
 
 ---
 
-ruby runs GGUF models on gfx906 with its own GPU kernels: native-quant matvecs, int8 prefill GEMMs, fused
-Gated DeltaNet layers, split-K attention and MTP speculative decoding. Output quality is held to llama.cpp's:
-every kernel has to pass a KLD gate against a llama.cpp reference before it ships.
+Ruby runs GGUF models on gfx906 with its own GPU kernels: native-quant matvecs, int8 prefill GEMMs, fused
+Gated DeltaNet layers, split-K attention and MTP speculative decoding. Weights are repacked losslessly at load,
+so there are no special model files. Output quality is held to llama.cpp's: every kernel has to pass a KLD gate
+against a llama.cpp reference before it ships.
 
 ## Status
 
-Pre-release. The engine code lands here with v1.0.
+Pre-release. v1.0 is the first public release.
 
-## v1.0 scope
-
-| | |
+| | v1.0 scope |
 |---|---|
 | Models | Qwen3.8-27B and its fine-tunes, Inkling 2 Mini (UD-Q4_K_XL), Qwen 4 when it ships |
 | Decoding | MTP speculative decoding (lossless), GPU sampling |
@@ -27,20 +42,44 @@ Pre-release. The engine code lands here with v1.0.
 | Context | Up to 262K, f16 or q8_0 KV cache |
 | Input | Text and images |
 
+## How it works
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-dark.svg">
+  <img alt="Ruby architecture: load, run on the GPU, serve" src="docs/architecture-light.svg" width="100%">
+</picture>
+
+## Benchmarks
+
+Every measured result goes into [`bench/results.csv`](bench/results.csv), with the commit, the KLD and a same-day
+llama.cpp-gfx906 baseline on the same file. [`bench/chart.py`](bench/chart.py) draws the charts and
+[`bench/latest.md`](bench/latest.md) (the same numbers as a table).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="bench/charts/decode_mtp-dark.svg">
+  <img alt="Decode speed with MTP, Ruby vs llama.cpp-gfx906, per model" src="bench/charts/decode_mtp-light.svg" width="100%">
+</picture>
+
 ## Requirements
 
 - A gfx906 GPU. Developed and tested on an Instinct MI50 32 GB.
-- ROCm with gfx906 support, CMake 3.21 or newer.
+- ROCm with gfx906 support (developed on ROCm 7.14), CMake 3.21 or newer.
 
 ## Build
 
 Coming with v1.0.
 
+## Support
+
+Questions, results from your own card and model requests go in
+[Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions). Bugs go in Issues. If Ruby saves you time or
+money, you can [support it on Ko-fi](https://ko-fi.com/g0ldd1).
+
 ## Credits
 
-ruby vendors [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT, CPU only) for the GGUF reader, the reference
-dequantisers, the tokenizer, chat templates and the sampler. All GPU code is ruby's own.
+Ruby vendors [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT, CPU only) for the GGUF reader, the reference
+dequantisers, the tokenizer, chat templates and the sampler. All GPU code is Ruby's own.
 
-## License
+## Licence
 
 [MIT](LICENSE)
