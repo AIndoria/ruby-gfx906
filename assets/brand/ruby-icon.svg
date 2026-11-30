@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120">
+<title>ruby</title>
+<rect x="4" y="4" width="112" height="112" rx="16" fill="#2A2E35" stroke="#4A505A" stroke-width="3"/>
+<polygon points="98,75.74 75.74,98 72.92,65.35" fill="#7E0C22"/>
+<polygon points="75.74,98 65.35,72.92 72.92,65.35" fill="#7E0C22"/>
+<polygon points="75.74,98 44.26,98 65.35,72.92" fill="#9B111E"/>
+<polygon points="44.26,98 54.65,72.92 65.35,72.92" fill="#7E0C22"/>
+<polygon points="44.26,98 22,75.74 54.65,72.92" fill="#9B111E"/>
+<polygon points="22,75.74 47.08,65.35 54.65,72.92" fill="#9B111E"/>
+<polygon points="22,75.74 22,44.26 47.08,65.35" fill="#B8122F"/>
+<polygon points="22,44.26 47.08,54.65 47.08,65.35" fill="#B8122F"/>
+<polygon points="22,44.26 44.26,22 47.08,54.65" fill="#D4143F"/>
+<polygon points="44.26,22 54.65,47.08 47.08,54.65" fill="#D4143F"/>
+<polygon points="44.26,22 75.74,22 54.65,47.08" fill="#D4143F"/>
+<polygon points="75.74,22 65.35,47.08 54.65,47.08" fill="#B8122F"/>
+<polygon points="75.74,22 98,44.26 65.35,47.08" fill="#B8122F"/>
+<polygon points="98,44.26 72.92,54.65 65.35,47.08" fill="#9B111E"/>
+<polygon points="98,44.26 98,75.74 72.92,54.65" fill="#9B111E"/>
+<polygon points="98,75.74 72.92,65.35 72.92,54.65" fill="#7E0C22"/>
+<polygon points="72.92,65.35 65.35,72.92 54.65,72.92 47.08,65.35 47.08,54.65 54.65,47.08 65.35,47.08 72.92,54.65" fill="#D4143F"/>
+<polygon points="98,75.74 75.74,98 44.26,98 22,75.74 22,44.26 44.26,22 75.74,22 98,44.26" fill="none" stroke="#14161A" stroke-width="1.6" stroke-linejoin="round"/>
+</svg>

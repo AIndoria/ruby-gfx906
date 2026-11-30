@@ -1,4 +1,32 @@
+# engine
 build/
 logs/
 .cmake.log
 *.f32
+
+# build
+build-*/
+CMakeFiles/
+CMakeCache.txt
+*.o
+*.so
+*.a
+
+# models and dumps
+*.gguf
+*.bin
+*.safetensors
+
+# runs and profiles
+prof/
+*.out
+*.log
+
+# editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# logo generator preview
+assets/brand/preview.html

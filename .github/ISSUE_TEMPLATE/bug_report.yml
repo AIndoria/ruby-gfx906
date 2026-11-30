@@ -1,0 +1,24 @@
+name: Bug report
+description: Wrong output, crash or slowdown
+labels: [bug]
+body:
+  - type: input
+    id: gpu
+    attributes: { label: GPU, placeholder: "MI50 32 GB" }
+    validations: { required: true }
+  - type: input
+    id: rocm
+    attributes: { label: ROCm version }
+    validations: { required: true }
+  - type: input
+    id: model
+    attributes: { label: Model file and quant, placeholder: "Qwen3.8-27B-UD-IQ3_XXS.gguf" }
+    validations: { required: true }
+  - type: textarea
+    id: command
+    attributes: { label: Command, render: shell }
+    validations: { required: true }
+  - type: textarea
+    id: what
+    attributes: { label: What happened, description: "Output, error, or tok/s vs what you expected" }
+    validations: { required: true }
