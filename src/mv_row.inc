@@ -192,6 +192,11 @@ template <> struct kq<GGML_TYPE_IQ4_XS> {
         }
         return v.d * s.dl * (float) r;
     }
+    static __device__ __forceinline__ void dec(const W & w, const S &, int (&g)[8]) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) { g[k] = lut_s(w.q[k]); g[4 + k] = lut_s(w.q[k] >> 4); }
+    }
+    static __device__ __forceinline__ float comb(int ra, int rb, const S & s, const Y & v) { return v.d * s.dl * (float) (ra + rb); }
 };
 
 // ruby R4 (repack.h): V = 0 from IQ3_XXS (magnitudes {4, 12, ..., 52, 62}, value d (1 + 2 s) m / 4), 1 from IQ3_S
@@ -250,6 +255,14 @@ template <int V, bool H> struct kq_r4 {
         }
         if constexpr (H) return v.d * (s.da * (float) ra + s.db * (float) rb);
         else             return v.d * s.da * (float) ra;
+    }
+    static __device__ __forceinline__ void dec(const W & w, const S &, int (&g)[8]) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) { g[k] = lut_s(w.q[k]); g[4 + k] = lut_s(w.q[k] >> 4); }
+    }
+    static __device__ __forceinline__ float comb(int ra, int rb, const S & s, const Y & v) {
+        if constexpr (H) return v.d * (s.da * (float) ra + s.db * (float) rb);
+        else             return v.d * s.da * (float) (ra + rb);
     }
 };
 template <> struct kq<G9_R4X>  : kq_r4<0, false> {};
@@ -397,6 +410,21 @@ template <> struct kq<GGML_TYPE_IQ3_S> {
         }
         return v.d * s.dl * (float) r;
     }
+    static __device__ __forceinline__ void dec(const W & w, const S & s, int (&g)[8]) {
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            const uint32_t qb = ((m < 4 ? w.q.x : w.q.y) >> (8 * (m & 3))) & 255u;
+            const uint32_t gg = g906_iq3s_tab[qb | (((s.qh >> m) & 1u) << 8)];
+#if G906_IQ3S_SB
+            const uint2 sm = g906_sb_tab[(w.sg >> (8 * (m >> 1))) & 255u];
+            const uint32_t msk = (m & 1) ? sm.y : sm.x;
+#else
+            const uint32_t msk = ((((w.sg >> (4 * m)) & 15u) * 0x00204081u) & 0x01010101u) * 0xFFu;
+#endif
+            g[m] = (int) ((gg ^ msk) + (msk & 0x01010101u));
+        }
+    }
+    static __device__ __forceinline__ float comb(int ra, int rb, const S & s, const Y & v) { return v.d * s.dl * (float) (ra + rb); }
 };
 // a per-type LDS table filled at the start of a block (N entries; 0 = none)
 template <ggml_type type> struct ktab { static constexpr int N = 0; static __device__ __forceinline__ void fill(int, int) {} };
@@ -542,6 +570,28 @@ template <> struct kq<GGML_TYPE_IQ3_XXS> {
         }
         return v.d * s.dl * (float) r;
     }
+    static __device__ __forceinline__ void dec(const W & w, const S &, int (&g)[8]) {
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t s7 = (w.sg >> (7 * l)) & 127u;
+#if G906_IQ_SGN
+            const uint2 sm = g906_ks_tab[s7];
+#else
+            const uint32_t s8 = s7 | (((uint32_t) __builtin_popcount(s7) & 1u) << 7);
+#endif
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int m = 2 * l + h;
+                const uint32_t qb = ((m < 4 ? w.q.x : w.q.y) >> (8 * (m & 3))) & 255u;
+#if G906_IQ_SGN
+                g[m] = (int) g906_sapply(G906_TAB(g906_iq3xxs_tab, iq3xxs_grid, uint32_t, qb), h ? sm.y : sm.x);
+#else
+                g[m] = (int) g906_sflip(G906_TAB(g906_iq3xxs_tab, iq3xxs_grid, uint32_t, qb), s8 >> (4 * h));
+#endif
+            }
+        }
+    }
+    static __device__ __forceinline__ float comb(int ra, int rb, const S & s, const Y & v) { return v.d * s.dl * (float) (ra + rb); }
 };
 template <> struct ktab<GGML_TYPE_IQ3_XXS> {
     static constexpr int N = G906_IQ_LDS ? 256 : 0;
@@ -583,6 +633,21 @@ template <> struct kq<GGML_TYPE_IQ2_S> {
         }
         return v.d * (s.d0 * (float) r0 + s.d1 * (float) r1);
     }
+    static __device__ __forceinline__ void dec(const W & w, const S & s, int (&g)[8]) {
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t idx = ((w.q >> (8 * l)) & 255u) | (((s.qh >> (2 * l)) & 3u) << 8);
+            const uint2 gg = G906_TAB(g906_iq2s_tab, iq2s_grid, uint2, idx);
+            const uint32_t sb = (w.sg >> (8 * l)) & 255u;
+#if G906_IQ_SGN
+            const uint2 sm = g906_sb_tab[sb];
+            g[2 * l] = (int) g906_sapply(gg.x, sm.x); g[2 * l + 1] = (int) g906_sapply(gg.y, sm.y);
+#else
+            g[2 * l] = (int) g906_sflip(gg.x, sb); g[2 * l + 1] = (int) g906_sflip(gg.y, sb >> 4);
+#endif
+        }
+    }
+    static __device__ __forceinline__ float comb(int ra, int rb, const S & s, const Y & v) { return v.d * (s.d0 * (float) ra + s.d1 * (float) rb); }
 };
 template <> struct ktab<GGML_TYPE_IQ2_S> {
     static constexpr int N = G906_IQ_LDS ? 1024 : 0;
@@ -887,6 +952,22 @@ template <> struct kq2<GGML_TYPE_Q6_K> {
     }
 };
 
+// decode once, dot NC times (ruby, MTP verify / batched decode): a type with dec() (its chunk as 8 int8x4 words, the
+// first 4 against the activation's a half, the last 4 against b) and comb() (the float scaling of the two integer
+// sums) is decoded once a chunk for all NC columns. Integer sums are order-free and comb() is dot()'s float math, so
+// every column is bit-identical to the one-column kernel. G906_ROW_DEC=0: dot() a column (A/B).
+#ifndef G906_ROW_DEC
+#define G906_ROW_DEC 1
+#endif
+template <class Q, class = void> struct has_dec { static constexpr bool value = false; };
+template <class Q> struct has_dec<Q, decltype((void) &Q::dec)> { static constexpr bool value = G906_ROW_DEC != 0; };
+template <class Q> static __device__ __forceinline__ float dotd(const int (&g)[8], const typename Q::S & s, const typename Q::Y & v) {
+    int ra = 0, rb = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) { ra = dot4(g[k], (int) v.a[k], ra); rb = dot4(g[4 + k], (int) v.b[k], rb); }
+    return Q::comb(ra, rb, s, v);
+}
+
 // A block of TPB (<= 256, a multiple of 8) threads takes R rows; thread t owns chunks t, t + TPB, ... (CPT of them,
 // clamped and masked past the row's end), loads their activations for all NC columns once, then every row's weights
 // for them (all R rows issued before any math), and the block sums each (row, column) partial. The weights are read
@@ -950,10 +1031,20 @@ __global__ void __launch_bounds__(MAXT) G906_WPE_ATTR mmvq1_kernel(const void * 
             typename Q::S sc;
             Q2::full(W[r][k], base, cc[k], w);
             Q::prep(w, cc[k], sc);
+            if constexpr (NC > 1 && has_dec<Q>::value) {
+                int g[8];
+                Q::dec(w, sc, g);
+#pragma unroll
+                for (int j = 0; j < NC; ++j) {
+                    const float v = dotd<Q>(g, sc, Y[k][j]);
+                    acc[r][j] += live[k] ? v : 0.0f;
+                }
+            } else {
 #pragma unroll
             for (int j = 0; j < NC; ++j) {
                 const float v = Q::dot(w, sc, Y[k][j], cc[k]);
                 acc[r][j] += live[k] ? v : 0.0f;
+            }
             }
             if constexpr (GATE) {
                 Q2::full(WG[r][k], base, cc[k], w);
