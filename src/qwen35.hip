@@ -1268,6 +1268,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) 
     }
     const size_t E = c.n_embd, F = c.n_ff, NM = NMAX;
     pm_ = getenv("G9_PCHUNK") ? atoi(getenv("G9_PCHUNK")) : o.prefill_chunk;
+    if (getenv("G9_PF_MIN")) pf_min_ = atoi(getenv("G9_PF_MIN"));
     if (pm_ > 0 && pm_ <= (int) NMAX) pm_ = 0;
     if (pm_ > 0 && !getenv("G9_PCHUNK")) {   // shrink the chunk until its buffers fit next to the KV cache (+ 1.5 GB spare)
         const size_t hdz = c.head_dim, row = 4 * (6 * E + c.conv_dim() + 2 * c.ssm_inner + 5 * c.n_head * hdz + 2 * c.n_head_kv * hdz + 3 * F +
@@ -1587,6 +1588,23 @@ const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float
     if (n < 1) throw std::runtime_error("qwen35: prefill of no tokens");
     if (n_past_ + n > o_.n_ctx) throw std::runtime_error("qwen35: context full");
     const bool tied = f_.find("output.weight") == nullptr;
+    if (!all_logits && n < pf_min_) {   // short prompt: forward_n chunks (no weight conversion; bit-identical to decode)
+        for (int s = 0; s < n;) {
+            const int k = std::min(NMAX, n - s), p0 = n_past_;
+            forward_n(toks + s, k);
+            commit(k);
+            if (mtp_on_ && mtp_pairs) {   // pairs (h_{j-1}, x_j), as the GEMM path below
+                G9_CK(hipMemcpyAsync(hcat_.p, hpend_.p, (size_t) E * 4, hipMemcpyDeviceToDevice, st_));
+                if (k > 1) G9_CK(hipMemcpyAsync(hcat_.as<float>() + E, h_n(0), (size_t) (k - 1) * E * 4, hipMemcpyDeviceToDevice, st_));
+                G9_CK(hipMemcpyAsync(hpend_.p, h_n(k - 1), (size_t) E * 4, hipMemcpyDeviceToDevice, st_));
+                mtp(hcat_.as<float>(), toks + s, k, p0, false);
+            }
+            if (s + k == n && k > 1) G9_CK(hipMemcpyAsync(logits_.p, logits_n(k - 1), (size_t) V * 4, hipMemcpyDeviceToDevice, st_));
+            s += k;
+        }
+        last_n_ = 0;
+        return logits_.as<float>();
+    }
     const std::string lm = tied ? "token_embd.weight" : "output.weight";
     int P = 0;
     const auto tp0 = std::chrono::steady_clock::now();

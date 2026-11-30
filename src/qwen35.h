@@ -125,6 +125,7 @@ private:
     bool fuse_ = true;                     // fused small-op kernels (G9_NO_FUSE=1: the separate kernels, for A/B)
     const float * q8_src_ = nullptr;       // what q8_ currently holds (to reuse a quantisation)
     int pm_ = 0;                           // prefill chunk (0: no GEMM prefill)
+    int pf_min_ = 26;                      // prefill() below this many tokens: forward_n chunks (G9_PF_MIN)
     std::unique_ptr<Gemm> gemm_;
 };
 
