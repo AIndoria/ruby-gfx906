@@ -26,6 +26,8 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | `G9_FASTN_V` | `2` | Variant of the 2-4 column v4 fast kernel. `0`: per-column decode. `1`: decode-once with scalar loads. `2`: decode-once, scalar loads, scheduling barrier. `3` / `4`: vector loads (slower). | A/B kernel variants. | debug |
 | `G9_FASTN_OLD` | unset | Runs 2-8 columns in the one-column 4-wave kernel instead of the 2-wave multi-column one. | A/B. | debug |
 | `G9_V4_NT1` | unset | v4 matrices take one column a launch (no multi-column batching). | A/B multi-column against N single launches. | debug |
+| `G9_V4_SPILL` | `256` | Types without a fast v4 kernel (Q4_K, Q5_K, Q6_K, Q3_K and others): a 2/3/4/8-column launch is used only when its kernel's scratch (register spill) is at most this many bytes over the one-column kernel's. The rest split into smaller launches (Q4_K / Q5_K: 3 columns become 2 + 1). `-1`: never split. | A/B the split rule. | debug |
+| `G9_V4_SPILL_LOG` | unset | Prints each type's scratch at 1/2/3/4/8 columns and the allowed column counts. | Check the split rule. | debug |
 | `G9_GENERIC` | unset | Uses the generic `k_mv_q8` kernel instead of the per-type fast kernels. | Correctness reference (g9-mvtest does this itself). | debug |
 | `G9_WAVES` | `960` | Target waves per v4 matvec; sets the K-split of small matrices. | Tuning. | experimental |
 | `G9_NO_GLU` | unset | Turns off the fused gate + up + SwiGLU ROW kernel (separate gate / up matvecs plus a SiLU kernel). | A/B. | debug |
@@ -85,6 +87,6 @@ These select an older or alternative path that measured slower or equal. They st
 - `G9_ATTN_OLD`, `G9_ATTN_PERTOK`, `G9_ATTN_PF_OLD`, `G9_GDN_PF_OLD`
 - `G9_GEMM_I8=0`, `G9_GEMM_NOFUSE`, `G9_GEMM_NT`, `G9_GEMM_SYNC`, `G9_DQ_UNTILED`
 - `G9_PREFILL_N`, `G9_PREFILL_1`, `G9_NO_SMTP`, `G9_NO_TOPK`
-- `G9_ROW_RNC`
+- `G9_ROW_RNC`, `G9_V4_SPILL`
 
 Any of them may be removed once the path it guards has gone a release without a regression.

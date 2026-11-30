@@ -365,6 +365,41 @@ static void dispatch_q8(const DevMat & W, int64_t m, const void * y, int64_t ys,
     }
 }
 
+// Column counts the v4 path may launch at once, as a bit mask (bit c = c columns). The per-type fast kernels take
+// 1/2/3/4/8. The generic k_mv_q8 (K-quants and the other types without a fast kernel) spills at high column counts:
+// Q4_K / Q5_K at 3 columns spill ~470 B a lane and run 13-14x the one-column time (2 + 1 launches: ~2.8x). A count is
+// allowed when its scratch is at most G9_V4_SPILL bytes (default 256) over the one-column kernel's; the rest split.
+template <ggml_type T, int NT> static int q8_scratch() {
+    static const int r = [] { hipFuncAttributes a{};
+        return hipFuncGetAttributes(&a, (const void *) k_mv_q8<T, NT>) == hipSuccess ? (int) a.localSizeBytes : 0; }();
+    return r;
+}
+template <ggml_type T> static int q8_nt_mask() {
+    if constexpr (Fast<T>::ok) { if (!g_generic) return 0x11E; }
+    static const int m = [] {
+        static const int lim = getenv("G9_V4_SPILL") ? atoi(getenv("G9_V4_SPILL")) : 256;
+        const int s1 = q8_scratch<T, 1>();
+        const int sc[4] = {q8_scratch<T, 2>(), q8_scratch<T, 3>(), q8_scratch<T, 4>(), q8_scratch<T, 8>()}, nc[4] = {2, 3, 4, 8};
+        int r = 2;
+        for (int i = 0; i < 4; ++i) if (lim < 0 || sc[i] <= s1 + lim) r |= 1 << nc[i];
+        if (getenv("G9_V4_SPILL_LOG")) fprintf(stderr, "v4 columns: type %s scratch 1/2/3/4/8 = %d/%d/%d/%d/%d -> mask 0x%x\n",
+            ggml_type_name(T), s1, sc[0], sc[1], sc[2], sc[3], r);
+        return r;
+    }();
+    return m;
+}
+static int q8_nt_mask(ggml_type t) {
+    switch (t) {
+#define C(T) case T: return q8_nt_mask<T>();
+        C(GGML_TYPE_Q4_0) C(GGML_TYPE_Q4_1) C(GGML_TYPE_Q5_0) C(GGML_TYPE_Q5_1) C(GGML_TYPE_Q8_0) C(GGML_TYPE_Q1_0) C(GGML_TYPE_Q2_0)
+        C(GGML_TYPE_MXFP4) C(GGML_TYPE_NVFP4) C(GGML_TYPE_Q2_K) C(GGML_TYPE_Q3_K) C(GGML_TYPE_Q4_K) C(GGML_TYPE_Q5_K) C(GGML_TYPE_Q6_K)
+        C(GGML_TYPE_IQ2_XXS) C(GGML_TYPE_IQ2_XS) C(GGML_TYPE_IQ2_S) C(GGML_TYPE_IQ3_XXS) C(GGML_TYPE_IQ3_S) C(GGML_TYPE_IQ1_S)
+        C(GGML_TYPE_IQ1_M) C(GGML_TYPE_IQ4_NL) C(GGML_TYPE_IQ4_XS)
+#undef C
+        default: return 0x11E;
+    }
+}
+
 template <int NT>
 static void dispatch_f(const DevMat & W, int64_t m, const float * x, int64_t xs, float * out, int64_t os, hipStream_t s) {
     switch (W.L.type) {
@@ -390,8 +425,10 @@ void mv_q8(const DevMat & W, int64_t m, const void * y, int64_t ys, float * out,
         return;
     }
     static const bool v4one = getenv("G9_V4_NT1") != nullptr;   // ruby test: v4 matrices one column a launch
+    const int mask = q8_nt_mask(W.L.type);
     while (nt > 0) {
-        const int c = v4one ? 1 : nt >= 8 ? 8 : nt >= 4 ? 4 : nt == 3 ? 3 : nt >= 2 ? 2 : 1;
+        int c = v4one ? 1 : nt >= 8 ? 8 : nt >= 4 ? 4 : nt == 3 ? 3 : nt >= 2 ? 2 : 1;
+        while (c > 1 && !(mask >> c & 1)) c = c == 8 ? 4 : c - 1;
         if (c == 8) dispatch_q8<8>(W, m, yb, ys, out, os, ks, ps, s);
         else if (c == 4) dispatch_q8<4>(W, m, yb, ys, out, os, ks, ps, s);
         else if (c == 3) dispatch_q8<3>(W, m, yb, ys, out, os, ks, ps, s);
