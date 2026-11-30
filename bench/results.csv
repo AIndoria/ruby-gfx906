@@ -1,0 +1,63 @@
+date,commit,model,metric,value,fork_value,kld_mean,ctx,power_w,notes
+2026-11-30,d7e644b,UD-IQ3_XXS,decode,37.6,,,0,,g9-gen tg128 greedy; GPU top-K sampling
+2026-11-30,86037fe,UD-IQ3_XXS,decode,38.0,,0.000546,0,,g9-gen tg128; split-K attention
+2026-11-30,86037fe,GSQ-IQ2_S,decode,37.9,,0.000330,0,,g9-gen tg128; split-K attention
+2026-11-30,86037fe,GSQ-IQ3_XXS,decode,37.8,,0.000421,0,,g9-gen tg128; split-K attention
+2026-11-30,86037fe,Huihui-Q4_K_M,decode,34.5,,0.000502,0,,g9-gen tg128; split-K attention
+2026-11-30,2577fe6,UD-IQ3_XXS,decode,37.9,27.7,0.000546,0,,tg128; fork llama-bench tg-only (30.3 the day before)
+2026-11-30,2577fe6,GSQ-IQ2_S,decode,37.7,27.7,0.000330,0,,tg128; fork llama-bench tg-only
+2026-11-30,2577fe6,GSQ-IQ3_XXS,decode,37.9,27.4,0.000421,0,,tg128; fork llama-bench tg-only (30.2 the day before)
+2026-11-30,2577fe6,Huihui-Q4_K_M,decode,34.0,29.2,0.000502,0,,tg128; fork llama-bench tg-only
+2026-11-30,2577fe6,UD-IQ3_XXS,decode_mtp,44.6,,0.000511,0,,MTP depth 1 prose prompt; ROW layout; greedy token-identical
+2026-11-30,2577fe6,UD-IQ3_XXS,decode_mtp,47.8,,0.000511,0,,MTP depth 1 code prompt; ROW layout
+2026-11-30,2577fe6,GSQ-IQ2_S,decode_mtp,42.5,,0.000344,0,,MTP depth 1 prose; drafter mtp-Qwen3.8-27B-Q4_0
+2026-11-30,2577fe6,GSQ-IQ2_S,decode_mtp,46.4,,0.000344,0,,MTP depth 1 code; drafter mtp-Qwen3.8-27B-Q4_0
+2026-11-30,2577fe6,GSQ-IQ3_XXS,decode_mtp,44.5,,0.000371,0,,MTP depth 1 prose; drafter mtp-Qwen3.8-27B-Q4_0
+2026-11-30,2577fe6,GSQ-IQ3_XXS,decode_mtp,48.0,,0.000371,0,,MTP depth 1 code; drafter mtp-Qwen3.8-27B-Q4_0
+2026-11-30,2577fe6,Huihui-Q4_K_M,decode_mtp,42.1,,0.000449,0,,MTP depth 1 prose
+2026-11-30,2577fe6,Huihui-Q4_K_M,decode_mtp,42.6,,0.000449,0,,MTP depth 1 code
+2026-11-30,2577fe6,UD-IQ3_XXS,decode,29.3,18.0,,32768,,tg128 at 32K depth; f16 KV
+2026-11-30,2577fe6,GSQ-IQ2_S,decode,29.6,18.2,,32768,,tg128 at 32K depth; f16 KV
+2026-11-30,2577fe6,GSQ-IQ3_XXS,decode,29.8,17.4,,32768,,tg128 at 32K depth; f16 KV
+2026-11-30,2577fe6,Huihui-Q4_K_M,decode,27.6,17.2,,32768,,tg128 at 32K depth; f16 KV
+2026-11-30,2577fe6,UD-IQ3_XXS,decode_mtp,35.4,,,32768,,MTP depth 1 at 32K depth; f16 KV
+2026-11-30,2577fe6,GSQ-IQ2_S,decode_mtp,35.0,,,32768,,MTP depth 1 at 32K depth; f16 KV
+2026-11-30,2577fe6,GSQ-IQ3_XXS,decode_mtp,33.7,,,32768,,MTP depth 1 at 32K depth; f16 KV
+2026-11-30,2577fe6,Huihui-Q4_K_M,decode_mtp,31.8,,,32768,,MTP depth 1 at 32K depth; f16 KV
+2026-11-30,2577fe6,UD-IQ3_XXS,decode,20.3,,,131072,,tg128 at 131K depth; f16 KV
+2026-11-30,2577fe6,UD-IQ3_XXS,decode,14.9,,,258048,,tg128 at 258K depth; f16 KV; ctx 262144
+2026-11-30,2577fe6,UD-IQ3_XXS,decode_mtp,22.6,,,131072,,MTP depth 1 at 131K; f16 KV
+2026-11-30,2577fe6,UD-IQ3_XXS,decode_mtp,16.3,,,258048,,MTP depth 1 at 258K; f16 KV
+2026-11-30,2577fe6,UD-IQ3_XXS,decode,37.8,,0.000527,0,,q8_0 KV
+2026-11-30,2577fe6,UD-IQ3_XXS,decode,28.1,,,32768,,q8_0 KV
+2026-11-30,2577fe6,UD-IQ3_XXS,decode,17.3,,,131072,,q8_0 KV
+2026-11-30,2577fe6,UD-IQ3_XXS,decode,11.9,,,258048,,q8_0 KV
+2026-11-30,2577fe6,UD-IQ3_XXS,pp512,36.9,232.0,,0,,540-token prompt via forward_n 5-token chunks (before GEMM prefill)
+2026-11-30,2577fe6,GSQ-IQ2_S,pp512,31.5,191.0,,0,,forward_n chunks (before GEMM prefill)
+2026-11-30,2577fe6,GSQ-IQ3_XXS,pp512,32.0,195.5,,0,,forward_n chunks (before GEMM prefill)
+2026-11-30,2577fe6,Huihui-Q4_K_M,pp512,32.4,208.6,,0,,forward_n chunks (before GEMM prefill)
+2026-11-30,2577fe6,UD-IQ3_XXS,pp8192,31.7,179.2,,0,,8100-token prompt via forward_n chunks (before GEMM prefill)
+2026-11-30,e8098d7,UD-IQ3_XXS,pp512,212,232.0,,0,,fp16 dequant + rocBLAS GEMM prefill; 512 chunks
+2026-11-30,319e777,UD-IQ3_XXS,pp512,242,232.0,,0,,dequant overlap + fused GEMMs + GDN split + GEMM attention; 1024 chunks
+2026-11-30,0c9aa0a,UD-IQ3_XXS,pp512,285,232.0,0.000511,0,,int8 dot4 GEMM prefill; KLD through prefill
+2026-11-30,0c9aa0a,GSQ-IQ2_S,pp512,264,191.0,,0,,int8 dot4 GEMM prefill
+2026-11-30,0c9aa0a,GSQ-IQ3_XXS,pp512,265,195.5,,0,,int8 dot4 GEMM prefill
+2026-11-30,0c9aa0a,Huihui-Q4_K_M,pp512,275,208.6,,0,,int8 dot4 GEMM prefill
+2026-11-30,0c9aa0a,UD-IQ3_XXS,pp8192,268,198,,0,,fair protocol run 1 (120 s cool-down + warm-up); power-bound (sclk 1606 to 930 MHz)
+2026-11-30,0c9aa0a,UD-IQ3_XXS,pp8192,249,191,,0,,fair protocol run 2
+2026-11-30,0c9aa0a,GSQ-IQ2_S,pp8192,248,200,,0,,fair protocol run 1
+2026-11-30,0c9aa0a,GSQ-IQ2_S,pp8192,231,190,,0,,fair protocol run 2
+2026-11-30,0c9aa0a,Huihui-Q4_K_M,pp8192,258,214,,0,,fair protocol run 1
+2026-11-30,0c9aa0a,Huihui-Q4_K_M,pp8192,239,203,,0,,fair protocol run 2
+2026-11-30,0c9aa0a,GSQ-IQ3_XXS,pp8192,251.5,210.6,,0,,fair protocol run 1 (first session)
+2026-11-30,0c9aa0a,GSQ-IQ3_XXS,pp8192,233.7,196.1,,0,,fair protocol run 2 (first session)
+2026-11-30,0c9aa0a,GSQ-IQ3_XXS,pp8192,250.3,202.8,,0,,fair protocol second alternation run 1 (first session)
+2026-11-30,0c9aa0a,GSQ-IQ3_XXS,pp8192,231.1,191.8,,0,,fair protocol second alternation run 2 (first session)
+2026-11-30,0c9aa0a,GSQ-IQ3_XXS,pp8192,248.8,202.8,,0,,fair protocol with power logging run 1; dynamic cap 118-190 W
+2026-11-30,0c9aa0a,GSQ-IQ3_XXS,pp8192,231.5,192.0,,0,,fair protocol with power logging run 2
+2026-11-30,0c9aa0a,GSQ-IQ3_XXS,pp8192,247.6,202.1,,0,,power logging second alternation run 1
+2026-11-30,0c9aa0a,GSQ-IQ3_XXS,pp8192,227.6,192.6,,0,,power logging second alternation run 2
+2026-11-30,0c9aa0a,UD-IQ3_XXS,decode,37.8,,,0,,tg128 on a cool card after the int8 GEMM
+2026-11-30,0c9aa0a,GSQ-IQ2_S,decode,38.0,,,0,,tg128 cool card
+2026-11-30,0c9aa0a,GSQ-IQ3_XXS,decode,38.1,,,0,,tg128 cool card
+2026-11-30,0c9aa0a,Huihui-Q4_K_M,decode,34.7,,,0,,tg128 cool card
