@@ -60,10 +60,13 @@ public:
     // last pair's device logits (nullptr unless want_logits).
     const float * mtp(const float * h, const int32_t * toks, int n, int pos0, bool want_logits);
     const float * mtp_h() const { return mtph_.as<float>(); }
+    hipEvent_t prof_lm = nullptr;                   // G9_MTP_PROF (g9-gen): recorded before the lm_head of forward_n / mtp
+    int mtp_vocab = 0;                              // > 0: the draft lm_head scores only ids 0 .. mtp_vocab - 1 (BPE merge order)
+    int mtp_nlog() const { return mtp_nlog_; }      // logits the last mtp() call wrote (n_vocab, or the reduced count)
     float * hpend() { return hpend_.as<float>(); }  // a device row for the caller's pending h (zeroed by reset)
     float * hcat() { return hcat_.as<float>(); }    // NMAX device rows for the caller to assemble pairs in
     // the K largest of each of nrows device rows (stride floats apart), nrows * K <= 512; ids / vals [row][K]
-    void topk_rows(const float * src, int64_t stride, int nrows, int K, int32_t * ids, float * vals);
+    void topk_rows(const float * src, int64_t stride, int nrows, int K, int32_t * ids, float * vals, int nv = 0);   // nv: logits a row (0: n_vocab)
 
     // ---- batched prefill (ruby): n tokens at n_past .. n_past + n - 1, committed, in chunks of pchunk() tokens
     // (GEMM matmuls). mtp_pairs: also run the MTP head over the (h_{j-1}, x_j) pairs (its KV cache) and leave the
@@ -115,6 +118,7 @@ private:
     int64_t kv_rb_ = 0;                    // bytes a (position, kv head) KV row
     DevBuf gpf_;   // GDN prefill scratch
     DevBuf hbuf_, gsv_, qkvs_, cl_, mtpe_, cat_, mtph_, mtplog_, hpend_, hcat_;   // forward_n / commit / MTP
+    int mtp_nlog_ = 0;
     size_t gsv_per_ = 0, qkvs_per_ = 0;
     int n_recr_ = 0, last_n_ = 0;
     bool mtp_on_ = false;

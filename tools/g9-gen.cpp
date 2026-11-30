@@ -144,21 +144,55 @@ int main(int argc, char ** argv) {
         };
         emit(y);
         std::vector<int32_t> d(NM), in(NM), ys(NM); std::vector<float> vs(NM);
+        // G9_MTP_PROF=1: GPU time a cycle by phase (events; every phase ends in its top-k's stream sync):
+        // draft body, draft lm_head, draft top-k, verify body, verify lm_head, verify top-k, commit + host
+        const bool prof = getenv("G9_MTP_PROF") != nullptr;
+        if (getenv("G9_MTP_VOCAB")) m.mtp_vocab = atoi(getenv("G9_MTP_VOCAB"));   // reduced draft vocab (first N ids)
+        // G9_MTP_GAP=g: adaptive depth - draft k + 1 only while draft k's top-1 logit leads its top-2 by >= g
+        const float gap = getenv("G9_MTP_GAP") ? (float) atof(getenv("G9_MTP_GAP")) : 0.0f;
+        int32_t tk2[2]; float tv2[2]; long dsum = 0;
+        auto draft = [&](const float * lg, int k) {   // top-1 into d[k]; true when deeper drafting is warranted
+            if (gap <= 0) { m.topk_rows(lg, 0, 1, 1, &d[k], &vs[0], m.mtp_nlog()); return true; }
+            m.topk_rows(lg, 0, 1, 2, tk2, tv2, m.mtp_nlog()); d[k] = tk2[0];
+            return tv2[0] - tv2[1] >= gap;
+        };
+        hipEvent_t pe[4] = {}; double pms[7] = {}; bool p3 = false;
+        if (prof) { for (auto & e : pe) G9_CK(hipEventCreate(&e)); G9_CK(hipEventCreate(&m.prof_lm)); }
+        auto el = [](hipEvent_t a, hipEvent_t b) { float ms; G9_CK(hipEventElapsedTime(&ms, a, b)); return (double) ms; };
+        auto pbeg = [&]() { if (prof) { G9_CK(hipEventRecord(pe[0], st)); if (p3) { G9_CK(hipEventSynchronize(pe[0])); pms[6] += el(pe[3], pe[0]); p3 = false; } } };
+        auto pmid = [&]() { if (prof) G9_CK(hipEventRecord(pe[1], st)); };
+        auto pend = [&](int s) {
+            if (!prof) return;
+            G9_CK(hipEventRecord(pe[2], st)); G9_CK(hipEventSynchronize(pe[2]));
+            pms[s] += el(pe[0], m.prof_lm); pms[s + 1] += el(m.prof_lm, pe[1]); pms[s + 2] += el(pe[1], pe[2]);
+            if (s == 3) { G9_CK(hipEventRecord(pe[3], st)); p3 = true; }
+        };
         while (!done) {
             if (m.n_past() + mtp_d + 1 > n_ctx) break;
             const int np = (int) pt.size();
+            pbeg();
             const float * lgd = m.mtp(ph, pt.data(), np, m.n_past() - np + 1, true);
-            m.topk_rows(lgd, 0, 1, 1, &d[0], &vs[0]);
-            for (int k = 1; k < mtp_d; ++k) {
+            pmid();
+            bool more = draft(lgd, 0);
+            pend(0);
+            int dd = 1;   // drafts this cycle
+            for (int k = 1; k < mtp_d && more; ++k) {
+                pbeg();
                 lgd = m.mtp(m.mtp_h(), &d[k - 1], 1, m.n_past() + k, true);
-                m.topk_rows(lgd, 0, 1, 1, &d[k], &vs[0]);
+                pmid();
+                more = draft(lgd, k); ++dd;
+                pend(0);
             }
+            dsum += dd;
             in[0] = y;
-            for (int k = 0; k < mtp_d; ++k) in[k + 1] = d[k];
-            m.forward_n(in.data(), mtp_d + 1);
-            m.topk_rows(m.logits_n(0), V, mtp_d + 1, 1, ys.data(), vs.data());
+            for (int k = 0; k < dd; ++k) in[k + 1] = d[k];
+            pbeg();
+            m.forward_n(in.data(), dd + 1);
+            pmid();
+            m.topk_rows(m.logits_n(0), V, dd + 1, 1, ys.data(), vs.data());
+            pend(3);
             int a = 0;
-            while (a < mtp_d && d[a] == ys[a]) ++a;
+            while (a < dd && d[a] == ys[a]) ++a;
             m.commit(a + 1);
             ++cycles; acc_tot += a; ++hist[a];
             for (int k = 0; k < a && !done; ++k) emit(d[k]);
@@ -175,6 +209,15 @@ int main(int argc, char ** argv) {
                 (double) (acc_tot + cycles) / std::max(1, cycles));
         for (int k = 0; k <= mtp_d; ++k) fprintf(stderr, " %d", hist[k]);
         fprintf(stderr, "\n");
+        if (gap > 0) fprintf(stderr, "adaptive depth (gap %.2f): %.2f drafts a cycle\n", gap, (double) dsum / std::max(1, cycles));
+        if (prof) {
+            const char * nm[7] = {"draft body", "draft lm_head", "draft top-k", "verify body", "verify lm_head", "verify top-k", "commit + host"};
+            double tot = 0;
+            for (double v : pms) tot += v;
+            fprintf(stderr, "mtp prof, ms a cycle:");
+            for (int i = 0; i < 7; ++i) fprintf(stderr, " %s %.2f |", nm[i], pms[i] / std::max(1, cycles));
+            fprintf(stderr, " total %.2f (wall %.2f)\n", tot / std::max(1, cycles), tg * 1e3 / std::max(1, cycles));
+        }
         return 0;
     }
     auto t0 = clk::now();

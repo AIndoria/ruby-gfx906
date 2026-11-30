@@ -1271,7 +1271,37 @@ static bool row_launch1(const uint8_t * vx, const uint8_t * vgate, const block_q
     return true;
 }
 
-static int g_rnc_default = 2;   // rows a block for 2..4 columns (mv_set_multi: 4)
+static int g_rnc_default = 0;   // rows a block for 2..4 columns; 0 = auto (row_rnc_auto)
+
+// VGPRs of the plain NC-column kernel (hipFuncGetAttributes, once per instance)
+template <ggml_type T, int NC, int R, int C>
+static int row_regs() {
+    static const int r = [] {
+        hipFuncAttributes a{};
+        if (hipFuncGetAttributes(&a, (const void *) fk::mmvq1_kernel<T, NC, false, false, R, C>) != hipSuccess) return 0;
+        return a.numRegs;
+    }();
+    return r;
+}
+static int row_waves(int regs) { return regs <= 0 ? 10 : std::min(10, 256 / ((regs + 3) / 4 * 4)); }
+
+// 4 rows a block unless that drops the kernel to 1 wave a SIMD where 2 rows keep 2+ (measured: IQ3_S / Q4_K at
+// K 17408, Q6_K at K 10240 run 1.3-1.5x slower at 4 rows; types that stay at 2+ waves, or drop to 1 either way, are faster at 4)
+template <ggml_type T, int NC>
+static int row_rnc_auto(int K) {
+    const int cpt = (K / 256 * 8 + 255) / 256;
+    int r4 = 0, r2 = 0;
+    switch (cpt) {
+        case 1: r4 = row_regs<T, NC, 4, 1>(); r2 = row_regs<T, NC, 2, 1>(); break;
+        case 2: if constexpr (NC <= 4) { r4 = row_regs<T, NC, 4, 2>(); r2 = row_regs<T, NC, 2, 2>(); } break;
+        case 3: if constexpr (NC <= 2) { r4 = row_regs<T, NC, 4, 3>(); r2 = row_regs<T, NC, 2, 3>(); } break;
+        default: if constexpr (NC <= 2) { r4 = row_regs<T, NC, 4, 4>(); r2 = row_regs<T, NC, 2, 4>(); } break;
+    }
+    const int rnc = row_waves(r4) == 1 && row_waves(r2) >= 2 ? 2 : 4;
+    static const bool log = getenv("G9_ROW_RNC_LOG") != nullptr;
+    if (log) fprintf(stderr, "row rnc: type %d nc %d K %d cpt %d regs R4 %d R2 %d -> %d\n", (int) T, NC, K, cpt, r4, r2, rnc);
+    return rnc;
+}
 static int row_r_override() { static const int r = getenv("G9_ROW_R") ? atoi(getenv("G9_ROW_R")) : 0; return r; }
 
 template <ggml_type T, int NC>
@@ -1279,9 +1309,9 @@ static bool row_launch(const uint8_t * vx, const block_q8_1 * y, float * dst, in
                        hipStream_t s) {
     if constexpr (!RowOk<T>::ok) { return false; }
     else {
-        if (NC > 1) {   // fork: 2 rows for 2..4 columns; G9_ROW_RNC=4 (ruby: 8 measured slower: the LDS grid fill shared by more rows)
+        if (NC > 1) {   // fork: 2 rows for 2..4 columns; ruby: auto 2 / 4, G9_ROW_RNC=2/4 forces (ruby: 8 measured slower: the LDS grid fill shared by more rows)
             static const int rnc_env = getenv("G9_ROW_RNC") ? atoi(getenv("G9_ROW_RNC")) : 0;
-            const int rnc = rnc_env ? rnc_env : g_rnc_default;
+            const int rnc = rnc_env ? rnc_env : g_rnc_default ? g_rnc_default : row_rnc_auto<T, NC>(K);
             if (rnc == 4) return row_launch1<T, NC, false, 4>(vx, nullptr, y, dst, K, N, rb, ys, os, s);
             return row_launch1<T, NC, false, 2>(vx, nullptr, y, dst, K, N, rb, ys, os, s);
         }

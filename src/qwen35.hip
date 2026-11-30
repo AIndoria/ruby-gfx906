@@ -1229,7 +1229,10 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) 
     const bool tied = f.find("output.weight") == nullptr;
     const int n_trunk = c.n_layer;
     const bool drafter = o.load_mtp && !c.has_mtp && !o.mtp_path.empty();
-    mv_set_multi((o.load_mtp && c.has_mtp) || drafter);
+    // MTP verify runs on the default layout (multi-column v4 kernels, ROW with auto rows a block): faster than the
+    // all-ROW layout the fork used for MTP (UD d1 49.0 vs 45.2 tok/s), and plain decode keeps its best layout.
+    // G9_MULTI=1 restores the all-ROW layout.
+    mv_set_multi(((o.load_mtp && c.has_mtp) || drafter) && getenv("G9_MULTI") && atoi(getenv("G9_MULTI")));
     w_.load(f,
         [](const TensorInfo & t) { return t.n_dims >= 2 && t.name.find("ssm_conv1d") == std::string::npos; },
         [&](const TensorInfo & t) {
@@ -1673,6 +1676,7 @@ void Qwen35::forward_n(const int32_t * toks, int n) {
     }
     norm_q8(pend, Vv("output_norm.weight"), n);
     G9_CK(hipMemcpyAsync(hbuf_.p, xn_.p, (size_t) n * E * 4, hipMemcpyDeviceToDevice, st_));
+    if (prof_lm) G9_CK(hipEventRecord(prof_lm, st_));
     const bool tied = f_.find("output.weight") == nullptr;
     mv(tied ? "token_embd.weight" : "output.weight", xn_.as<float>(), E, logits_.as<float>(), n);
     last_n_ = n;
@@ -1725,8 +1729,18 @@ const float * Qwen35::mtp(const float * h, const int32_t * toks, int n, int pos0
     const float * hl = xn_.as<float>() + (size_t) (n - 1) * E;
     G9_CK(hipMemcpyAsync(mtph_.p, hl, (size_t) E * 4, hipMemcpyDeviceToDevice, st_));
     if (!want_logits) return nullptr;
+    if (prof_lm) G9_CK(hipEventRecord(prof_lm, st_));
     const bool tied = f_.find("output.weight") == nullptr;
-    mv(tied ? "token_embd.weight" : "output.weight", hl, E, mtplog_.as<float>(), 1);
+    const DevMat & Wo = M(tied ? "token_embd.weight" : "output.weight");
+    mtp_nlog_ = (int) Wo.L.N;
+    if (mtp_vocab > 0 && Wo.quant() && Wo.L.n_mat == 1) {   // reduced draft vocab: the first rows of the same matrix
+        DevMat Wr = Wo;
+        if (Wr.L.row) Wr.L.N = std::min<int64_t>(mtp_vocab, Wo.L.N);
+        else { Wr.L.N = std::min<int64_t>((mtp_vocab + 63) / 64 * 64, Wo.L.N); Wr.L.n_rg = (Wr.L.N + 63) / 64; }
+        if (q8_src_ != hl) { quantize_q8_1(hl, q8_.p, E, 1, st_); q8_src_ = hl; }
+        mvq(Wr, mtplog_.as<float>());
+        mtp_nlog_ = (int) Wr.L.N;
+    } else mv(tied ? "token_embd.weight" : "output.weight", hl, E, mtplog_.as<float>(), 1);
     return mtplog_.as<float>();
 }
 
@@ -1773,9 +1787,9 @@ __global__ void __launch_bounds__(1024) k_topk(const float * __restrict__ x, con
 
 void Qwen35::topk_to_host(int K, int32_t * ids, float * vals) { topk_rows(logits_.as<float>(), 0, 1, K, ids, vals); }
 
-void Qwen35::topk_rows(const float * src, int64_t stride, int nrows, int K, int32_t * ids, float * vals) {
+void Qwen35::topk_rows(const float * src, int64_t stride, int nrows, int K, int32_t * ids, float * vals, int nv) {
     if (K < 1 || K > 64 || nrows < 1 || nrows * K > 512) throw std::runtime_error("qwen35: top-k 1..64, rows x K <= 512");
-    const int n = c_.n_vocab, nb = (n + 4095) / 4096, m = nb * K;
+    const int n = nv > 0 && nv < c_.n_vocab ? nv : c_.n_vocab, nb = (n + 4095) / 4096, m = nb * K;
     if (m > 4096 * 4) throw std::runtime_error("qwen35: top-k pass 2 too large");
     float * cv = tkv_.as<float>(); int * ci = (int *) tki_.p;
     for (int r = 0; r < nrows; ++r) {   // the stream orders each row's copy before the next row reuses the buffers

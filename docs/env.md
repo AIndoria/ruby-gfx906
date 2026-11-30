@@ -1,0 +1,90 @@
+# Ruby environment variables
+
+Every `G9_*` variable the engine reads (`getenv` in `src/` and `tools/`). With none set you get the shipped defaults; you never need any of these for normal use.
+
+Status:
+- **default**: changes a default that is already the measured best. Use it to tune or A/B.
+- **opt-in**: off by default; useful in some situations.
+- **experimental**: a path still being measured. It may change or go away.
+- **debug**: diagnostics, profiling or A/B arms only. Expect it to be slower.
+
+Values are read once per process. Boolean flags turn on when they are set to anything, even `0`, unless the entry says otherwise.
+
+In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9_Y=2" scripts/run.sh ...`.
+
+## Matvec layout and kernels (decode, MTP verify)
+
+| Variable | Default | What it does | When to use it | Status |
+|---|---|---|---|---|
+| `G9_LAYOUT` | unset (per type and shape table in `pick_layout`) | `v4` forces the v4 (lane = row) layout for every matrix. `row` forces the fork's ROW layout wherever it applies. | A/B a layout against the measured table. | debug |
+| `G9_R4` | `1` | The lossless 4-bit R4 repack. `1`: IQ3_XXS / IQ3_S (not `ffn_down`). `2`: IQ2_XXS / IQ2_XS / IQ2_S too, on the shapes where it measured faster. `0`: off. | `2` on IQ2-heavy files (saves ~0.1 ms a token on GSQ IQ2_S); `0` to A/B. | default |
+| `G9_MULTI` | `0` | `1` puts every matrix on the ROW layout when an MTP head is loaded (the fork's MTP setup). The default keeps the normal layout and runs the verify with the multi-column v4 / ROW kernels. | A/B against the old MTP layout. | debug |
+| `G9_ROW_R` | unset (`pick_r`) | Rows a block for one-column ROW matvecs: 1, 2, 3, 4 or 8. | Kernel tuning (kernel-lab `g9row`). | debug |
+| `G9_ROW_RNC` | unset (auto) | Rows a block for 2-4 column ROW matvecs: 2 or 4. Auto uses 4 unless that drops the kernel to 1 wave a SIMD while 2 rows keep 2+. | A/B the auto rule (kernel-lab `g9rownc`). | debug |
+| `G9_ROW_RNC_LOG` | unset | Prints the auto rows choice (type, columns, K, VGPRs) the first time each kernel runs. | Check what the auto rule picked. | debug |
+| `G9_ROW_PERSIST` | `0` | `>0`: ROW grid capped at 60 × n blocks. `<0`: the persistent-loop kernel with 60 × \|n\| blocks. | Launch-shape experiments. | experimental |
+| `G9_FASTN_V` | `2` | Variant of the 2-4 column v4 fast kernel. `0`: per-column decode. `1`: decode-once with scalar loads. `2`: decode-once, scalar loads, scheduling barrier. `3` / `4`: vector loads (slower). | A/B kernel variants. | debug |
+| `G9_FASTN_OLD` | unset | Runs 2-8 columns in the one-column 4-wave kernel instead of the 2-wave multi-column one. | A/B. | debug |
+| `G9_V4_NT1` | unset | v4 matrices take one column a launch (no multi-column batching). | A/B multi-column against N single launches. | debug |
+| `G9_GENERIC` | unset | Uses the generic `k_mv_q8` kernel instead of the per-type fast kernels. | Correctness reference (g9-mvtest does this itself). | debug |
+| `G9_WAVES` | `960` | Target waves per v4 matvec; sets the K-split of small matrices. | Tuning. | experimental |
+| `G9_NO_GLU` | unset | Turns off the fused gate + up + SwiGLU ROW kernel (separate gate / up matvecs plus a SiLU kernel). | A/B. | debug |
+| `G9_NO_FUSE` | unset | Turns off fusion: the fused GDN head (bf16 alpha / beta rows) and the other fused decode paths. | A/B, or a file whose fusion fails. | debug |
+| `G9_NORM_BS` | `1024` | Block size of the fused add + RMS norm + q8 kernel: 256, 512 or 1024. | Tuning. | debug |
+
+## Attention and KV cache
+
+| Variable | Default | What it does | When to use it | Status |
+|---|---|---|---|---|
+| `G9_KV` | f16 | `q8_0` stores the KV cache as q8_0 (half the memory; needs head_dim 256 and GQA ≤ 8). Same as the `kv_q8` option. | Very long contexts (262K fits either way on 32 GB, but q8_0 leaves room). | opt-in |
+| `G9_ATTNQ_Q8` | unset | With a q8_0 KV cache: the multi-query attention kernel for MTP verify (+3 % at 32K, -4 % at 258K). | q8_0 KV at medium depth. | opt-in |
+| `G9_ATTN_OLD` | unset | The old one-block-a-head decode attention kernel (forced automatically for other head shapes). | A/B. | debug |
+| `G9_ATTN_PERTOK` | unset | MTP verify: attention one token at a time instead of the multi-query kernel. | A/B. | debug |
+| `G9_ATTN_PF_OLD` | unset | Prefill: the old attention path instead of the f16 GEMM attention. | A/B. | debug |
+| `G9_ATTN_PF_MB` | `512` | MiB budget for the prefill attention scores + probabilities (sets query tiles a pass). | Lower it if a long prefill runs out of memory. | opt-in |
+
+## Prefill (GEMM path)
+
+| Variable | Default | What it does | When to use it | Status |
+|---|---|---|---|---|
+| `G9_PCHUNK` | `1024` (halved until it fits) | Prefill chunk in tokens. Set exactly, there is no automatic shrink. `0` or ≤ 5 turns off GEMM prefill. | Memory-tight setups, or chunk-size experiments. | opt-in |
+| `G9_GEMM_I8` | on | `0` turns off the int8 (dot4) GEMM and uses fp16 dequant + rocBLAS. | A/B, or a type the int8 path gets wrong. | debug |
+| `G9_GEMM_NOFUSE` | unset | Does not group the matrices that share an input (q/k/v, gate/up) into one GEMM call. | A/B. | debug |
+| `G9_GEMM_OUT` | unset | `f32`: fp32 GEMM output (also turns off grouping). | Precision checks. | debug |
+| `G9_GEMM_NT` | unset | fp16 path: weights as [N][K] (T,N GEMM) instead of [K][N]. | A/B. | debug |
+| `G9_GEMM_SYNC` | unset | Turns off the dequant / GEMM two-stream pipeline (serialises them). | A/B. | debug |
+| `G9_GEMM_PROF` | unset | Prints a prefill time split (dequant vs GEMM); serialises like `G9_GEMM_SYNC`. | Profiling. | debug |
+| `G9_DQ_UNTILED` | unset | The untiled dequant kernel for every type (Q3_K always uses it). | A/B, correctness. | debug |
+| `G9_GDN_PF_OLD` | unset | Prefill: the old GDN recurrence kernel. | A/B. | debug |
+
+## Generation tools (g9-gen, g9-server)
+
+| Variable | Default | What it does | When to use it | Status |
+|---|---|---|---|---|
+| `G9_PREFILL_N` | unset | Prefill with forward_n chunks (5 tokens) instead of the GEMM path. | A/B, bit-identity checks against decode. | debug |
+| `G9_PREFILL_1` | unset | g9-gen: prefill one token at a time with decode(). | Reference runs. | debug |
+| `G9_MTP_PROF` | unset | g9-gen `--mtp`: GPU time a cycle by phase (draft body, draft lm_head, top-k, verify body, verify lm_head, commit + host). Syncs every phase. | Profiling MTP. | debug |
+| `G9_MTP_VOCAB` | unset | g9-gen `--mtp`: the draft head scores only token ids 0 .. N-1 (BPE merge order ≈ frequency). Rounded up to 64 on the v4 layout. | Reduced-vocab draft experiments. | experimental |
+| `G9_MTP_GAP` | unset | g9-gen `--mtp D`: adaptive depth. Draft k+1 is made only while draft k's top-1 logit leads its top-2 by ≥ the gap. | Deeper MTP without paying for unconfident drafts. | experimental |
+| `G9_NO_SMTP` | unset | g9-server: no sampled MTP when temperature > 0 (plain sampling instead). | A/B. | debug |
+| `G9_NO_TOPK` | unset | Sampler: no GPU top-k shortcut (the full vocabulary goes to the host). | Sampler correctness checks. | debug |
+
+## Script variables (scripts/run.sh)
+
+| Variable | Default | What it does |
+|---|---|---|
+| `G9_ENV` | empty | Extra `docker run` arguments, normally `-e G9_X=...` to pass the variables above into the container. |
+| `G9_IMAGE` | `rocm-gfx906:latest` | The container image. |
+
+## Kept only for A/B tests
+
+These select an older or alternative path that measured slower or equal. They stay so a regression can be bisected without a rebuild:
+- `G9_LAYOUT`, `G9_MULTI`
+- `G9_FASTN_V`, `G9_FASTN_OLD`, `G9_V4_NT1`, `G9_GENERIC`
+- `G9_NO_GLU`, `G9_NO_FUSE`
+- `G9_ATTN_OLD`, `G9_ATTN_PERTOK`, `G9_ATTN_PF_OLD`, `G9_GDN_PF_OLD`
+- `G9_GEMM_I8=0`, `G9_GEMM_NOFUSE`, `G9_GEMM_NT`, `G9_GEMM_SYNC`, `G9_DQ_UNTILED`
+- `G9_PREFILL_N`, `G9_PREFILL_1`, `G9_NO_SMTP`, `G9_NO_TOPK`
+- `G9_ROW_RNC`
+
+Any of them may be removed once the path it guards has gone a release without a regression.

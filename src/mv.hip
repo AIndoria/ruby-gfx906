@@ -263,7 +263,7 @@ V4Layout pick_layout(ggml_type t, int64_t K, int64_t N, int64_t n_mat) {
 
 void mv_set_multi(bool on) {
     if (getenv("G9_MULTI") && !atoi(getenv("G9_MULTI"))) on = false;
-    g_multi = on; g_rnc_default = on ? 4 : 2;
+    g_multi = on;
 }
 
 int mv_splits(const DevMat & W) {
@@ -280,8 +280,17 @@ static void launch_q8(const DevMat & Wd, int64_t m, const void * y, int64_t ys, 
     const int S = waves_for(L);
     if constexpr (Fast<T>::ok) {
         if (!g_generic) {
-            k_mv_fast<T, NT><<<dim3((unsigned) L.n_rg, ks), 64 * S, NT * S * 64 * sizeof(float), s>>>(Wd.mat(m), (const block_q8_1 *) y, ys, out, os,
-                (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes, ps);
+            static const bool nt_old = getenv("G9_FASTN_OLD") != nullptr;   // A/B: 2..8 columns in the 4-wave kernel
+            if (NT == 1 || nt_old)
+                k_mv_fast<T, NT><<<dim3((unsigned) L.n_rg, ks), 64 * S, NT * S * 64 * sizeof(float), s>>>(Wd.mat(m), (const block_q8_1 *) y, ys, out, os,
+                    (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes, ps);
+            else {
+                static const int fv = getenv("G9_FASTN_V") ? atoi(getenv("G9_FASTN_V")) : 2;   // mv_fast.inc variants (NT 2..4)
+#define G9_FN(V) k_mv_fastn<T, NT, V><<<dim3((unsigned) L.n_rg, ks), 64 * S, NT * S * 64 * sizeof(float), s>>>(Wd.mat(m), (const block_q8_1 *) y, ys, out, os,                     (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes, ps)
+                if (NT > 4 || fv == 0) G9_FN(0);
+                else if constexpr (NT <= 4) { if (fv == 1) G9_FN(1); else if (fv == 2) G9_FN(2); else if (fv == 3) G9_FN(3); else G9_FN(4); }
+#undef G9_FN
+            }
             return;
         }
     }
@@ -382,9 +391,10 @@ void mv_q8(const DevMat & W, int64_t m, const void * y, int64_t ys, float * out,
     }
     static const bool v4one = getenv("G9_V4_NT1") != nullptr;   // ruby test: v4 matrices one column a launch
     while (nt > 0) {
-        const int c = v4one ? 1 : nt >= 8 ? 8 : nt >= 4 ? 4 : nt >= 2 ? 2 : 1;
+        const int c = v4one ? 1 : nt >= 8 ? 8 : nt >= 4 ? 4 : nt == 3 ? 3 : nt >= 2 ? 2 : 1;
         if (c == 8) dispatch_q8<8>(W, m, yb, ys, out, os, ks, ps, s);
         else if (c == 4) dispatch_q8<4>(W, m, yb, ys, out, os, ks, ps, s);
+        else if (c == 3) dispatch_q8<3>(W, m, yb, ys, out, os, ks, ps, s);
         else if (c == 2) dispatch_q8<2>(W, m, yb, ys, out, os, ks, ps, s);
         else dispatch_q8<1>(W, m, yb, ys, out, os, ks, ps, s);
         yb += c * ys; out += c * os; nt -= c;
