@@ -14,8 +14,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "results.csv")
 OUT = os.path.join(HERE, "charts")
 
-METRICS = OrderedDict([("decode_mtp", "Decode with MTP"), ("decode", "Decode"),
-                       ("pp512", "Prefill, 512-token prompt"), ("pp8192", "Prefill, 8192-token prompt")])
+METRICS = OrderedDict([("decode_mtp", "Decode with MTP, prose prompt"), ("decode", "Decode"),
+                       ("pp512", "Prefill, 512-token prompt"),
+                       ("pp8192", "Prefill, 8192-token prompt, sustained (2nd run)")])
+# Rows a metric's chart and table use when several kinds exist: notes must contain this tag. A model with no
+# tagged rows for that metric falls back to all of its rows.
+PREFER = {"decode_mtp": "prose", "pp8192": "run 2"}
 MODEL_ORDER = ["UD-IQ3_XXS", "GSQ-IQ2_S", "GSQ-IQ3_XXS", "Huihui-Q4_K_M"]
 MODEL_NAMES = {"UD-IQ3_XXS": "Qwen3.8-27B UD-IQ3_XXS", "GSQ-IQ2_S": "Qwen3.8-27B GSQ IQ2_S",
                "GSQ-IQ3_XXS": "Qwen3.8-27B GSQ IQ3_XXS", "Huihui-Q4_K_M": "Qwen3.8-27B Huihui Q4_K_M"}
@@ -42,11 +46,14 @@ def load():
     data = defaultdict(lambda: defaultdict(OrderedDict))   # metric -> model -> date -> (ruby, fork, commit)
     with open(SRC, newline="", encoding="utf-8") as f:
         rows = sorted(csv.DictReader(f), key=lambda r: r.get("date", ""))
+    rows = [r for r in rows if num(r.get("value")) is not None and (num(r.get("ctx")) or 0) == 0]
+    tagged = {(r["metric"], r["model"]) for r in rows
+              if r["metric"] in PREFER and PREFER[r["metric"]] in (r.get("notes") or "")}
     for r in rows:
-        v = num(r.get("value"))
-        if v is None or (num(r.get("ctx")) or 0) != 0:
+        tag = PREFER.get(r["metric"])
+        if tag and (r["metric"], r["model"]) in tagged and tag not in (r.get("notes") or ""):
             continue
-        data[r["metric"]][r["model"]][r["date"]] = (v, num(r.get("fork_value")), r.get("commit", ""))
+        data[r["metric"]][r["model"]][r["date"]] = (num(r["value"]), num(r.get("fork_value")), r.get("commit", ""))
     return data
 
 
