@@ -404,6 +404,109 @@ __global__ void k_attn_decode(const float * __restrict__ q, const __half * __res
     out[h * hd + t] = (acc / sum) * (1.0f / (1.0f + expf(-gg)));
 }
 
+// split-K attention decode (ruby): block (kv head, chunk of CH keys), 256 threads; the gqa (<= 8) q heads of the kv
+// head share every K / V load. Steps of 32 keys: scores by 8 lanes a key (32 dims each, xor-shuffle sum), an online
+// softmax per head (running max m, sum l), then thread d accumulates V[key][d] for every head. Writes acc / m / l per
+// (chunk, q head); k_attn_combine merges the chunks and applies the sigmoid gate. hd == 256.
+template <int G>   // G = gqa (q heads a kv head), a template parameter: runtime guards made the code a maze of branches
+__global__ void __launch_bounds__(256) k_attn_split(const float * __restrict__ q, const __half * __restrict__ K,
+        const __half * __restrict__ V, float * __restrict__ part, int n_kv, int n_head_kv, int CH, float scale, int n_head) {
+    constexpr int HD = 256;
+    __shared__ float qs[G][HD], sc[G][32], cr[G], ml[G][2];
+    const int kvh = blockIdx.x, ch = blockIdx.y, t = threadIdx.x, key = t >> 3, part8 = t & 7;
+    for (int i = t; i < G * HD; i += 256) qs[i / HD][i % HD] = q[kvh * G * HD + i];
+    if (t < G) { ml[t][0] = -INFINITY; ml[t][1] = 0.0f; }
+    float acc[G];
+#pragma unroll
+    for (int h = 0; h < G; ++h) acc[h] = 0.0f;
+    const int p0 = ch * CH, p1 = min(n_kv, p0 + CH);
+    const int64_t rs = (int64_t) n_head_kv * HD;   // halves a cache row
+    __syncthreads();
+    for (int pb = p0; pb < p1; pb += 32) {
+        const int p = pb + key;
+        // scores: 8 lanes a key; lane part8 takes the 16-byte chunks part8 + 8u (u = 0..3): a key's 8 lanes read 128
+        // contiguous bytes a step, and their q reads fall 8 floats apart (2-way bank conflicts, not 8)
+        float s[G];
+#pragma unroll
+        for (int h = 0; h < G; ++h) s[h] = 0.0f;
+        const uint4 * kr = (const uint4 *) (K + min(p, p1 - 1) * rs + kvh * HD);   // past the end: a valid row, masked
+        uint4 kw[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) kw[u] = kr[part8 + 8 * u];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const __half2 * h2 = (const __half2 *) &kw[u];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float2 f = __half22float2(h2[e]);
+                const int i = 8 * (part8 + 8 * u) + 2 * e;
+#pragma unroll
+                for (int h = 0; h < G; ++h) s[h] += qs[h][i] * f.x + qs[h][i + 1] * f.y;
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < G; ++h) {
+            s[h] += __shfl_xor(s[h], 1, 64); s[h] += __shfl_xor(s[h], 2, 64); s[h] += __shfl_xor(s[h], 4, 64);
+        }
+        if (part8 == 0)
+#pragma unroll
+            for (int h = 0; h < G; ++h) sc[h][key] = p < p1 ? s[h] * scale : -INFINITY;
+        __syncthreads();
+        if (t < 32 * G) {   // online softmax: half a wave a head (lane k = key k), shuffles inside the half
+            const int h = t >> 5, k = t & 31;
+            const float x = sc[h][k];
+            float mx = x;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor(mx, o, 64));
+            const float mo = ml[h][0], mn = fmaxf(mo, mx);
+            const float e = x == -INFINITY ? 0.0f : expf(x - mn);
+            float sum = e;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 64);
+            sc[h][k] = e;
+            if (k == 0) { const float c = mo == -INFINITY ? 0.0f : expf(mo - mn); cr[h] = c; ml[h][0] = mn; ml[h][1] = ml[h][1] * c + sum; }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int h = 0; h < G; ++h) acc[h] *= cr[h];
+        __half vh[32];   // all 32 loads in flight before the math
+#pragma unroll
+        for (int k = 0; k < 32; ++k) vh[k] = V[min(pb + k, p1 - 1) * rs + kvh * HD + t];   // weight 0 past the end
+#pragma unroll
+        for (int k = 0; k < 32; ++k) {
+            const float v = __half2float(vh[k]);
+#pragma unroll
+            for (int h = 0; h < G; ++h) acc[h] += sc[h][k] * v;
+        }
+        __syncthreads();
+    }
+    const int nch = gridDim.y;
+    float * pa = part + (int64_t) ch * n_head * HD;                                  // acc [chunk][q head][d]
+    float * pm = part + (int64_t) nch * n_head * HD + (int64_t) ch * n_head * 2;     // m, l [chunk][q head]
+#pragma unroll
+    for (int h = 0; h < G; ++h) pa[(kvh * G + h) * HD + t] = acc[h];
+    if (t < G) { pm[(kvh * G + t) * 2] = ml[t][0]; pm[(kvh * G + t) * 2 + 1] = ml[t][1]; }
+}
+
+__global__ void k_attn_combine(const float * __restrict__ part, const float * __restrict__ gate, float * __restrict__ out,
+                               int nch, int n_head) {
+    constexpr int HD = 256;
+    const int h = blockIdx.x, d = threadIdx.x;
+    const float * pm = part + (int64_t) nch * n_head * HD;
+    float M = -INFINITY;
+    for (int c = 0; c < nch; ++c) M = fmaxf(M, pm[(c * n_head + h) * 2]);
+    float num = 0.0f, den = 0.0f;
+    for (int c = 0; c < nch; ++c) {
+        const float mc = pm[(c * n_head + h) * 2];
+        if (mc == -INFINITY) continue;
+        const float w = expf(mc - M);
+        num += w * part[((int64_t) c * n_head + h) * HD + d];
+        den += w * pm[(c * n_head + h) * 2 + 1];
+    }
+    const float gg = gate[h * HD + d];
+    out[h * HD + d] = (num / den) * (1.0f / (1.0f + expf(-gg)));
+}
+
 __global__ void k_silu_mul(const float * __restrict__ g, const float * __restrict__ u, float * __restrict__ y, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = (g[i] / (1.0f + expf(-g[i]))) * u[i];
@@ -458,6 +561,8 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) 
     tkv_.alloc(((size_t) ((c.n_vocab + 4095) / 4096) + 1) * 64 * 4); tki_.alloc(((size_t) ((c.n_vocab + 4095) / 4096) + 1) * 64 * 4);
     G9_CK(hipHostMalloc((void **) &tk_host_, 128 * 4));
     scores_.alloc((size_t) c.n_head * o.n_ctx * 4);
+    attn_part_.alloc((size_t) 256 * c.n_head * (c.head_dim + 2) * 4);   // k_attn_split: <= 256 chunks
+    attn_old_ = getenv("G9_ATTN_OLD") != nullptr || c.head_dim != 256 || c.n_head / c.n_head_kv > 8;
     hrow_.resize(E);
     reset();
 }
@@ -552,8 +657,21 @@ void Qwen35::layer_attn(int il, const int pos4[4]) {
     k_attn_prep<<<c.n_head + c.n_head_kv, hd, (hd + 8) * 4, st_>>>(qg_.as<float>(), kk_.as<float>(), vv_.as<float>(),
         w_.vec(L(il, "attn_q_norm.weight")), w_.vec(L(il, "attn_k_norm.weight")), q_.as<float>(), gate_.as<float>(), kc, vc,
         c.n_head, c.n_head_kv, hd, c.eps, rp, pos4[0], pos4[1], pos4[2], pos4[3]);
-    k_attn_decode<<<c.n_head, hd, 0, st_>>>(q_.as<float>(), kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), gate_.as<float>(),
-        ao_.as<float>(), scores_.as<float>(), n_past_ + 1, c.n_head_kv, hd, c.n_head / c.n_head_kv, c.attn_scale, o_.n_ctx);
+    const int n_kv = n_past_ + 1;
+    if (attn_old_) {
+        k_attn_decode<<<c.n_head, hd, 0, st_>>>(q_.as<float>(), kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), gate_.as<float>(),
+            ao_.as<float>(), scores_.as<float>(), n_kv, c.n_head_kv, hd, c.n_head / c.n_head_kv, c.attn_scale, o_.n_ctx);
+    } else {   // chunks of a multiple of 32 keys, at most 256 of them
+        const int CH = 32 * (((n_kv + 31) / 32 + 255) / 256), nch = (n_kv + CH - 1) / CH;
+        const dim3 gr(c.n_head_kv, nch);
+#define G9_AS(G) k_attn_split<G><<<gr, 256, 0, st_>>>(q_.as<float>(), kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), attn_part_.as<float>(), n_kv, c.n_head_kv, CH, c.attn_scale, c.n_head)
+        switch (c.n_head / c.n_head_kv) {
+            case 1: G9_AS(1); break; case 2: G9_AS(2); break; case 3: G9_AS(3); break; case 4: G9_AS(4); break;
+            case 5: G9_AS(5); break; case 6: G9_AS(6); break; case 7: G9_AS(7); break; default: G9_AS(8); break;
+        }
+#undef G9_AS
+        k_attn_combine<<<c.n_head, 256, 0, st_>>>(attn_part_.as<float>(), gate_.as<float>(), ao_.as<float>(), nch, c.n_head);
+    }
     mv(L(il, "attn_output.weight"), ao_.as<float>(), (int64_t) c.n_head * hd, t_.as<float>());
 }
 

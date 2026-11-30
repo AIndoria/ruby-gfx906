@@ -61,6 +61,8 @@ private:
     DevBuf q8b_;                           // a second q8_1 buffer (fused kernels write it while q8_ is still read)
     DevBuf tkv_, tki_;                     // top-K: per-block candidates (topk_to_host)
     float * tk_host_ = nullptr;            // pinned: K values then K ids
+    DevBuf attn_part_;                     // split-K attention partials (k_attn_split)
+    bool attn_old_ = false;                // G9_ATTN_OLD=1: the one-block-a-head kernel
     bool fuse_ = true;                     // fused small-op kernels (G9_NO_FUSE=1: the separate kernels, for A/B)
     const float * q8_src_ = nullptr;       // what q8_ currently holds (to reuse a quantisation)
 };
