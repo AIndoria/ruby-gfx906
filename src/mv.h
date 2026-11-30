@@ -37,6 +37,10 @@ bool row_possible(ggml_type t, int64_t K, int64_t n_mat);   // the fork kernel t
 // and of one type and shape. G9_NO_GLU=1 turns it off.
 bool mv_q8_glu(const DevMat & up, const DevMat & gate, const void * y, float * out, hipStream_t s);
 
+bool mv_q8_glu_ok(const DevMat & up, const DevMat & gate);   // mv_q8_glu would run (not just false) for this pair
+// multi-column use (MTP verify, chunked prefill): ROW layout wherever a ROW kernel exists and 4 rows a block for 2..4
+// columns (UD-IQ3_XXS MTP depth 1: 36.4 -> 44.6 tok/s). Call before loading weights. G9_MULTI=0 / G9_LAYOUT / G9_ROW_RNC override.
+void mv_set_multi(bool on);
 int mv_splits(const DevMat & W);   // a good ks for mv_q8 (1 unless the matrix has few row groups)
 void mv_force_generic(bool on);   // A/B: the vecdotq baseline for every type (also G9_GENERIC=1)
 

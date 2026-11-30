@@ -1271,6 +1271,7 @@ static bool row_launch1(const uint8_t * vx, const uint8_t * vgate, const block_q
     return true;
 }
 
+static int g_rnc_default = 2;   // rows a block for 2..4 columns (mv_set_multi: 4)
 static int row_r_override() { static const int r = getenv("G9_ROW_R") ? atoi(getenv("G9_ROW_R")) : 0; return r; }
 
 template <ggml_type T, int NC>
@@ -1278,7 +1279,12 @@ static bool row_launch(const uint8_t * vx, const block_q8_1 * y, float * dst, in
                        hipStream_t s) {
     if constexpr (!RowOk<T>::ok) { return false; }
     else {
-        if (NC > 1) return row_launch1<T, NC, false, 2>(vx, nullptr, y, dst, K, N, rb, ys, os, s);   // fork: 2 rows for 2..4 columns
+        if (NC > 1) {   // fork: 2 rows for 2..4 columns; G9_ROW_RNC=4 (ruby: 8 measured slower: the LDS grid fill shared by more rows)
+            static const int rnc_env = getenv("G9_ROW_RNC") ? atoi(getenv("G9_ROW_RNC")) : 0;
+            const int rnc = rnc_env ? rnc_env : g_rnc_default;
+            if (rnc == 4) return row_launch1<T, NC, false, 4>(vx, nullptr, y, dst, K, N, rb, ys, os, s);
+            return row_launch1<T, NC, false, 2>(vx, nullptr, y, dst, K, N, rb, ys, os, s);
+        }
         const int r = row_r_override() ? row_r_override() : fk::pick_r(T, false, false, K, N);
         switch (r) {
             case 8: return row_launch1<T, 1, false, 8>(vx, nullptr, y, dst, K, N, rb, ys, os, s);

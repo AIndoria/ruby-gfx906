@@ -6,12 +6,15 @@
 #include "config.h"
 #include "gguf_file.h"
 #include "model.h"
+#include "ckpt.h"
 
 namespace g9 {
 
 struct QwenOptions {
     int n_ctx = 4096;
     bool load_mtp = true;
+    std::string mtp_path;   // a GGUF holding blk.<n_layer> (nextn), for files without one
+    bool kv_q8 = false;     // q8_0 KV cache (272-byte rows; G9_KV=q8_0 also turns it on)
 };
 
 class Qwen35 {
@@ -33,16 +36,45 @@ public:
     void topk_to_host(int K, int32_t * ids, float * vals);
     hipStream_t stream() const { return st_; }
 
+    // ---- multi-token forward (MTP verify, chunked prefill) and the MTP head (ruby)
+    static constexpr int NMAX = 5;                  // tokens a forward_n (draft depth <= 4)
+    // feed n (1..NMAX) tokens at positions n_past .. n_past + n - 1 WITHOUT committing the recurrent state: logits
+    // of every token (logits_n(i), device), the output-normed hidden of every token (h_n(i), device); KV rows are
+    // written for all n. Per token the arithmetic is decode()'s, so the logits match decode() bit for bit.
+    void forward_n(const int32_t * toks, int n);
+    void commit(int a);                             // keep the first a tokens of the last forward_n (GDN / conv, n_past)
+    const float * logits_n(int i) const { return logits_.as<float>() + (size_t) i * c_.n_vocab; }
+    const float * h_n(int i) const { return hbuf_.as<float>() + (size_t) i * c_.n_embd; }
+    bool has_mtp() const { return mtp_on_; }
+    std::vector<StateRegion> state_regions();       // recurrent state + the pending MTP h (CheckpointStore)
+    void set_n_past(int n) { n_past_ = n; last_n_ = 0; }
+    void bench_depth(int n);                        // bench only: n zero KV rows before the prompt (attention cost of depth n)   // after restoring a checkpoint taken at n tokens
+    // the MTP head on n (1..NMAX) pairs (h rows on the device, n_embd apart; tokens) at MTP positions pos0 ..
+    // pos0 + n - 1 (its own KV cache). Leaves the last pair's shared-head-normed hidden in mtp_h(); returns the
+    // last pair's device logits (nullptr unless want_logits).
+    const float * mtp(const float * h, const int32_t * toks, int n, int pos0, bool want_logits);
+    const float * mtp_h() const { return mtph_.as<float>(); }
+    float * hpend() { return hpend_.as<float>(); }  // a device row for the caller's pending h (zeroed by reset)
+    float * hcat() { return hcat_.as<float>(); }    // NMAX device rows for the caller to assemble pairs in
+    // the K largest of each of nrows device rows (stride floats apart), nrows * K <= 512; ids / vals [row][K]
+    void topk_rows(const float * src, int64_t stride, int nrows, int K, int32_t * ids, float * vals);
+
 private:
     void layer_gdn(int il);
-    void layer_attn(int il, const int pos4[4]);
-    void layer_ffn(int il);
-    void mv(const std::string & name, const float * x, int64_t K, float * out);   // quantise x (if needed) + matvec
+    void layer_gdn_n(int il, int nt);              // forward_n: no state write, saves k / v / gates for commit
+    void layer_attn(int il, const int pos4[4], int nt, int pbase);
+    void layer_ffn(int il, int nt = 1);
+    void mv(const std::string & name, const float * x, int64_t K, float * out, int nt = 1);   // quantise x (if needed) + matvec
     void mvq(const DevMat & W, float * out);
     int mv_split(const std::string & name, const float * x, int64_t K, float * out);   // split-K partials; returns their count
-    void norm_q8(const float * add, const float * w);                              // x += add; xn = rms(x) * w (+ q8)                                       // matvec on the current q8 buffer
+    void norm_q8(const float * add, const float * w, int nt = 1);                              // x += add; xn = rms(x) * w (+ q8)                                       // matvec on the current q8 buffer
+
+    const DevMat & M(const std::string & n) const;     // trunk weights, else the drafter file's
+    const float * Vv(const std::string & n) const;
 
     const GGUFFile & f_;
+    std::unique_ptr<GGUFFile> mf_;         // drafter file (QwenOptions::mtp_path)
+    Weights mw_;
     QwenConfig c_;
     QwenOptions o_;
     Weights w_;
@@ -63,6 +95,12 @@ private:
     float * tk_host_ = nullptr;            // pinned: K values then K ids
     DevBuf attn_part_;                     // split-K attention partials (k_attn_split)
     bool attn_old_ = false;                // G9_ATTN_OLD=1: the one-block-a-head kernel
+    bool kvq8_ = false;                    // q8_0 KV rows (QwenOptions::kv_q8)
+    int64_t kv_rb_ = 0;                    // bytes a (position, kv head) KV row
+    DevBuf hbuf_, gsv_, qkvs_, cl_, mtpe_, cat_, mtph_, mtplog_, hpend_, hcat_;   // forward_n / commit / MTP
+    size_t gsv_per_ = 0, qkvs_per_ = 0;
+    int n_recr_ = 0, last_n_ = 0;
+    bool mtp_on_ = false;
     bool fuse_ = true;                     // fused small-op kernels (G9_NO_FUSE=1: the separate kernels, for A/B)
     const float * q8_src_ = nullptr;       // what q8_ currently holds (to reuse a quantisation)
 };

@@ -220,8 +220,11 @@ bool row_possible(ggml_type t, int64_t K, int64_t n_mat) {
     return row_type(t) && n_mat == 1 && K % 256 == 0 && K <= 32768;   // the fork's rules (no expert ids yet)
 }
 
+static bool g_multi = false;   // mv_set_multi
+
 V4Layout pick_layout(ggml_type t, int64_t K, int64_t N, int64_t n_mat) {
-    static const char * env = getenv("G9_LAYOUT");
+    static const char * env0 = getenv("G9_LAYOUT");
+    const char * env = env0 ? env0 : g_multi ? "row" : nullptr;   // multi-column use (MTP verify): ROW wherever it applies
     const bool can = row_possible(t, K, n_mat);
     // the fork's speed is the floor: ROW wherever it applies, except the shapes where v4 measured faster
     // (g9-mvtest side by side on the 4 Qwen3.8-27B files, 2026-11-29, baseline/20261129-2137/cmp-all.txt). ffn gate/up
@@ -256,6 +259,11 @@ V4Layout pick_layout(ggml_type t, int64_t K, int64_t N, int64_t n_mat) {
         if (use) return row4_layout(t, K, N, n_mat);
     }
     return row ? row_layout(t, K, N, n_mat) : v4_layout(t, K, N, n_mat);
+}
+
+void mv_set_multi(bool on) {
+    if (getenv("G9_MULTI") && !atoi(getenv("G9_MULTI"))) on = false;
+    g_multi = on; g_rnc_default = on ? 4 : 2;
 }
 
 int mv_splits(const DevMat & W) {
@@ -308,6 +316,19 @@ static void dispatch_row(const DevMat & W, int64_t m, const void * y, int64_t ys
     if (!ran) throw std::runtime_error(std::string("mv_q8: ROW layout has no kernel for ") + ggml_type_name(L.type));
 }
 
+bool mv_q8_glu_ok(const DevMat & up, const DevMat & gate) {
+    static const bool off = getenv("G9_NO_GLU") != nullptr;
+    const V4Layout & L = up.L;
+    if (off || !L.row || !gate.L.row || gate.L.type != L.type || gate.L.r4 != L.r4 || gate.L.K != L.K || gate.L.N != L.N) return false;
+    if ((L.K / 32 + 255) / 256 > 8) return false;   // row_launch1: cpt * 1 <= 8
+    switch (r4_ptype(L)) {
+        case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_IQ4_XS: case GGML_TYPE_Q6_K: case GGML_TYPE_IQ4_NL: case GGML_TYPE_Q3_K:
+        case GGML_TYPE_IQ3_S: case GGML_TYPE_Q1_0: case GGML_TYPE_Q2_0: case GGML_TYPE_IQ2_S: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS: case GGML_TYPE_Q2_K: case G9_R4X: case G9_R4S: case G9_R42: case G9_R42H: return true;
+        default: return false;
+    }
+}
+
 bool mv_q8_glu(const DevMat & up, const DevMat & gate, const void * y, float * out, hipStream_t s) {
     static const bool off = getenv("G9_NO_GLU") != nullptr;
     const V4Layout & L = up.L;
@@ -348,8 +369,9 @@ static void dispatch_f(const DevMat & W, int64_t m, const float * x, int64_t xs,
 void mv_q8(const DevMat & W, int64_t m, const void * y, int64_t ys, float * out, int64_t os, int nt, hipStream_t s, int ks, int64_t ps) {
     const block_q8_1 * yb = (const block_q8_1 *) y;
     if (W.L.row) {   // ks is always 1 here (mv_splits)
+        const int cmax = (W.L.K / 32 + 255) / 256 <= 2 ? 4 : 2;   // row_launch1: chunks a thread x columns <= 8
         while (nt > 0) {
-            const int c = nt >= 4 ? 4 : nt;
+            const int c = nt >= cmax ? cmax : nt;
             if (c == 4) dispatch_row<4>(W, m, yb, ys, out, os, s);
             else if (c == 3) dispatch_row<3>(W, m, yb, ys, out, os, s);
             else if (c == 2) dispatch_row<2>(W, m, yb, ys, out, os, s);
@@ -358,8 +380,9 @@ void mv_q8(const DevMat & W, int64_t m, const void * y, int64_t ys, float * out,
         }
         return;
     }
+    static const bool v4one = getenv("G9_V4_NT1") != nullptr;   // ruby test: v4 matrices one column a launch
     while (nt > 0) {
-        const int c = nt >= 8 ? 8 : nt >= 4 ? 4 : nt >= 2 ? 2 : 1;
+        const int c = v4one ? 1 : nt >= 8 ? 8 : nt >= 4 ? 4 : nt >= 2 ? 2 : 1;
         if (c == 8) dispatch_q8<8>(W, m, yb, ys, out, os, ks, ps, s);
         else if (c == 4) dispatch_q8<4>(W, m, yb, ys, out, os, ks, ps, s);
         else if (c == 2) dispatch_q8<2>(W, m, yb, ys, out, os, ks, ps, s);
