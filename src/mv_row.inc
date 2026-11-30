@@ -968,6 +968,39 @@ template <class Q> static __device__ __forceinline__ float dotd(const int (&g)[8
     return Q::comb(ra, rb, s, v);
 }
 
+// reduce-scatter epilogue (ruby): the block is launched as whole waves (dead lanes past the chunk stride add exact
+// zeros) and the R x NV partials of a lane are summed over the wave by halving: round O (32, 16, ...) has the lane
+// with bit O set keep the upper half of what it holds and add its partner's copy, so M - 1 shuffles in all instead of
+// 6 x M, then the remaining rounds on one value. Each add is (own partial) + (partner's partial) over the same lane
+// pairs in the same order as the 6-round all-reduce, so the result is bit-identical. NC = 3 keeps the all-reduce
+// (12 values pad to 16: measured slower). kernel-lab g9verify: 1 column 0.98x, 2 columns 1.27x (was 1.34x), 4 columns
+// 1.52x (was 1.70x) the stock 1-column time on the UD shapes. G906_ROW_RS=0: the all-reduce everywhere (A/B).
+#ifndef G906_ROW_RS
+#define G906_ROW_RS 1
+#endif
+template <int NC> static constexpr bool row_rs() { return G906_ROW_RS != 0 && NC != 3; }
+template <int M, int O> struct rs_red {
+    static __device__ __forceinline__ void go(float * v, int lane, int & idx) {
+        if constexpr (O > 0) {
+            if constexpr (M > 1) {
+                constexpr int h = M / 2;
+                const bool hi = (lane & O) != 0;
+#pragma unroll
+                for (int i = 0; i < h; ++i) {
+                    const float keep = hi ? v[h + i] : v[i];
+                    const float send = hi ? v[i] : v[h + i];
+                    v[i] = keep + __shfl_xor(send, O, 64);
+                }
+                idx += hi ? h : 0;
+                rs_red<h, O / 2>::go(v, lane, idx);
+            } else {
+                v[0] += __shfl_xor(v[0], O, 64);
+                rs_red<1, O / 2>::go(v, lane, idx);
+            }
+        }
+    }
+};
+
 // A block of TPB (<= 256, a multiple of 8) threads takes R rows; thread t owns chunks t, t + TPB, ... (CPT of them,
 // clamped and masked past the row's end), loads their activations for all NC columns once, then every row's weights
 // for them (all R rows issued before any math), and the block sums each (row, column) partial. The weights are read
@@ -989,16 +1022,17 @@ __global__ void __launch_bounds__(MAXT) G906_WPE_ATTR mmvq1_kernel(const void * 
     using Q = kq<type>;
     using Q2 = kq2<type>;
     const int t = threadIdx.x, lane = t & 63, base = lane & ~7;
-    const int TPB = blockDim.x;
+    constexpr bool RS = row_rs<NC>();
+    const int TPB = RS ? ((nch + CPT - 1) / CPT + 7) / 8 * 8 : (int) blockDim.x;   // RS: the chunk stride (block = whole waves)
     const int row0 = blockIdx.x * R;
-    if constexpr (ktab<type>::N > 0) ktab<type>::fill(t, TPB);
+    if constexpr (ktab<type>::N > 0) ktab<type>::fill(t, blockDim.x);
     typename Q::Y Y[CPT][NC];
     int cc[CPT], sbk[CPT];
     bool live[CPT];
 #pragma unroll
     for (int k = 0; k < CPT; ++k) {
         const int i = t + TPB * k;
-        live[k] = i < nch;
+        live[k] = (!RS || t < TPB) && i < nch;
         const int ic = live[k] ? i : nch - 1;
         cc[k] = ic & 7;
         sbk[k] = ic >> 3;
@@ -1054,24 +1088,42 @@ __global__ void __launch_bounds__(MAXT) G906_WPE_ATTR mmvq1_kernel(const void * 
             }
         }
     }
-#pragma unroll
-    for (int o = 32; o > 0; o >>= 1)
-#pragma unroll
-        for (int r = 0; r < R; ++r) {
-#pragma unroll
-            for (int j = 0; j < NC; ++j) acc[r][j] += __shfl_xor(acc[r][j], o, 64);
-            if constexpr (GATE) accg[r] += __shfl_xor(accg[r], o, 64);
-        }
     constexpr int NV = NC + (GATE ? 1 : 0);
     __shared__ float part[MAXT / 64][R][NV];
-    const int wv = t >> 6, nw = (TPB + 63) >> 6;
-    if (lane == 0)
+    const int wv = t >> 6, nw = ((int) blockDim.x + 63) >> 6;
+    if constexpr (RS) {
+        constexpr int N0 = R * NV;
+        static_assert(N0 <= 64, "reduce-scatter: at most 64 partials a lane");
+        constexpr int P = N0 <= 1 ? 1 : N0 <= 2 ? 2 : N0 <= 4 ? 4 : N0 <= 8 ? 8 : N0 <= 16 ? 16 : N0 <= 32 ? 32 : 64;
+        float v[P];
 #pragma unroll
         for (int r = 0; r < R; ++r) {
 #pragma unroll
-            for (int j = 0; j < NC; ++j) part[wv][r][j] = acc[r][j];
-            if constexpr (GATE) part[wv][r][NC] = accg[r];
+            for (int j = 0; j < NC; ++j) v[r * NV + j] = acc[r][j];
+            if constexpr (GATE) v[r * NV + NC] = accg[r];
         }
+#pragma unroll
+        for (int i = N0; i < P; ++i) v[i] = 0.0f;
+        int idx = 0;
+        rs_red<P, 32>::go(v, lane, idx);
+        if (idx < N0 && (lane & (64 / P - 1)) == 0) (&part[wv][0][0])[idx] = v[0];
+    } else {
+#pragma unroll
+        for (int o = 32; o > 0; o >>= 1)
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+#pragma unroll
+                for (int j = 0; j < NC; ++j) acc[r][j] += __shfl_xor(acc[r][j], o, 64);
+                if constexpr (GATE) accg[r] += __shfl_xor(accg[r], o, 64);
+            }
+        if (lane == 0)
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+#pragma unroll
+                for (int j = 0; j < NC; ++j) part[wv][r][j] = acc[r][j];
+                if constexpr (GATE) part[wv][r][NC] = accg[r];
+            }
+    }
     __syncthreads();
     if (t < R * NC) {
         const int r = t / NC, j = t - r * NC;
@@ -1345,7 +1397,8 @@ static bool row_launch1(const uint8_t * vx, const uint8_t * vgate, const block_q
     if (cpt * NC > 8) return false;
     const int tpb = ((nch + cpt - 1) / cpt + 7) / 8 * 8;
     static const int pb = getenv("G9_ROW_PERSIST") ? atoi(getenv("G9_ROW_PERSIST")) : 0;
-    const dim3 grid(pb > 0 ? std::min((N + R - 1) / R, 60 * pb) : (N + R - 1) / R), block(tpb);
+    const dim3 grid(pb > 0 ? std::min((N + R - 1) / R, 60 * pb) : (N + R - 1) / R),
+               block(pb == 0 && fk::row_rs<NC>() ? (tpb + 63) / 64 * 64 : tpb);
 #define G9_L1(C) if (pb < 0) fk::mmvq1p_kernel<T, NC, GATE, false, R, C><<<dim3(std::min((N + R - 1) / R, -60 * pb)), block, 0, s>>>(vx, vgate, nullptr, y, dst, nch, N, \
                                                                                    (int) row_bytes, (int) ys, (int) os); else \
                  if (pb > 0) fk::mmvq1_persist<T, NC, GATE, false, R, C><<<grid, block, 0, s>>>(vx, vgate, nullptr, y, dst, nch, N, \
