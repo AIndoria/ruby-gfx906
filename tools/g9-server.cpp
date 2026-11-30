@@ -121,6 +121,7 @@ public:
         // ---- prefill T[L..N): forward_n chunks (+ MTP pairs); checkpoint after N - 1 tokens
         int nl = 0;
         auto feed = [&](int s, int e) {
+            if (m.pchunk() > 0 && e - s > NM && !getenv("G9_PREFILL_N")) { m.prefill(&T[s], e - s, mtp_d_ > 0); return; }   // GEMM prefill
             while (s < e) {
                 const int n = std::min(NM, e - s);
                 m.forward_n(&T[s], n);

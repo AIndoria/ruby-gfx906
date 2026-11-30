@@ -34,7 +34,7 @@ set(LCPP ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp)
 
 # ---- our library ----
 set(G9_SOURCES src/gguf_file.cpp src/config.cpp src/repack.cpp)
-foreach(f src/planner.cpp src/ckpt.cpp src/device.hip src/mv.hip src/ops.hip src/model.cpp src/qwen35.hip)
+foreach(f src/planner.cpp src/ckpt.cpp src/device.hip src/mv.hip src/gemm.hip src/ops.hip src/model.cpp src/qwen35.hip)
     if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${f})
         list(APPEND G9_SOURCES ${f})
     endif()
@@ -48,7 +48,8 @@ target_compile_options(g9core PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unused-
 # no fma contraction in the matvecs: fast and generic kernels must give bit-identical results
 set_source_files_properties(src/mv.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 find_package(hip REQUIRED)
-target_link_libraries(g9core PUBLIC ggml-base ggml llama hip::host OpenMP::OpenMP_CXX)
+find_package(rocblas REQUIRED)   # prefill GEMM (gemm.hip)
+target_link_libraries(g9core PUBLIC ggml-base ggml llama hip::host roc::rocblas OpenMP::OpenMP_CXX)
 
 # text side (tokenizer, templates, sampler) needs llama-common
 add_library(g9text STATIC src/text.cpp)
@@ -65,6 +66,7 @@ endfunction()
 g9_tool(g9-info)
 g9_tool(g9-repack-test)
 g9_tool(g9-mvtest)
+g9_tool(g9-dqtest)
 g9_tool(g9-kld llama-common)
 g9_tool(g9-gen g9text)
 g9_tool(g9-server g9text cpp-httplib)

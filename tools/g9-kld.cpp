@@ -19,7 +19,8 @@ using namespace g9;
 int main(int argc, char ** argv) {
     if (argc < 3) { fprintf(stderr, "usage: g9-kld MODEL.gguf BASE.kldbase [--chunks N]\n"); return 1; }
     int max_chunks = 1 << 30;
-    for (int i = 3; i < argc; ++i) if (!strcmp(argv[i], "--chunks")) max_chunks = atoi(argv[++i]);
+    bool pf = false;   // --prefill: every chunk through Qwen35::prefill (GEMM), all logits from it
+    for (int i = 3; i < argc; ++i) { if (!strcmp(argv[i], "--chunks")) max_chunks = atoi(argv[++i]); else if (!strcmp(argv[i], "--prefill")) pf = true; }
     std::ifstream in(argv[2], std::ios::binary);
     char magic[9] = {0};
     in.read(magic, 8);
@@ -36,14 +37,14 @@ int main(int argc, char ** argv) {
     if (mc.arch != Arch::QWEN35) { fprintf(stderr, "g9-kld: only qwen35 so far\n"); return 1; }
     const bool add_bos = f.get_int("tokenizer.ggml.add_bos_token", 0) != 0;
     const int bos = (int) f.get_int("tokenizer.ggml.bos_token_id", -1);
-    QwenOptions o; o.n_ctx = (int) n_ctx; o.load_mtp = false;
+    QwenOptions o; o.n_ctx = (int) n_ctx; o.load_mtp = false; o.prefill_chunk = pf ? 512 : 0;
     Qwen35 m(f, mc.qwen, o);
     if (m.n_vocab() != n_vocab) { fprintf(stderr, "vocab %d vs base %d\n", m.n_vocab(), n_vocab); return 1; }
     printf("kld: %s vs %s\n  n_ctx %u, %d chunks (running %d), vocab %d, add_bos %d, scored %d per chunk\n", argv[1], argv[2], n_ctx, n_chunk,
            std::min(n_chunk, max_chunks), n_vocab, add_bos, nscore);
 
     std::vector<uint16_t> base((size_t) nscore * nv);
-    std::vector<float> lg(n_vocab);
+    std::vector<float> lg(n_vocab), all(pf ? (size_t) (n_ctx - 1) * n_vocab : 0);
     std::vector<double> klds;
     double s_nll = 0, s_nll_base = 0, s_pd2 = 0;
     long same = 0, cnt = 0;
@@ -54,11 +55,17 @@ int main(int argc, char ** argv) {
         m.reset();
         const int32_t * tk = tokens.data() + (size_t) ch * n_ctx;
         double c_kld = 0; long c_same = 0;
+        if (pf) {
+            std::vector<int32_t> in(n_ctx - 1);
+            for (int j = 0; j < (int) n_ctx - 1; ++j) in[j] = (j == 0 && add_bos) ? bos : tk[j];
+            m.prefill(in.data(), (int) n_ctx - 1, false, all.data());
+        }
         for (int j = 0; j < (int) n_ctx - 1; ++j) {
             const int tok = (j == 0 && add_bos) ? bos : tk[j];
-            m.decode(tok);
+            if (!pf) m.decode(tok);
             if (j < first) continue;
-            m.logits_to_host(lg.data());
+            if (pf) memcpy(lg.data(), all.data() + (size_t) j * n_vocab, (size_t) n_vocab * 4);
+            else m.logits_to_host(lg.data());
             const uint16_t * bp = base.data() + (size_t) (j - first) * nv;
             float scale, minlp;
             memcpy(&scale, bp, 4); memcpy(&minlp, bp + 2, 4);

@@ -25,7 +25,7 @@ int main(int argc, char ** argv) {
     int n_gen = 128, n_ctx = 4096, mtp_d = 0;
     bool check_n = false;
     std::string mtp_file;
-    int depth = 0;
+    int depth = 0, pp = 0;
     bool kv_q8 = false;
     SamplerParams sp;
     for (int i = 2; i < argc; ++i) {
@@ -39,6 +39,7 @@ int main(int argc, char ** argv) {
         else if (a == "--mtp") mtp_d = std::stoi(next());     // MTP speculative decoding, draft depth 1..4 (greedy)
         else if (a == "--check-n") check_n = true;
         else if (a == "--depth") depth = std::stoi(next());
+        else if (a == "--pp") pp = std::stoi(next());   // bench: prefill of pp random tokens (warm-up + 2 timed runs), then exit
         else if (a == "--kv") kv_q8 = next() == "q8_0";            // KV cache type: f16 (default) or q8_0   // bench: start at KV depth N (zero rows), tg at depth
         else if (a == "--mtp-file") mtp_file = next();       // MTP head from another GGUF (files without nextn)            // forward_n / commit vs decode(), logits bit for bit
         else if (a == "--ctx") n_ctx = std::stoi(next());
@@ -62,6 +63,21 @@ int main(int argc, char ** argv) {
     if (mc.arch != Arch::QWEN35) { fprintf(stderr, "g9-gen: only qwen35 so far\n"); return 1; }
     QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_q8;
     Qwen35 m(f, mc.qwen, o);
+    if (pp > 0) {
+        std::vector<int32_t> rt(pp);
+        uint32_t r = 12345;
+        for (auto & t : rt) { r = r * 1664525u + 1013904223u; t = (int32_t) (r % (uint32_t) m.n_vocab()); }
+        for (int run = 0; run < 3; ++run) {
+            m.reset();
+            if (depth > 0) m.bench_depth(depth);
+            auto a = std::chrono::steady_clock::now();
+            m.prefill(rt.data(), pp, o.load_mtp);
+            G9_CK(hipStreamSynchronize(m.stream()));
+            const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count();
+            fprintf(stderr, "pp%d @ depth %d run %d: %.3f s (%.1f tok/s)\n", pp, depth, run, s, pp / s);
+        }
+        return 0;
+    }
     if (depth + (int) toks.size() + n_gen > n_ctx) { fprintf(stderr, "depth + prompt + n exceeds ctx %d\n", n_ctx); return 1; }
     if (depth > 0) m.bench_depth(depth);
 
@@ -99,7 +115,9 @@ int main(int argc, char ** argv) {
         auto t0 = clk::now();
         const int P = (int) toks.size();
         int nl = 0;
-        for (int s = 0; s < P;) {   // prefill: forward_n chunks; MTP pairs (h_{j-1}, x_j) at MTP position j
+        const float * lg0 = nullptr;
+        if (m.pchunk() > 0 && P > NM && !getenv("G9_PREFILL_N")) lg0 = m.prefill(toks.data(), P, true);   // GEMM prefill (+ MTP pairs)
+        for (int s = lg0 ? P : 0; s < P;) {   // prefill: forward_n chunks; MTP pairs (h_{j-1}, x_j) at MTP position j
             const int n = std::min(NM, P - s);
             m.forward_n(&toks[s], n);
             m.commit(n);
@@ -110,7 +128,7 @@ int main(int argc, char ** argv) {
             nl = n; s += n;
         }
         int32_t y; float yv;
-        m.topk_rows(m.logits_n(nl - 1), 0, 1, 1, &y, &yv);
+        m.topk_rows(lg0 ? lg0 : m.logits_n(nl - 1), 0, 1, 1, &y, &yv);
         auto t1 = clk::now();
         if (!chat) printf("%s", prompt.c_str());
         fflush(stdout);
@@ -165,6 +183,7 @@ int main(int argc, char ** argv) {
         const int P = (int) toks.size();
         int s = 0;
         try {
+            if (!one && m.pchunk() > 0 && P > NM && !getenv("G9_PREFILL_N")) { m.prefill(toks.data(), P, false); s = P; }   // GEMM prefill
             while (!one && s + 1 < P) { const int n = std::min(NM, P - 1 - s); m.forward_n(&toks[s], n); m.commit(n); s += n; }
         } catch (const std::exception & e) { fprintf(stderr, "g9-gen: chunked prefill off (%s)\n", e.what()); m.reset(); s = 0; }
         for (; s < P; ++s) m.decode(toks[s]);

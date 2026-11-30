@@ -15,7 +15,10 @@ struct QwenOptions {
     bool load_mtp = true;
     std::string mtp_path;   // a GGUF holding blk.<n_layer> (nextn), for files without one
     bool kv_q8 = false;     // q8_0 KV cache (272-byte rows; G9_KV=q8_0 also turns it on)
+    int prefill_chunk = 512;   // batched GEMM prefill: tokens a chunk (0: off; G9_PCHUNK overrides)
 };
+
+class Gemm;
 
 class Qwen35 {
 public:
@@ -59,9 +62,17 @@ public:
     // the K largest of each of nrows device rows (stride floats apart), nrows * K <= 512; ids / vals [row][K]
     void topk_rows(const float * src, int64_t stride, int nrows, int K, int32_t * ids, float * vals);
 
+    // ---- batched prefill (ruby): n tokens at n_past .. n_past + n - 1, committed, in chunks of pchunk() tokens
+    // (GEMM matmuls). mtp_pairs: also run the MTP head over the (h_{j-1}, x_j) pairs (its KV cache) and leave the
+    // last h in hpend(). all_logits (host, n x n_vocab floats, optional): every token's logits. Returns the last
+    // token's device logits.
+    int pchunk() const { return pm_; }
+    const float * prefill(const int32_t * toks, int n, bool mtp_pairs, float * all_logits = nullptr);
+
 private:
     void layer_gdn(int il);
     void layer_gdn_n(int il, int nt);              // forward_n: no state write, saves k / v / gates for commit
+    void layer_gdn_pf(int il, int nt);             // prefill: the chunk's tokens, state committed
     void layer_attn(int il, const int pos4[4], int nt, int pbase);
     void layer_ffn(int il, int nt = 1);
     void mv(const std::string & name, const float * x, int64_t K, float * out, int nt = 1);   // quantise x (if needed) + matvec
@@ -103,6 +114,8 @@ private:
     bool mtp_on_ = false;
     bool fuse_ = true;                     // fused small-op kernels (G9_NO_FUSE=1: the separate kernels, for A/B)
     const float * q8_src_ = nullptr;       // what q8_ currently holds (to reuse a quantisation)
+    int pm_ = 0;                           // prefill chunk (0: no GEMM prefill)
+    std::unique_ptr<Gemm> gemm_;
 };
 
 } // namespace g9
