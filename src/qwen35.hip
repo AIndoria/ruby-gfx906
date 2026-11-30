@@ -891,6 +891,103 @@ __global__ void __launch_bounds__(256) k_attn_splitq(const float * __restrict__ 
     if (t < GR) { const int gh = (t / G) * n_head + kvh * G + t % G; pm[gh * 2] = ml[t][0]; pm[gh * 2 + 1] = ml[t][1]; }
 }
 
+// k_attn_split_q8 for NQ query tokens at once (forward_n, q8_0 KV): rows r = j G + h share every K / V load; token j
+// sees keys < n_kv0 + j. Per row the math is k_attn_split_q8's, so results equal per-token launches bit for bit when
+// the chunk size CH is the same (the caller checks).
+template <int G, int NQ>
+__global__ void __launch_bounds__(256) k_attn_splitq_q8(const float * __restrict__ q, const uint8_t * __restrict__ K,
+        const uint8_t * __restrict__ V, float * __restrict__ part, int n_kv0, int n_head_kv, int CH, float scale, int n_head) {
+    constexpr int HD = 256, RB = 16 + HD, GR = G * NQ;
+    __shared__ float qs[GR][HD], sc[GR][32], cr[GR], ml[GR][2];
+    const int kvh = blockIdx.x, ch = blockIdx.y, t = threadIdx.x, key = t >> 3, part8 = t & 7;
+    for (int i = t; i < GR * HD; i += 256) {
+        const int r = i / HD, j = r / G, h = r % G;
+        qs[r][i % HD] = q[((int64_t) j * n_head + kvh * G + h) * HD + i % HD];
+    }
+    if (t < GR) { ml[t][0] = -INFINITY; ml[t][1] = 0.0f; }
+    float acc[GR];
+#pragma unroll
+    for (int r = 0; r < GR; ++r) acc[r] = 0.0f;
+    const int n_kv = n_kv0 + NQ - 1;
+    const int p0 = ch * CH, p1 = min(n_kv, p0 + CH);
+    const int64_t rs = (int64_t) n_head_kv * RB;
+    __syncthreads();
+    for (int pb = p0; pb < p1; pb += 32) {
+        const int p = pb + key;
+        float s[GR];
+#pragma unroll
+        for (int r = 0; r < GR; ++r) s[r] = 0.0f;
+        const uint8_t * kr = K + (int64_t) min(p, p1 - 1) * rs + kvh * RB;
+        const uint4 * kq = (const uint4 *) (kr + 16);
+        uint4 kw[2];
+        kw[0] = kq[part8]; kw[1] = kq[part8 + 8];
+        const __half * ks = (const __half *) kr;
+        const float dd[2] = {__half2float(ks[part8 >> 1]), __half2float(ks[(part8 + 8) >> 1])};
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int8_t * qv = (const int8_t *) &kw[u];
+            float ps[GR];
+#pragma unroll
+            for (int r = 0; r < GR; ++r) ps[r] = 0.0f;
+#pragma unroll
+            for (int e = 0; e < 16; ++e) {
+                const float f = (float) qv[e];
+                const int i = 16 * (part8 + 8 * u) + e;
+#pragma unroll
+                for (int r = 0; r < GR; ++r) ps[r] += qs[r][i] * f;
+            }
+#pragma unroll
+            for (int r = 0; r < GR; ++r) s[r] += ps[r] * dd[u];
+        }
+#pragma unroll
+        for (int r = 0; r < GR; ++r) {
+            s[r] += __shfl_xor(s[r], 1, 64); s[r] += __shfl_xor(s[r], 2, 64); s[r] += __shfl_xor(s[r], 4, 64);
+        }
+        if (part8 == 0)
+#pragma unroll
+            for (int r = 0; r < GR; ++r) sc[r][key] = p < p1 && p < n_kv0 + r / G ? s[r] * scale : -INFINITY;
+        __syncthreads();
+        for (int r0 = 0; r0 < GR; r0 += 8) {
+            const int r = r0 + (t >> 5), k = t & 31;
+            if (r < GR) {
+                const float x = sc[r][k];
+                float mx = x;
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor(mx, o, 64));
+                const float mo = ml[r][0], mn = fmaxf(mo, mx);
+                const float e = x == -INFINITY ? 0.0f : expf(x - mn);
+                float sum = e;
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 64);
+                sc[r][k] = e;
+                if (k == 0) { const float c = mo == -INFINITY ? 0.0f : expf(mo - mn); cr[r] = c; ml[r][0] = mn; ml[r][1] = ml[r][1] * c + sum; }
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int r = 0; r < GR; ++r) acc[r] *= cr[r];
+        int8_t vq[32]; __half vs[32];
+#pragma unroll
+        for (int k = 0; k < 32; ++k) {
+            const uint8_t * vr = V + (int64_t) min(pb + k, p1 - 1) * rs + kvh * RB;
+            vq[k] = (int8_t) vr[16 + t]; vs[k] = ((const __half *) vr)[t >> 5];
+        }
+#pragma unroll
+        for (int k = 0; k < 32; ++k) {
+            const float v = __half2float(vs[k]) * (float) vq[k];
+#pragma unroll
+            for (int r = 0; r < GR; ++r) acc[r] += sc[r][k] * v;
+        }
+        __syncthreads();
+    }
+    const int nch = gridDim.y, NH = NQ * n_head;
+    float * pa = part + (int64_t) ch * NH * HD;
+    float * pm = part + (int64_t) nch * NH * HD + (int64_t) ch * NH * 2;
+#pragma unroll
+    for (int r = 0; r < GR; ++r) pa[((r / G) * n_head + kvh * G + r % G) * HD + t] = acc[r];
+    if (t < GR) { const int gh = (t / G) * n_head + kvh * G + t % G; pm[gh * 2] = ml[t][0]; pm[gh * 2 + 1] = ml[t][1]; }
+}
+
 __global__ void k_attn_combine(const float * __restrict__ part, const float * __restrict__ gate, float * __restrict__ out,
                                int nch, int n_head) {
     constexpr int HD = 256;
@@ -1117,10 +1214,12 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
         c.n_head, c.n_head_kv, hd, c.eps, rp, pos4[0], pos4[1], pos4[2], pos4[3], kvq8_ ? 1 : 0);
     auto chf = [](int n) { return 32 * (((n + 31) / 32 + 255) / 256); };   // decode()'s chunk size for n keys
     static const bool pertok = getenv("G9_ATTN_PERTOK") != nullptr;
-    if (nt > 1 && !attn_old_ && !kvq8_ && !pertok && c.n_head / c.n_head_kv == 6 && chf(pbase + 1) == chf(pbase + nt)) {
+    static const bool aq8 = getenv("G9_ATTNQ_Q8") != nullptr;   // q8_0 multi-query: compute-bound, +3 % at 32K, -4 % at 258K: opt-in
+    if (nt > 1 && !attn_old_ && !pertok && (!kvq8_ || aq8) && c.n_head / c.n_head_kv == 6 && chf(pbase + 1) == chf(pbase + nt)) {
         const int n0 = pbase + 1, CH = chf(pbase + nt), nch = (pbase + nt + CH - 1) / CH;
         const dim3 gr(c.n_head_kv, nch);
-#define G9_AQ(NQ) k_attn_splitq<6, NQ><<<gr, 256, 0, st_>>>(q_.as<float>(), kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), attn_part_.as<float>(), n0, c.n_head_kv, CH, c.attn_scale, c.n_head)
+#define G9_AQ(NQ) if (kvq8_) k_attn_splitq_q8<6, NQ><<<gr, 256, 0, st_>>>(q_.as<float>(), (const uint8_t *) kv_k_[il].p, (const uint8_t *) kv_v_[il].p, attn_part_.as<float>(), n0, c.n_head_kv, CH, c.attn_scale, c.n_head); \
+                  else k_attn_splitq<6, NQ><<<gr, 256, 0, st_>>>(q_.as<float>(), kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), attn_part_.as<float>(), n0, c.n_head_kv, CH, c.attn_scale, c.n_head)
         switch (nt) { case 2: G9_AQ(2); break; case 3: G9_AQ(3); break; case 4: G9_AQ(4); break; default: G9_AQ(5); break; }
 #undef G9_AQ
         k_attn_combine<<<nt * c.n_head, 256, 0, st_>>>(attn_part_.as<float>(), gate_.as<float>(), ao_.as<float>(), nch, nt * c.n_head);
