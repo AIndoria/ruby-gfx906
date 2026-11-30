@@ -56,6 +56,28 @@ int main(int argc, char ** argv) {
                 if (memcmp(&ha[(size_t) r * K + k], &hb[(size_t) k * N + r], 2)) ++tmis;
             }
         }
+        // int8 weights (prefill int8 path): sc * q (+ mn) must equal ggml's value on the sampled rows
+        long i8mis = 0;
+        if (dq8_supported(t.type) && K % 128 == 0) {
+            const int64_t ns = K / 32;
+            DevBuf q8w, q8s, q8m;
+            q8w.alloc((size_t) N * K); q8s.alloc((size_t) N * ns * 2 * 4); q8m.alloc((size_t) N * (K / 16) * 4);
+            G9_CK(hipMemset(q8m.p, 0, q8m.n));
+            dq8(*M, (int8_t *) q8w.p, (float *) q8s.p, (float *) q8m.p, 2, st);
+            std::vector<int8_t> hq((size_t) N * K); std::vector<float> hs((size_t) N * ns * 2), hm((size_t) N * (K / 16));
+            G9_CK(hipStreamSynchronize(st));
+            G9_CK(hipMemcpy(hq.data(), q8w.p, hq.size(), hipMemcpyDeviceToHost));
+            G9_CK(hipMemcpy(hs.data(), q8s.p, hs.size() * 4, hipMemcpyDeviceToHost));
+            G9_CK(hipMemcpy(hm.data(), q8m.p, hm.size() * 4, hipMemcpyDeviceToHost));
+            for (int64_t r : rows) {
+                const uint8_t * src = f.data(t) + (size_t) r * t.row_bytes();
+                tr->to_float(src, ref.data(), K);
+                for (int64_t k = 0; k < K; ++k) {
+                    const float v = hs[(size_t) r * ns * 2 + k / 16] * (float) hq[(size_t) r * K + k] + hm[(size_t) r * (K / 16) + k / 16];
+                    if (fabsf(v - ref[k]) > 1e-6f * fabsf(ref[k]) + 1e-30f) ++i8mis;
+                }
+            }
+        }
         // GEMM: 16 random columns, rows sampled, vs a double dot of the fp16 values
         const int nt = 16;
         std::vector<float> x((size_t) nt * K);
@@ -79,11 +101,12 @@ int main(int argc, char ** argv) {
                 maxrel = std::max(maxrel, fabs(o[(size_t) c * N + r] - s) / (sa + 1e-30));
             }
         }
-        const bool ok = mism == 0 && tmis == 0 && maxrel < 2e-3;
+        static const double tol = getenv("G9_GEMM_I8") && !strcmp(getenv("G9_GEMM_I8"), "0") ? 2e-3 : 1.5e-2;   // int8 activations
+        const bool ok = mism == 0 && tmis == 0 && i8mis == 0 && maxrel < tol;
         if (!ok) ++bad_mats;
         if (!ok || n_mats <= 12)
-            printf("%-34s %-8s %6lld x %6lld %s: dq mismatches %ld, trans %ld, gemm max err / sum|p| %.2e %s\n", t.name.c_str(),
-                   ggml_type_name(t.type), (long long) N, (long long) K, M->L.row ? (M->L.r4 ? "R4 " : "ROW") : "v4 ", mism, tmis, maxrel, ok ? "ok" : "FAIL");
+            printf("%-34s %-8s %6lld x %6lld %s: dq mismatches %ld, trans %ld, int8 %ld, gemm max err / sum|p| %.2e %s\n", t.name.c_str(),
+                   ggml_type_name(t.type), (long long) N, (long long) K, M->L.row ? (M->L.r4 ? "R4 " : "ROW") : "v4 ", mism, tmis, i8mis, maxrel, ok ? "ok" : "FAIL");
     }
     printf("dqtest: %d matrices, %d failed -> %s\n", n_mats, bad_mats, bad_mats ? "FAIL" : "PASS");
     return bad_mats ? 2 : 0;
