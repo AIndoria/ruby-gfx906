@@ -139,7 +139,7 @@ def architecture(t):
     o.append(box(342, 108, 400, 110, "Loader + lossless repacker",
                  ["Weights rewritten into GPU-friendly layouts", "(v4, ROW, R4), bit-exact with the GGUF;",
                   "llama.cpp's dequantisers are the oracle"], t))
-    o.append(box(802, 108, 366, 110, "Planner", ["Chooses a layout per matrix", "and sizes the KV cache and", "state checkpoints to fit VRAM"], t))
+    o.append(box(802, 108, 366, 110, "Layout table", ["Picks v4, ROW or R4 per matrix", "from measured kernel speeds;", "prefill chunks sized to fit VRAM"], t))
     o.append(arrow(282, 163, 342, 163, a) + arrow(742, 163, 802, 163, a))
     # run row
     o.append(box(32, 280, 360, 150, "Decode", ["Native-quant matvecs, weights read once", "Fused GDN head, add + norm + q8",

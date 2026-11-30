@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 540" width="880" height="540" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<title>Ruby: Prefill, 8192-token prompt, tok/s</title>
+<desc>Ruby versus the same-day llama.cpp-gfx906 number, one panel per model, context 0. The same data as a table: bench/latest.md</desc>
+<rect width="100%" height="100%" rx="8" fill="#FCFCFB"/>
+<text x="20" y="30" font-size="17" font-weight="600" fill="#0B0B0B">Prefill, 8192-token prompt<tspan dx="10" font-weight="400" font-size="14" fill="#52514E">tok/s on one MI50 32 GB, higher is better</tspan></text>
+<line x1="20" y1="52" x2="44" y2="52" stroke="#D4143F" stroke-width="2"/><circle cx="32" cy="52" r="4" fill="#D4143F" stroke="#FCFCFB" stroke-width="2"/><text x="52" y="56" font-size="12" fill="#52514E">Ruby</text>
+<line x1="106" y1="52" x2="130" y2="52" stroke="#2A78D6" stroke-width="2" stroke-dasharray="6 4"/><circle cx="118" cy="52" r="4" fill="#2A78D6" stroke="#FCFCFB" stroke-width="2"/><text x="138" y="56" font-size="12" fill="#52514E">llama.cpp-gfx906, same day</text>
+<text x="860" y="56" font-size="11" text-anchor="end" fill="#898781">updated 2026-11-30</text>
+<text x="48" y="92" font-size="13" font-weight="600" fill="#0B0B0B">Qwen3.8-27B UD-IQ3_XXS</text>
+<line x1="48" y1="272.0" x2="376" y2="272.0" stroke="#C3C2B7" stroke-width="1"/><text x="40" y="276.0" font-size="11" text-anchor="end" fill="#898781">0</text>
+<line x1="48" y1="238.8" x2="376" y2="238.8" stroke="#E1E0D9" stroke-width="1"/><text x="40" y="242.8" font-size="11" text-anchor="end" fill="#898781">50</text>
+<line x1="48" y1="205.6" x2="376" y2="205.6" stroke="#E1E0D9" stroke-width="1"/><text x="40" y="209.6" font-size="11" text-anchor="end" fill="#898781">100</text>
+<line x1="48" y1="172.4" x2="376" y2="172.4" stroke="#E1E0D9" stroke-width="1"/><text x="40" y="176.4" font-size="11" text-anchor="end" fill="#898781">150</text>
+<line x1="48" y1="139.2" x2="376" y2="139.2" stroke="#E1E0D9" stroke-width="1"/><text x="40" y="143.2" font-size="11" text-anchor="end" fill="#898781">200</text>
+<line x1="48" y1="106.0" x2="376" y2="106.0" stroke="#E1E0D9" stroke-width="1"/><text x="40" y="110.0" font-size="11" text-anchor="end" fill="#898781">250</text>
+<text x="212.0" y="290" font-size="11" text-anchor="middle" fill="#898781">11-30</text>
+<circle cx="212.0" cy="145.2" r="4" fill="#2A78D6" stroke="#FCFCFB" stroke-width="2"/>
+<text x="221.0" y="149.2" font-size="12" font-weight="400" fill="#52514E">191</text>
+<circle cx="212.0" cy="106.7" r="4" fill="#D4143F" stroke="#FCFCFB" stroke-width="2"/>
+<text x="221.0" y="110.7" font-size="12" font-weight="600" fill="#0B0B0B">249</text>
+<text x="488" y="92" font-size="13" font-weight="600" fill="#0B0B0B">Qwen3.8-27B GSQ IQ2_S</text>
+<line x1="488" y1="272.0" x2="816" y2="272.0" stroke="#C3C2B7" stroke-width="1"/><text x="480" y="276.0" font-size="11" text-anchor="end" fill="#898781">0</text>
+<line x1="488" y1="238.8" x2="816" y2="238.8" stroke="#E1E0D9" stroke-width="1"/><text x="480" y="242.8" font-size="11" text-anchor="end" fill="#898781">50</text>
+<line x1="488" y1="205.6" x2="816" y2="205.6" stroke="#E1E0D9" stroke-width="1"/><text x="480" y="209.6" font-size="11" text-anchor="end" fill="#898781">100</text>
+<line x1="488" y1="172.4" x2="816" y2="172.4" stroke="#E1E0D9" stroke-width="1"/><text x="480" y="176.4" font-size="11" text-anchor="end" fill="#898781">150</text>
+<line x1="488" y1="139.2" x2="816" y2="139.2" stroke="#E1E0D9" stroke-width="1"/><text x="480" y="143.2" font-size="11" text-anchor="end" fill="#898781">200</text>
+<line x1="488" y1="106.0" x2="816" y2="106.0" stroke="#E1E0D9" stroke-width="1"/><text x="480" y="110.0" font-size="11" text-anchor="end" fill="#898781">250</text>
+<text x="652.0" y="290" font-size="11" text-anchor="middle" fill="#898781">11-30</text>
+<circle cx="652.0" cy="145.8" r="4" fill="#2A78D6" stroke="#FCFCFB" stroke-width="2"/>
+<text x="661.0" y="149.8" font-size="12" font-weight="400" fill="#52514E">190</text>
+<circle cx="652.0" cy="118.6" r="4" fill="#D4143F" stroke="#FCFCFB" stroke-width="2"/>
+<text x="661.0" y="122.6" font-size="12" font-weight="600" fill="#0B0B0B">231</text>
+<text x="48" y="322" font-size="13" font-weight="600" fill="#0B0B0B">Qwen3.8-27B GSQ IQ3_XXS</text>
+<line x1="48" y1="502.0" x2="376" y2="502.0" stroke="#C3C2B7" stroke-width="1"/><text x="40" y="506.0" font-size="11" text-anchor="end" fill="#898781">0</text>
+<line x1="48" y1="468.8" x2="376" y2="468.8" stroke="#E1E0D9" stroke-width="1"/><text x="40" y="472.8" font-size="11" text-anchor="end" fill="#898781">50</text>
+<line x1="48" y1="435.6" x2="376" y2="435.6" stroke="#E1E0D9" stroke-width="1"/><text x="40" y="439.6" font-size="11" text-anchor="end" fill="#898781">100</text>
+<line x1="48" y1="402.4" x2="376" y2="402.4" stroke="#E1E0D9" stroke-width="1"/><text x="40" y="406.4" font-size="11" text-anchor="end" fill="#898781">150</text>
+<line x1="48" y1="369.2" x2="376" y2="369.2" stroke="#E1E0D9" stroke-width="1"/><text x="40" y="373.2" font-size="11" text-anchor="end" fill="#898781">200</text>
+<line x1="48" y1="336.0" x2="376" y2="336.0" stroke="#E1E0D9" stroke-width="1"/><text x="40" y="340.0" font-size="11" text-anchor="end" fill="#898781">250</text>
+<text x="212.0" y="520" font-size="11" text-anchor="middle" fill="#898781">11-30</text>
+<circle cx="212.0" cy="374.1" r="4" fill="#2A78D6" stroke="#FCFCFB" stroke-width="2"/>
+<text x="221.0" y="378.1" font-size="12" font-weight="400" fill="#52514E">192.6</text>
+<circle cx="212.0" cy="350.9" r="4" fill="#D4143F" stroke="#FCFCFB" stroke-width="2"/>
+<text x="221.0" y="354.9" font-size="12" font-weight="600" fill="#0B0B0B">227.6</text>
+<text x="488" y="322" font-size="13" font-weight="600" fill="#0B0B0B">Qwen3.8-27B Huihui Q4_K_M</text>
+<line x1="488" y1="502.0" x2="816" y2="502.0" stroke="#C3C2B7" stroke-width="1"/><text x="480" y="506.0" font-size="11" text-anchor="end" fill="#898781">0</text>
+<line x1="488" y1="468.8" x2="816" y2="468.8" stroke="#E1E0D9" stroke-width="1"/><text x="480" y="472.8" font-size="11" text-anchor="end" fill="#898781">50</text>
+<line x1="488" y1="435.6" x2="816" y2="435.6" stroke="#E1E0D9" stroke-width="1"/><text x="480" y="439.6" font-size="11" text-anchor="end" fill="#898781">100</text>
+<line x1="488" y1="402.4" x2="816" y2="402.4" stroke="#E1E0D9" stroke-width="1"/><text x="480" y="406.4" font-size="11" text-anchor="end" fill="#898781">150</text>
+<line x1="488" y1="369.2" x2="816" y2="369.2" stroke="#E1E0D9" stroke-width="1"/><text x="480" y="373.2" font-size="11" text-anchor="end" fill="#898781">200</text>
+<line x1="488" y1="336.0" x2="816" y2="336.0" stroke="#E1E0D9" stroke-width="1"/><text x="480" y="340.0" font-size="11" text-anchor="end" fill="#898781">250</text>
+<text x="652.0" y="520" font-size="11" text-anchor="middle" fill="#898781">11-30</text>
+<circle cx="652.0" cy="367.2" r="4" fill="#2A78D6" stroke="#FCFCFB" stroke-width="2"/>
+<text x="661.0" y="371.2" font-size="12" font-weight="400" fill="#52514E">203</text>
+<circle cx="652.0" cy="343.3" r="4" fill="#D4143F" stroke="#FCFCFB" stroke-width="2"/>
+<text x="661.0" y="347.3" font-size="12" font-weight="600" fill="#0B0B0B">239</text>
+</svg>
