@@ -49,7 +49,14 @@ def load():
     rows = [r for r in rows if num(r.get("value")) is not None and (num(r.get("ctx")) or 0) == 0]
     tagged = {(r["metric"], r["model"]) for r in rows
               if r["metric"] in PREFER and PREFER[r["metric"]] in (r.get("notes") or "")}
+    # a row without a fork number borrows one measured the same day for the same model and metric
+    same_day_fork = {}
     for r in rows:
+        if num(r.get("fork_value")) is not None:
+            same_day_fork[(r["metric"], r["model"], r["date"])] = num(r["fork_value"])
+    for r in rows:
+        if num(r.get("fork_value")) is None and (r["metric"], r["model"], r["date"]) in same_day_fork:
+            r = dict(r, fork_value=same_day_fork[(r["metric"], r["model"], r["date"])])
         tag = PREFER.get(r["metric"])
         if tag and (r["metric"], r["model"]) in tagged and tag not in (r.get("notes") or ""):
             continue
