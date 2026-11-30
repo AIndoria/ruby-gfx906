@@ -30,3 +30,12 @@ Thumbs.db
 
 # logo generator preview
 assets/brand/preview.html
+
+# AI assistant files: never committed
+CLAUDE.md
+CLAUDE.local.md
+.claude/
+.mcp.json
+NIGHT.md
+*.claude.md
+.rocprofv3/
