@@ -57,42 +57,49 @@ V4Layout row_layout(ggml_type t, int64_t K, int64_t N, int64_t n_mat) {
     return L;
 }
 
-bool r4_type(ggml_type t) { return t == GGML_TYPE_IQ3_XXS || t == GGML_TYPE_IQ3_S; }
+bool r4_type(ggml_type t) { return t == GGML_TYPE_IQ3_XXS || t == GGML_TYPE_IQ3_S || t == GGML_TYPE_IQ2_XXS || t == GGML_TYPE_IQ2_XS || t == GGML_TYPE_IQ2_S; }
+static int r4_kind(ggml_type t) {
+    switch (t) { case GGML_TYPE_IQ3_XXS: return 1; case GGML_TYPE_IQ3_S: return 2; case GGML_TYPE_IQ2_XXS: return 3;
+                 case GGML_TYPE_IQ2_XS: return 4; case GGML_TYPE_IQ2_S: return 5; default: return 0; }
+}
+static int r4_bs(int kind) { return kind >= 4 ? 144 : 136; }
 
 V4Layout row4_layout(ggml_type t, int64_t K, int64_t N, int64_t n_mat) {
     if (!r4_type(t) || K % 256) throw std::runtime_error("r4: IQ3_XXS / IQ3_S rows of whole super-blocks only");
     V4Layout L = row_layout(t, K, N, n_mat);
-    L.r4 = t == GGML_TYPE_IQ3_XXS ? 1 : 2;
-    L.row_bytes = (size_t) (K / 256) * 136;
+    L.r4 = r4_kind(t);
+    L.row_bytes = (size_t) (K / 256) * r4_bs(L.r4);
     L.mat_bytes = L.row_bytes * N;
     L.bytes = L.mat_bytes * n_mat;
     return L;
 }
 
-// one 256-weight super-block -> R4 (throws if a value is not exactly d' (1 + 2 s) m, m one of the 8 magnitudes)
+// one 256-weight super-block -> R4 (throws if a value is not exactly db m, m one of the kind's magnitudes)
 static void r4_block(int kind, const uint8_t * b, uint8_t * o, const ggml_type_traits * tr) {
-    static const int MX[8] = {4, 12, 20, 28, 36, 44, 52, 62}, MS[8] = {1, 3, 5, 7, 9, 11, 13, 15};
-    const int * M = kind == 1 ? MX : MS;
+    static const int MX[8] = {4, 12, 20, 28, 36, 44, 52, 62}, MS[8] = {1, 3, 5, 7, 9, 11, 13, 15}, M2[8] = {8, 25, 43, -1, -1, -1, -1, -1};
+    const int * M = kind == 1 ? MX : kind == 2 ? MS : M2;
+    const bool H = kind >= 4;   // a scale a 16 weights
+    const int QO = H ? 16 : 8, BS = H ? 144 : 136;
     float y[256];
     tr->to_float(b, y, 256);
     uint16_t dh; memcpy(&dh, b, 2);
     const float d = ggml_fp16_to_fp32(dh);
-    uint32_t sc = 0;
-    memset(o, 0, 136);
+    uint64_t sc = 0;
+    memset(o, 0, BS);
     memcpy(o, &dh, 2);
     for (int c = 0; c < 8; ++c) {
-        int s;
-        float db;
-        if (kind == 1) {   // IQ3_XXS: scales_and_signs at 2 + 64, a dword a sub-block, scale = bits 28..31
-            uint32_t a; memcpy(&a, b + 2 + 64 + 4 * c, 4);
-            s = (int) (a >> 28);
-            db = d * (0.5f + (float) s) * 0.5f;   // as dequantize_row_iq3_xxs
-        } else {           // IQ3_S: scales[4] at 106, low nibble = even sub-block
-            s = (b[106 + c / 2] >> (4 * (c & 1))) & 15;
-            db = d * (float) (1 + 2 * s);         // as dequantize_row_iq3_s
-        }
-        sc |= (uint32_t) s << (4 * c);
+        int s[2];
+        if (kind == 1) { uint32_t a; memcpy(&a, b + 2 + 64 + 4 * c, 4); s[0] = s[1] = (int) (a >> 28); }   // IQ3_XXS
+        else if (kind == 2) s[0] = s[1] = (b[106 + c / 2] >> (4 * (c & 1))) & 15;                         // IQ3_S
+        else if (kind == 3) { uint32_t a; memcpy(&a, b + 2 + 8 * c + 4, 4); s[0] = s[1] = (int) (a >> 28); } // IQ2_XXS
+        else { const uint8_t sb = b[(kind == 4 ? 66 : 74) + c]; s[0] = sb & 15; s[1] = sb >> 4; }             // IQ2_XS / IQ2_S
+        if (H) sc |= (uint64_t) s[0] << (8 * c) | (uint64_t) s[1] << (8 * c + 4);
+        else   sc |= (uint64_t) s[0] << (4 * c);
         for (int j = 0; j < 32; ++j) {
+            const int sh = s[j >> 4];
+            const float db = kind == 1 ? d * (0.5f + (float) sh) * 0.5f      // as dequantize_row_iq3_xxs
+                           : kind == 2 ? d * (float) (1 + 2 * sh)            // as dequantize_row_iq3_s
+                           :             d * (0.5f + (float) sh) * 0.25f;    // as dequantize_row_iq2_*
             const float v = y[32 * c + j];
             int code = 0;
             if (db != 0.0f) {
@@ -102,11 +109,10 @@ static void r4_block(int kind, const uint8_t * b, uint8_t * o, const ggml_type_t
                 if (mi < 0 || db * (float) q != v) throw std::runtime_error("r4: value off the grid");
                 code = (q < 0 ? 8 : 0) | mi;
             } else if (v != 0.0f) throw std::runtime_error("r4: zero scale with a non-zero value");
-            uint8_t & by = o[8 + 16 * c + (j & 15)];
-            by |= (uint8_t) (code << (j < 16 ? 0 : 4));
+            o[QO + 16 * c + (j & 15)] |= (uint8_t) (code << (j < 16 ? 0 : 4));
         }
     }
-    memcpy(o + 4, &sc, 4);
+    memcpy(o + 4, &sc, H ? 8 : 4);
 }
 
 void v4_pack(const V4Layout & L, const uint8_t * src, uint8_t * dst) {
@@ -116,7 +122,7 @@ void v4_pack(const V4Layout & L, const uint8_t * src, uint8_t * dst) {
         const int64_t nsb = L.K / 256, rows = L.N * L.n_mat;
         #pragma omp parallel for schedule(static)
         for (int64_t r = 0; r < rows; ++r)
-            for (int64_t i = 0; i < nsb; ++i) r4_block(L.r4, src + r * rb + i * L.bs, dst + r * L.row_bytes + i * 136, tr);
+            for (int64_t i = 0; i < nsb; ++i) r4_block(L.r4, src + r * rb + i * L.bs, dst + r * L.row_bytes + i * r4_bs(L.r4), tr);
         return;
     }
     if (L.row) { memcpy(dst, src, L.bytes); return; }

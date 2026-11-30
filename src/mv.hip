@@ -243,9 +243,18 @@ V4Layout pick_layout(ggml_type t, int64_t K, int64_t N, int64_t n_mat) {
     }
     if (env && !strcmp(env, "v4")) row = false;
     if (env && !strcmp(env, "row")) row = can;
-    // R4 (ruby): IQ3_XXS / IQ3_S ROW matrices repacked losslessly into 4-bit codes (repack.h), default on; G9_R4=0 off
+    // R4 (ruby): lossless 4-bit repack (repack.h) of the IQ3 / IQ2 matrices where it measured faster than both ROW and v4
+    // (g9-mvtest on the 4 Qwen files, baseline/r4-20261130-0039 and r4iq2-20261130-0112). Never ffn_down (K >= 2N:
+    // x0.75-1.0). IQ3_XXS / IQ3_S: every other shape. IQ2_XXS: not 6144 / 5120 rows (tie / x0.95). IQ2_XS / IQ2_S: not
+    // 10240 (tie with v4) or 17408 (v4 x1.04-1.06). G9_R4 = 1 (default) IQ3 only, 2 IQ3 + IQ2, 0 off. IQ2 is off by
+    // default: in the model it saves 0.1 ms a token (GSQ IQ2_S rocprof, IQ2 matvecs 9.84 -> 9.74 ms), decode unchanged.
     static const int r4 = getenv("G9_R4") ? atoi(getenv("G9_R4")) : 1;
-    if (row && r4 && r4_type(t) && K < 2 * N) return row4_layout(t, K, N, n_mat);   // not ffn_down: R4 x0.85-1.0 there (mvtest)
+    if (can && r4 && r4_type(t) && K < 2 * N && !(env && !strcmp(env, "v4"))) {
+        bool use = t == GGML_TYPE_IQ3_XXS || t == GGML_TYPE_IQ3_S;
+        if (r4 >= 2 && t == GGML_TYPE_IQ2_XXS) use = N <= 1024 || N >= 10240;
+        if (r4 >= 2 && (t == GGML_TYPE_IQ2_XS || t == GGML_TYPE_IQ2_S)) use = N <= 1024 || N == 5120 || N == 6144 || N == 12288;
+        if (use) return row4_layout(t, K, N, n_mat);
+    }
     return row ? row_layout(t, K, N, n_mat) : v4_layout(t, K, N, n_mat);
 }
 
@@ -280,15 +289,19 @@ static void launch_f(const DevMat & Wd, int64_t m, const float * x, int64_t xs, 
         (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes, 0);
 }
 
+static ggml_type r4_ptype(const V4Layout & L) {   // the kernel type of a ROW matrix (R4: a ruby pseudo type)
+    switch (L.r4) { case 1: return G9_R4X; case 2: return G9_R4S; case 3: return G9_R42; case 4: case 5: return G9_R42H; default: return L.type; }
+}
+
 template <int NC>
 static void dispatch_row(const DevMat & W, int64_t m, const void * y, int64_t ys, float * out, int64_t os, hipStream_t s) {
     const V4Layout & L = W.L;
     bool ran = false;
-    switch (L.r4 == 1 ? G9_R4X : L.r4 == 2 ? G9_R4S : L.type) {
+    switch (r4_ptype(L)) {
 #define C(T) case T: ran = row_launch<T, NC>(W.mat(m), (const block_q8_1 *) y, out, (int) L.K, (int) L.N, L.row_bytes, ys, os, s); break;
         C(GGML_TYPE_Q4_K) C(GGML_TYPE_Q5_K) C(GGML_TYPE_IQ4_XS) C(GGML_TYPE_Q6_K) C(GGML_TYPE_IQ4_NL) C(GGML_TYPE_Q3_K)
         C(GGML_TYPE_IQ3_S) C(GGML_TYPE_Q1_0) C(GGML_TYPE_Q2_0) C(GGML_TYPE_IQ2_S) C(GGML_TYPE_IQ3_XXS) C(GGML_TYPE_IQ2_XXS)
-        C(GGML_TYPE_IQ2_XS) C(GGML_TYPE_Q2_K) C(G9_R4X) C(G9_R4S)
+        C(GGML_TYPE_IQ2_XS) C(GGML_TYPE_Q2_K) C(G9_R4X) C(G9_R4S) C(G9_R42) C(G9_R42H)
 #undef C
         default: break;
     }
@@ -299,11 +312,11 @@ bool mv_q8_glu(const DevMat & up, const DevMat & gate, const void * y, float * o
     static const bool off = getenv("G9_NO_GLU") != nullptr;
     const V4Layout & L = up.L;
     if (off || !L.row || !gate.L.row || gate.L.type != L.type || gate.L.r4 != L.r4 || gate.L.K != L.K || gate.L.N != L.N) return false;
-    switch (L.r4 == 1 ? G9_R4X : L.r4 == 2 ? G9_R4S : L.type) {
+    switch (r4_ptype(L)) {
 #define C(T) case T: return row_launch_glu<T>(up.mat(0), gate.mat(0), (const block_q8_1 *) y, out, (int) L.K, (int) L.N, L.row_bytes, s);
         C(GGML_TYPE_Q4_K) C(GGML_TYPE_Q5_K) C(GGML_TYPE_IQ4_XS) C(GGML_TYPE_Q6_K) C(GGML_TYPE_IQ4_NL) C(GGML_TYPE_Q3_K)
         C(GGML_TYPE_IQ3_S) C(GGML_TYPE_Q1_0) C(GGML_TYPE_Q2_0) C(GGML_TYPE_IQ2_S) C(GGML_TYPE_IQ3_XXS) C(GGML_TYPE_IQ2_XXS)
-        C(GGML_TYPE_IQ2_XS) C(GGML_TYPE_Q2_K) C(G9_R4X) C(G9_R4S)
+        C(GGML_TYPE_IQ2_XS) C(GGML_TYPE_Q2_K) C(G9_R4X) C(G9_R4S) C(G9_R42) C(G9_R42H)
 #undef C
         default: return false;
     }

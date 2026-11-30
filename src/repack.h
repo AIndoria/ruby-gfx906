@@ -33,7 +33,7 @@ struct V4Layout {
     size_t  bytes = 0;      // all matrices
     bool    row = false;    // ROW layout: ggml's own row-major bytes (the fork kernels' layout, mv_row.inc)
     size_t  row_bytes = 0;  // ROW: bytes per row
-    int     r4 = 0;         // ROW + R4 repack (ruby): 1 = from IQ3_XXS, 2 = from IQ3_S (see row4_layout)
+    int     r4 = 0;         // ROW + R4 repack (ruby): from 1 IQ3_XXS, 2 IQ3_S, 3 IQ2_XXS, 4 IQ2_XS, 5 IQ2_S (row4_layout)
     int64_t nsb() const { return nsb_full + (rem ? 1 : 0); }
     int     words(int64_t sb) const { return sb < nsb_full ? W : W_tail; }
 };
@@ -46,6 +46,9 @@ V4Layout row_layout(ggml_type t, int64_t K, int64_t N, int64_t n_mat = 1);  // R
 // in the GGUF), 2 zero bytes, 8 x 4-bit sub-block scales (sub-block c at bits 4c), then for sub-block c 16 bytes at
 // 8 + 16c, byte j: low nibble = weight 32c + j, high nibble = weight 32c + 16 + j. Value = d (1 + 2 s) m (x 1/4 for
 // IQ3_XXS): ggml's own dequant, exactly. 4.25 bits a weight (IQ3_XXS 3.06, IQ3_S 3.44).
+// The IQ2 types (magnitudes {8, 25, 43}, value d (1 + 2 s) m / 8): IQ2_XXS as above (a scale a 32 weights); IQ2_XS /
+// IQ2_S have a scale a 16 weights: 144-byte blocks, 16 nibbles at bytes 4..11 (nibble 2c: weights 32c..32c+15, 2c+1:
+// the next 16), codes at 16 + 16c. 4.25 / 4.5 bits a weight (IQ2_XXS 2.06, IQ2_XS 2.31, IQ2_S 2.56).
 bool     r4_type(ggml_type t);
 V4Layout row4_layout(ggml_type t, int64_t K, int64_t N, int64_t n_mat = 1);
 // src: GGUF data (n_mat * N rows of ggml_row_size(t, K) bytes); dst: L.bytes (ROW: a copy)
