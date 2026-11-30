@@ -25,8 +25,10 @@ the mean KL divergence of Ruby's output against a llama.cpp reference (lower is 
 |---|--:|--:|--:|--:|---|
 | Decode with MTP (prose) | **46.9** | 34.3 | **1.37×** | 0.00055 | 2026-11-30 · `c4c96c4` |
 | Decode | **37.8** | 29.9 | **1.26×** | 0.00055 | 2026-11-30 · `ea8d95c` |
-| Prefill, 512 tokens | **285** | 232 | **1.23×** | 0.00051 | 2026-11-30 · `0c9aa0a` |
-| Prefill, 8K tokens (sustained) | **249** | 191 | **1.30×** |  | 2026-11-30 · `0c9aa0a` |
+| Prefill, 512 tokens | **298.2** | 232 | **1.29×** | 0.00049 | 2026-11-30 · `a24bca4` |
+| Prefill, 8K tokens (sustained) | **254.9** | 191 | **1.33×** |  | 2026-11-30 · `a24bca4` |
+| pp24 | **61.1** |  |  |  | 2026-11-30 · `ab8ae71` |
+| pp8 | **62.5** |  |  |  | 2026-11-30 · `ab8ae71` |
 
 At long context:
 
@@ -39,10 +41,17 @@ At long context:
 | Decode at 128K | **17.3** |  |  |  | 2026-11-30 · `2577fe6` |
 | Decode at 258K | **11.9** |  |  |  | 2026-11-30 · `2577fe6` |
 
-<details><summary>All 30 runs</summary>
+<details><summary>All 37 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-11-30 | `ab8ae71` | pp24 | empty | 61.1 |  |  | 24-token prompt warm 0.393 s; GEMM path 0.428 s |
+| 2026-11-30 | `ab8ae71` | pp8 | empty | 62.5 |  |  | 8-token prompt warm 0.128 s; forward_n route (G9_PF_MIN 26); GEMM path 0.420 s |
+| 2026-11-30 | `a24bca4` | Prefill, 8K tokens | empty | 254.9 |  |  | fair protocol second alternation run 2; vs 244.9 |
+| 2026-11-30 | `a24bca4` | Prefill, 8K tokens | empty | 277.4 |  |  | fair protocol second alternation run 1; vs 265.7 |
+| 2026-11-30 | `a24bca4` | Prefill, 8K tokens | empty | 252.8 |  |  | fair protocol run 2; V3 vs 250.6 on ea8d95c |
+| 2026-11-30 | `a24bca4` | Prefill, 8K tokens | empty | 276.4 |  |  | fair protocol run 1 (120 s idle); V3 vs 273.2 on ea8d95c |
+| 2026-11-30 | `a24bca4` | Prefill, 512 tokens | empty | 298.2 | 232 | 0.00049 | int8 per-16 sub-scales (V3); was 284.8; KLD through prefill |
 | 2026-11-30 | `ea8d95c` | Decode | empty | 37.8 | 29.9 | 0.00055 | tg128 prose run 1 37.8 run 2 37.8; fork llama-server plain on the same prompt |
 | 2026-11-30 | `c4c96c4` | Decode with MTP | empty | 46.9 | 34.3 | 0.00055 | MTP depth 1 prose; 81.7 % accepted; multi-column verify on the default layout; fork llama-server draft-mtp n-max 1 (83 % accepted) |
 | 2026-11-30 | `c4c96c4` | Decode with MTP | empty | 51.9 | 35.2 | 0.00055 | MTP depth 1 code; 91.0 % accepted; fork llama-server draft-mtp n-max 1 (88 % accepted) |
@@ -82,7 +91,7 @@ At long context:
 |---|--:|--:|--:|--:|---|
 | Decode with MTP (prose) | **47.5** | 30.2 | **1.57×** | 0.00033 | 2026-11-30 · `c4c96c4` |
 | Decode | **37.8** | 29.9 | **1.26×** | 0.00033 | 2026-11-30 · `ea8d95c` |
-| Prefill, 512 tokens | **264** | 191 | **1.38×** |  | 2026-11-30 · `0c9aa0a` |
+| Prefill, 512 tokens | **288.1** | 191 | **1.51×** | 0.00034 | 2026-11-30 · `a24bca4` |
 | Prefill, 8K tokens (sustained) | **231** | 190 | **1.22×** |  | 2026-11-30 · `0c9aa0a` |
 
 At long context:
@@ -92,10 +101,11 @@ At long context:
 | Decode with MTP at 32K | **35** |  |  |  | 2026-11-30 · `2577fe6` |
 | Decode at 32K | **29.6** | 18.2 | **1.63×** |  | 2026-11-30 · `2577fe6` |
 
-<details><summary>All 18 runs</summary>
+<details><summary>All 19 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-11-30 | `a24bca4` | Prefill, 512 tokens | empty | 288.1 | 191 | 0.00034 | V3 GEMM; was 264.8 |
 | 2026-11-30 | `ea8d95c` | Decode | empty | 37.8 | 29.9 | 0.00033 | tg128 prose run 1 37.8 run 2 37.9; fork llama-server plain |
 | 2026-11-30 | `c4c96c4` | Decode with MTP | empty | 47.5 | 30.2 | 0.00033 | MTP depth 1 prose; 81.7 % accepted; fork draft-mtp with the same drafter (70 % accepted) |
 | 2026-11-30 | `c4c96c4` | Decode with MTP | empty | 49.6 | 34.2 | 0.00033 | MTP depth 1 code; 88.2 % accepted; fork draft-mtp with the same drafter (90 % accepted) |
@@ -123,7 +133,7 @@ At long context:
 |---|--:|--:|--:|--:|---|
 | Decode with MTP (prose) | **48.5** | 31.6 | **1.53×** | 0.00042 | 2026-11-30 · `c4c96c4` |
 | Decode | **37.5** | 29.3 | **1.28×** | 0.00042 | 2026-11-30 · `ea8d95c` |
-| Prefill, 512 tokens | **265** | 195.5 | **1.36×** |  | 2026-11-30 · `0c9aa0a` |
+| Prefill, 512 tokens | **287** | 195.5 | **1.47×** | 0.00045 | 2026-11-30 · `a24bca4` |
 | Prefill, 8K tokens (sustained) | **227.6** | 192.6 | **1.18×** |  | 2026-11-30 · `0c9aa0a` |
 
 At long context:
@@ -133,10 +143,11 @@ At long context:
 | Decode with MTP at 32K | **33.7** |  |  |  | 2026-11-30 · `2577fe6` |
 | Decode at 32K | **29.8** | 17.4 | **1.71×** |  | 2026-11-30 · `2577fe6` |
 
-<details><summary>All 24 runs</summary>
+<details><summary>All 25 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-11-30 | `a24bca4` | Prefill, 512 tokens | empty | 287 | 195.5 | 0.00045 | V3 GEMM; was 265.5 |
 | 2026-11-30 | `ea8d95c` | Decode | empty | 37.5 | 29.3 | 0.00042 | tg128 prose run 1 37.3 run 2 37.7; fork llama-server plain |
 | 2026-11-30 | `c4c96c4` | Decode with MTP | empty | 48.5 | 31.6 | 0.00042 | MTP depth 1 prose; 81.7 % accepted; fork draft-mtp with the same drafter (77 % accepted) |
 | 2026-11-30 | `c4c96c4` | Decode with MTP | empty | 52.1 | 34.4 | 0.00042 | MTP depth 1 code; 93.9 % accepted; fork draft-mtp with the same drafter (92 % accepted) |
@@ -170,8 +181,9 @@ At long context:
 |---|--:|--:|--:|--:|---|
 | Decode with MTP (prose) | **42.4** | 34.4 | **1.23×** | 0.0005 | 2026-11-30 · `ea8d95c` |
 | Decode | **33.8** | 30.3 | **1.12×** | 0.0005 | 2026-11-30 · `ea8d95c` |
-| Prefill, 512 tokens | **275** | 208.6 | **1.32×** |  | 2026-11-30 · `0c9aa0a` |
+| Prefill, 512 tokens | **278.9** | 208.6 | **1.34×** | 0.00047 | 2026-11-30 · `a24bca4` |
 | Prefill, 8K tokens (sustained) | **239** | 203 | **1.18×** |  | 2026-11-30 · `0c9aa0a` |
+| pp8 | **52.6** |  |  |  | 2026-11-30 · `ab8ae71` |
 
 At long context:
 
@@ -180,10 +192,12 @@ At long context:
 | Decode with MTP at 32K | **31.8** |  |  |  | 2026-11-30 · `2577fe6` |
 | Decode at 32K | **27.6** | 17.2 | **1.60×** |  | 2026-11-30 · `2577fe6` |
 
-<details><summary>All 18 runs</summary>
+<details><summary>All 20 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-11-30 | `ab8ae71` | pp8 | empty | 52.6 |  |  | 8-token prompt warm 0.152 s; GEMM path 0.455 s |
+| 2026-11-30 | `a24bca4` | Prefill, 512 tokens | empty | 278.9 | 208.6 | 0.00047 | V3 GEMM; was 275.5 |
 | 2026-11-30 | `ea8d95c` | Decode | empty | 33.8 | 30.3 | 0.0005 | tg128 prose run 1 33.3 run 2 34.3; fork llama-server plain |
 | 2026-11-30 | `ea8d95c` | Decode with MTP | empty | 42.4 | 34.4 | 0.0005 | MTP depth 1 prose; 80.3 % accepted; fork llama-server draft-mtp n-max 1 (85 % accepted) |
 | 2026-11-30 | `ea8d95c` | Decode with MTP | empty | 44.4 | 34 | 0.0005 | MTP depth 1 code; 89.7 % accepted; fork llama-server draft-mtp n-max 1 (85 % accepted) |
