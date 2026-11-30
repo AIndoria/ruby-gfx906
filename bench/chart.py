@@ -15,12 +15,12 @@ SRC = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "results.csv")
 OUT = os.path.join(HERE, "charts")
 
 METRICS = OrderedDict([("decode_mtp", "Decode with MTP depth 1, prose prompt"), ("decode", "Decode"),
-                       ("pp512", "Prefill, 512-token prompt"),
+                       ("decode_batch", "Decode, 4 parallel requests, total"), ("pp512", "Prefill, 512-token prompt"),
                        ("pp8192", "Prefill, 8192-token prompt, sustained (2nd run)")])
 # Rows a metric's chart and table use when several kinds exist: notes must contain this tag. A model with no
 # tagged rows for that metric falls back to all of its rows.
 # decode_mtp: depth 1, the depth the fork's draft-mtp comparison (n-max 1) runs at
-PREFER = {"decode_mtp": "MTP depth 1 prose", "mtp_verify_ms": "MTP depth 1 prose", "pp8192": "run 2"}
+PREFER = {"decode_batch": "4 slots", "decode_mtp": "MTP depth 1 prose", "mtp_verify_ms": "MTP depth 1 prose", "pp8192": "run 2"}
 MODEL_ORDER = ["UD-IQ3_XXS", "GSQ-IQ2_S", "GSQ-IQ3_XXS", "Huihui-Q4_K_M"]
 MODEL_NAMES = {"UD-IQ3_XXS": "Qwen3.8-27B UD-IQ3_XXS", "GSQ-IQ2_S": "Qwen3.8-27B GSQ IQ2_S",
                "GSQ-IQ3_XXS": "Qwen3.8-27B GSQ IQ3_XXS", "Huihui-Q4_K_M": "Qwen3.8-27B Huihui Q4_K_M"}
@@ -150,11 +150,11 @@ def chart(metric, models, t):
     return "\n".join(o)
 
 
-SHORT = {"decode_mtp": "Decode with MTP depth 1 (prose)", "mtp_verify_ms": "MTP depth 1 verify a cycle, ms (lower is better)", "decode": "Decode", "pp512": "Prefill, 512 tokens",
+SHORT = {"decode_mtp": "Decode with MTP depth 1 (prose)", "mtp_verify_ms": "MTP depth 1 verify a cycle, ms (lower is better)", "decode": "Decode", "decode_batch": "Decode, 4 parallel requests (total)", "pp512": "Prefill, 512 tokens",
          "pp8192": "Prefill, 8K tokens (sustained)"}
 
 
-PLAIN = {"decode_mtp": "Decode with MTP", "decode": "Decode", "pp512": "Prefill, 512 tokens",
+PLAIN = {"decode_mtp": "Decode with MTP", "decode": "Decode", "decode_batch": "Decode, parallel requests (total)", "pp512": "Prefill, 512 tokens",
          "pp8192": "Prefill, 8K tokens"}
 
 
