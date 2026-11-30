@@ -5,12 +5,14 @@
 #include <hip/hip_runtime.h>
 #include "mv.h"
 #include "device.h"
+#include <vector>
 
 namespace g9 {
 
 bool dq_supported(ggml_type t);
 // matrix mat of W -> out, fp16. trans = false: [N][K] row-major; trans = true: [K][N] row-major
-void dq_f16(const DevMat & W, int64_t mat, void * out, bool trans, hipStream_t s);   // out: fp16
+// ldo (trans only): fp16 values between k rows (0: N), for matrices concatenated along N
+void dq_f16(const DevMat & W, int64_t mat, void * out, bool trans, hipStream_t s, int64_t ldo = 0);   // out: fp16
 void f32_to_f16(const float * x, void * y, int64_t n, hipStream_t s);
 
 class Gemm {
@@ -19,11 +21,37 @@ public:
     ~Gemm();
     // out[nt][N] (fp32, ldo floats between tokens) = x[nt][K] (fp32, ldx) . W^T
     void run(const DevMat & W, const float * x, int64_t ldx, float * out, int64_t ldo, int nt);
-    double dq_ms = 0, mm_ms = 0;   // G9_GEMM_PROF=1: per-phase times (synchronising)
+    // nw (<= 4) matrices of the same K on the same x: one GEMM over the concatenated weights; out[j] gets W[j]'s
+    // [nt][N_j] (ld N_j). All types must be dq_supported.
+    void run_multi(const DevMat * const * W, int nw, const float * x, int64_t ldx, float * const * out, int nt);
+    // a new chunk: the matmuls will (probably) come in the order of the last chunk; weights of matmul i + 1 are
+    // dequantised on a second stream while matmul i runs (G9_GEMM_SYNC=1: off). A different order falls back.
+    void begin();
+    // causal attention of nt query tokens at positions pbase .. pbase + nt - 1 over an f16 KV cache (key row stride
+    // n_head_kv * hd halves): ao[nt][n_head][hd] = softmax(scale q k^T) v * sigmoid(gate); q / gate [nt][n_head][hd] fp32
+    void attn(const float * q, const void * kc, const void * vc, const float * gate, float * ao, int nt, int pbase,
+              int n_head, int n_head_kv, int hd, float scale);
+    double dq_ms = 0, mm_ms = 0;   // G9_GEMM_PROF=1: per-phase times (synchronising; turns the overlap off)
 private:
-    hipStream_t st_;
+    struct Grp {
+        const DevMat * w[4] = {};
+        int n = 0;
+        int64_t N() const { int64_t s = 0; for (int j = 0; j < n; ++j) s += w[j]->L.N; return s; }
+        bool operator==(const Grp & o) const { if (n != o.n) return false; for (int j = 0; j < n; ++j) if (w[j] != o.w[j]) return false; return true; }
+    };
+    void prefetch(int i);
+    void dq_group(const Grp & g, void * dst, bool trans, hipStream_t s);
+    hipStream_t st_, sdq_ = nullptr;
     void * h_ = nullptr;           // rocblas_handle
-    DevBuf wh_, xh_, oh_;          // fp16 weight / activation / output scratch
+    DevBuf xh_, oh_;               // fp16 activation / output scratch
+    DevBuf aq_, as_, ap_, ao_;     // attention: q fp16, scores fp32, probabilities fp16, output fp32
+    DevBuf slot_[2];               // fp16 weights: prefetched (slot i & 1 for matmul i), or dequantised in place (slot 0)
+    Grp slot_mat_[2];
+    int slot_pos_[2] = {-1, -1};
+    hipEvent_t ev_dq_[2] = {}, ev_mm_[2] = {};
+    std::vector<Grp> sched_, cur_;
+    int pos_ = 0;
+    bool off_ = false, pipe_ = true;
     bool prof_ = false;
 };
 

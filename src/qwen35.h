@@ -2,6 +2,9 @@
 // Blocks (attention, gated delta net, MLP, MTP) are separate functions so a new release can reuse what matches.
 #pragma once
 #include <memory>
+#include <initializer_list>
+#include <string>
+#include <utility>
 #include <vector>
 #include "config.h"
 #include "gguf_file.h"
@@ -15,7 +18,7 @@ struct QwenOptions {
     bool load_mtp = true;
     std::string mtp_path;   // a GGUF holding blk.<n_layer> (nextn), for files without one
     bool kv_q8 = false;     // q8_0 KV cache (272-byte rows; G9_KV=q8_0 also turns it on)
-    int prefill_chunk = 512;   // batched GEMM prefill: tokens a chunk (0: off; G9_PCHUNK overrides)
+    int prefill_chunk = 1024;  // batched GEMM prefill: tokens a chunk, halved until it fits in memory (0: off; G9_PCHUNK sets it exactly)
 };
 
 class Gemm;
@@ -76,6 +79,8 @@ private:
     void layer_attn(int il, const int pos4[4], int nt, int pbase);
     void layer_ffn(int il, int nt = 1);
     void mv(const std::string & name, const float * x, int64_t K, float * out, int nt = 1);   // quantise x (if needed) + matvec
+    // several matrices on the same x; a prefill chunk runs them as one GEMM (G9_GEMM_NOFUSE=1: separately)
+    void mvm(std::initializer_list<std::pair<std::string, float *>> mo, const float * x, int64_t K, int nt);
     void mvq(const DevMat & W, float * out);
     int mv_split(const std::string & name, const float * x, int64_t K, float * out);   // split-K partials; returns their count
     void norm_q8(const float * add, const float * w, int nt = 1);                              // x += add; xn = rms(x) * w (+ q8)                                       // matvec on the current q8 buffer
@@ -108,6 +113,7 @@ private:
     bool attn_old_ = false;                // G9_ATTN_OLD=1: the one-block-a-head kernel
     bool kvq8_ = false;                    // q8_0 KV rows (QwenOptions::kv_q8)
     int64_t kv_rb_ = 0;                    // bytes a (position, kv head) KV row
+    DevBuf gpf_;   // GDN prefill scratch
     DevBuf hbuf_, gsv_, qkvs_, cl_, mtpe_, cat_, mtph_, mtplog_, hpend_, hcat_;   // forward_n / commit / MTP
     size_t gsv_per_ = 0, qkvs_per_ = 0;
     int n_recr_ = 0, last_n_ = 0;

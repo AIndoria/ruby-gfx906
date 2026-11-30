@@ -5,6 +5,7 @@
 #include <hip/hip_fp16.h>
 #include "device.h"
 #include <rocblas/rocblas.h>
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -21,6 +22,7 @@ struct DqP {
     int64_t nsb_full;
     size_t rg_bytes;
     int blck, bs;          // ggml block: elements, bytes
+    int64_t ldo;           // trans: fp16 values between k rows of out
 };
 
 static __device__ __forceinline__ uint32_t ld16(const uint8_t * p) { return (uint32_t) p[0] | (uint32_t) p[1] << 8; }
@@ -243,9 +245,9 @@ static __device__ __forceinline__ void dq_r4(const uint8_t * b, int kind, int s,
 
 static __device__ __forceinline__ void put32(__half * out, const DqP & p, int64_t n, int s, const float * y, bool trans) {
     if (trans) {
-        __half * o = out + (int64_t) s * 32 * p.N + n;
+        __half * o = out + (int64_t) s * 32 * p.ldo + n;
 #pragma unroll
-        for (int j = 0; j < 32; ++j) o[(int64_t) j * p.N] = __float2half(y[j]);
+        for (int j = 0; j < 32; ++j) o[(int64_t) j * p.ldo] = __float2half(y[j]);
     } else {
         __half2 * o = (__half2 *) (out + n * p.K + (int64_t) s * 32);
 #pragma unroll
@@ -304,9 +306,9 @@ __global__ void __launch_bounds__(256) k_dqt(const uint8_t * __restrict__ mat, D
         if (R4) dq_r4(rb, p.r4, sl, y);
         else if (QK == 32) DQ<T>::run(rb + sl * BS, 0, y);
         else DQ<T>::run(rb, sl, y);
-        __half * o = out + (kt * 256 + sl * 32) * p.N + n0 + r;
+        __half * o = out + (kt * 256 + sl * 32) * p.ldo + n0 + r;
 #pragma unroll
-        for (int j = 0; j < 32; ++j) o[(int64_t) j * p.N] = __float2half(y[j]);
+        for (int j = 0; j < 32; ++j) o[(int64_t) j * p.ldo] = __float2half(y[j]);
     }
 }
 
@@ -341,11 +343,11 @@ bool dq_supported(ggml_type t) {
     }
 }
 
-void dq_f16(const DevMat & W, int64_t m, void * outv, bool trans, hipStream_t st) {
+void dq_f16(const DevMat & W, int64_t m, void * outv, bool trans, hipStream_t st, int64_t ldo) {
     __half * out = (__half *) outv;
     const V4Layout & L = W.L;
     if (L.K % 32) throw std::runtime_error("dq_f16: K % 32");
-    DqP p{L.N, L.K, L.row_bytes, L.row ? (L.r4 ? 2 : 0) : 1, L.r4, L.W, L.nsb_full, L.rg_bytes, L.blck, L.bs};
+    DqP p{L.N, L.K, L.row_bytes, L.row ? (L.r4 ? 2 : 0) : 1, L.r4, L.W, L.nsb_full, L.rg_bytes, L.blck, L.bs, ldo > 0 ? ldo : L.N};
     const int64_t n = L.N * (L.K / 32);
     const dim3 gr((unsigned) ((n + 255) / 256));
     const uint8_t * mat = W.mat(m);
@@ -388,6 +390,16 @@ __global__ void k_h2f(const __half * __restrict__ x, int64_t N, float * __restri
     const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x;
     if (i < n) y[(i / N) * ldo + i % N] = __half2float(x[i]);
 }
+struct SplitOut { float * y[4]; int64_t c0[5]; int n; };   // output j: columns c0[j] .. c0[j + 1] - 1 (ld = its width)
+__global__ void k_h2f_split(const __half * __restrict__ x, int64_t N, SplitOut so, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x;
+    if (i >= n) return;
+    const int64_t t = i / N, col = i % N;
+    int j = 0;
+    while (j + 1 < so.n && col >= so.c0[j + 1]) ++j;
+    const int64_t w = so.c0[j + 1] - so.c0[j];
+    so.y[j][t * w + col - so.c0[j]] = __half2float(x[i]);
+}
 void f32_to_f16(const float * x, void * y, int64_t n, hipStream_t s) {
     k_f2h<<<(unsigned) ((n + 255) / 256), 256, 0, s>>>(x, n, (__half *) y, n, n);
 }
@@ -401,8 +413,15 @@ Gemm::Gemm(hipStream_t s) : st_(s) {
     G9_RB(rocblas_set_stream(h, s));
     h_ = h;
     prof_ = getenv("G9_GEMM_PROF") != nullptr;
+    pipe_ = getenv("G9_GEMM_SYNC") == nullptr && !prof_;
+    G9_CK(hipStreamCreateWithFlags(&sdq_, hipStreamNonBlocking));
+    for (int i = 0; i < 2; ++i) { G9_CK(hipEventCreateWithFlags(&ev_dq_[i], hipEventDisableTiming)); G9_CK(hipEventCreateWithFlags(&ev_mm_[i], hipEventDisableTiming)); }
 }
-Gemm::~Gemm() { if (h_) rocblas_destroy_handle((rocblas_handle) h_); }
+Gemm::~Gemm() {
+    if (h_) rocblas_destroy_handle((rocblas_handle) h_);
+    for (int i = 0; i < 2; ++i) { (void) hipEventDestroy(ev_dq_[i]); (void) hipEventDestroy(ev_mm_[i]); }
+    if (sdq_) (void) hipStreamDestroy(sdq_);
+}
 
 static void grow(DevBuf & b, size_t bytes, hipStream_t s) {
     if (b.n >= bytes) return;
@@ -410,39 +429,181 @@ static void grow(DevBuf & b, size_t bytes, hipStream_t s) {
     b.alloc(bytes);
 }
 
+void Gemm::dq_group(const Grp & g, void * dst, bool trans, hipStream_t s) {
+    const int64_t Nt = g.N(), K = g.w[0]->L.K;
+    int64_t c = 0;
+    for (int j = 0; j < g.n; ++j) {
+        dq_f16(*g.w[j], 0, (__half *) dst + (trans ? c : c * K), trans, s, trans ? Nt : 0);
+        c += g.w[j]->L.N;
+    }
+}
+
+// slot i & 1 <- group i of the schedule, on the dequant stream, once GEMM i - 2 (the slot's last reader) is done
+void Gemm::prefetch(int i) {
+    if (!pipe_ || i >= (int) sched_.size()) return;
+    const int s = i & 1;
+    const Grp & g = sched_[i];
+    const size_t bytes = (size_t) g.N() * g.w[0]->L.K * 2;
+    if (slot_[s].n < bytes) {   // grow: both streams idle first
+        G9_CK(hipStreamSynchronize(st_)); G9_CK(hipStreamSynchronize(sdq_));
+        slot_[s].alloc(bytes);
+    }
+    G9_CK(hipStreamWaitEvent(sdq_, ev_mm_[s], 0));
+    dq_group(g, slot_[s].p, true, sdq_);
+    G9_CK(hipEventRecord(ev_dq_[s], sdq_));
+    slot_mat_[s] = g; slot_pos_[s] = i;
+}
+
+void Gemm::begin() {
+    if (!cur_.empty()) sched_ = cur_;   // the order the last chunk ran its matmuls in
+    cur_.clear(); pos_ = 0; off_ = false;
+    slot_mat_[0] = slot_mat_[1] = Grp(); slot_pos_[0] = slot_pos_[1] = -1;
+    prefetch(0);
+}
+
 void Gemm::run(const DevMat & W, const float * x, int64_t ldx, float * out, int64_t ldo, int nt) {
-    const int64_t N = W.L.N, K = W.L.K;
+    if (ldo != W.L.N) throw std::runtime_error("gemm: ldo != N");
+    const DevMat * w1 = &W;
+    run_multi(&w1, 1, x, ldx, &out, nt);
+}
+
+void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t ldx, float * const * out, int nt) {
+    if (nw < 1 || nw > 4) throw std::runtime_error("gemm: 1 .. 4 matrices");
+    Grp g; g.n = nw;
+    for (int j = 0; j < nw; ++j) {
+        g.w[j] = W[j];
+        if (W[j]->L.K != W[0]->L.K) throw std::runtime_error("gemm: K differs in a group");
+    }
+    const int64_t N = g.N(), K = W[0]->L.K;
     static const bool f32out = getenv("G9_GEMM_OUT") && !strcmp(getenv("G9_GEMM_OUT"), "f32");
     static const bool notrans = getenv("G9_GEMM_NT") != nullptr;   // weights [N][K] (T, N GEMM) instead of [K][N] (N, N)
-    grow(wh_, (size_t) N * K * 2, st_); grow(xh_, (size_t) nt * K * 2, st_);
+    if (f32out && nw > 1) throw std::runtime_error("gemm: G9_GEMM_OUT=f32 with a group");
+    grow(xh_, (size_t) nt * K * 2, st_);
     if (!f32out) grow(oh_, (size_t) nt * N * 2, st_);
     hipEvent_t e0 = nullptr, e1 = nullptr, e2 = nullptr;
     if (prof_) { G9_CK(hipEventCreate(&e0)); G9_CK(hipEventCreate(&e1)); G9_CK(hipEventCreate(&e2)); G9_CK(hipEventRecord(e0, st_)); }
     const int64_t nx = (int64_t) nt * K;
     k_f2h<<<(unsigned) ((nx + 255) / 256), 256, 0, st_>>>(x, ldx, xh_.as<__half>(), K, nx);
-    dq_f16(W, 0, wh_.as<__half>(), !notrans, st_);
+    const int i = pos_++;
+    cur_.push_back(g);
+    const void * wp;
+    int slot = -1;
+    if (pipe_ && !notrans && !off_ && slot_pos_[i & 1] == i && slot_mat_[i & 1] == g) {   // prefetched
+        slot = i & 1;
+        G9_CK(hipStreamWaitEvent(st_, ev_dq_[slot], 0));
+        wp = slot_[slot].p;
+        prefetch(i + 1);
+    } else {   // off the schedule (first chunk, or a different order): dequantise here into slot 0, no more prefetch this chunk
+        if (!off_) { off_ = true; G9_CK(hipStreamSynchronize(sdq_)); slot_pos_[0] = slot_pos_[1] = -1; }
+        grow(slot_[0], (size_t) N * K * 2, st_);
+        dq_group(g, slot_[0].p, !notrans, st_);
+        wp = slot_[0].p;
+    }
     if (prof_) G9_CK(hipEventRecord(e1, st_));
     const float a = 1.0f, b = 0.0f;
     const rocblas_operation opA = notrans ? rocblas_operation_transpose : rocblas_operation_none;
     const rocblas_int lda = notrans ? (rocblas_int) K : (rocblas_int) N;
     rocblas_handle h = (rocblas_handle) h_;
     if (f32out)
-        G9_RB(rocblas_gemm_ex(h, opA, rocblas_operation_none, (rocblas_int) N, nt, (rocblas_int) K, &a, wh_.p, rocblas_datatype_f16_r, lda,
-            xh_.p, rocblas_datatype_f16_r, (rocblas_int) K, &b, out, rocblas_datatype_f32_r, (rocblas_int) ldo, out, rocblas_datatype_f32_r,
-            (rocblas_int) ldo, rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0));
+        G9_RB(rocblas_gemm_ex(h, opA, rocblas_operation_none, (rocblas_int) N, nt, (rocblas_int) K, &a, wp, rocblas_datatype_f16_r, lda,
+            xh_.p, rocblas_datatype_f16_r, (rocblas_int) K, &b, out[0], rocblas_datatype_f32_r, (rocblas_int) N, out[0], rocblas_datatype_f32_r,
+            (rocblas_int) N, rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0));
     else {
-        G9_RB(rocblas_gemm_ex(h, opA, rocblas_operation_none, (rocblas_int) N, nt, (rocblas_int) K, &a, wh_.p, rocblas_datatype_f16_r, lda,
+        G9_RB(rocblas_gemm_ex(h, opA, rocblas_operation_none, (rocblas_int) N, nt, (rocblas_int) K, &a, wp, rocblas_datatype_f16_r, lda,
             xh_.p, rocblas_datatype_f16_r, (rocblas_int) K, &b, oh_.p, rocblas_datatype_f16_r, (rocblas_int) N, oh_.p, rocblas_datatype_f16_r,
             (rocblas_int) N, rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0));
         const int64_t no = (int64_t) nt * N;
-        k_h2f<<<(unsigned) ((no + 255) / 256), 256, 0, st_>>>(oh_.as<__half>(), N, out, ldo, no);
+        if (nw == 1) k_h2f<<<(unsigned) ((no + 255) / 256), 256, 0, st_>>>(oh_.as<__half>(), N, out[0], N, no);
+        else {
+            SplitOut so{};
+            so.n = nw; so.c0[0] = 0;
+            for (int j = 0; j < nw; ++j) { so.y[j] = out[j]; so.c0[j + 1] = so.c0[j] + W[j]->L.N; }
+            k_h2f_split<<<(unsigned) ((no + 255) / 256), 256, 0, st_>>>(oh_.as<__half>(), N, so, no);
+        }
     }
+    if (slot >= 0) G9_CK(hipEventRecord(ev_mm_[slot], st_));
     if (prof_) {
         G9_CK(hipEventRecord(e2, st_)); G9_CK(hipEventSynchronize(e2));
         float t1, t2; G9_CK(hipEventElapsedTime(&t1, e0, e1)); G9_CK(hipEventElapsedTime(&t2, e1, e2));
         dq_ms += t1; mm_ms += t2;
         (void) hipEventDestroy(e0); (void) hipEventDestroy(e1); (void) hipEventDestroy(e2);
     }
+}
+
+
+// ---- prefill attention (ruby) ----
+// qh[r][d], r = (tk - t0) * G + j: query head g * G + j of token tk
+__global__ void k_attn_q2h(const float * __restrict__ q, __half * __restrict__ qh, int t0, int rows, int G, int g, int n_head, int hd) {
+    const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x;
+    if (i >= (int64_t) rows * hd) return;
+    const int r = (int) (i / hd), d = (int) (i % hd), tk = t0 + r / G, j = r % G;
+    qh[i] = __float2half(q[((int64_t) tk * n_head + g * G + j) * hd + d]);
+}
+// row r: keys 0 .. pbase + tk; p = exp(s - max) / sum (fp16), 0 past the causal edge (up to nk)
+__global__ void __launch_bounds__(256) k_attn_softmax(const float * __restrict__ S, __half * __restrict__ P, int nk, int pbase, int t0, int G) {
+    __shared__ float red[4];
+    const int r = blockIdx.x, t = threadIdx.x;
+    const int nv = pbase + t0 + r / G + 1;
+    const float * s = S + (int64_t) r * nk;
+    __half * p = P + (int64_t) r * nk;
+    float m = -INFINITY;
+    for (int k = t; k < nv; k += 256) m = fmaxf(m, s[k]);
+#pragma unroll
+    for (int o = 32; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o, 64));
+    if ((t & 63) == 0) red[t / 64] = m;
+    __syncthreads();
+    m = fmaxf(fmaxf(red[0], red[1]), fmaxf(red[2], red[3]));
+    __syncthreads();
+    float sum = 0.0f;
+    for (int k = t; k < nv; k += 256) sum += expf(s[k] - m);
+#pragma unroll
+    for (int o = 32; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 64);
+    if ((t & 63) == 0) red[t / 64] = sum;
+    __syncthreads();
+    const float inv = 1.0f / (red[0] + red[1] + red[2] + red[3]);
+    for (int k = t; k < nk; k += 256) p[k] = __float2half(k < nv ? expf(s[k] - m) * inv : 0.0f);
+}
+__global__ void k_attn_gate(const float * __restrict__ O, const float * __restrict__ gate, float * __restrict__ ao, int t0, int rows,
+                            int G, int g, int n_head, int hd) {
+    const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x;
+    if (i >= (int64_t) rows * hd) return;
+    const int r = (int) (i / hd), d = (int) (i % hd), tk = t0 + r / G, j = r % G;
+    const int64_t o = ((int64_t) tk * n_head + g * G + j) * hd + d;
+    const float gg = gate[o];
+    ao[o] = O[i] * (1.0f / (1.0f + expf(-gg)));
+}
+
+void Gemm::attn(const float * q, const void * kc, const void * vc, const float * gate, float * ao, int nt, int pbase,
+                int n_head, int n_head_kv, int hd, float scale) {
+    const int G = n_head / n_head_kv;
+    const int64_t L = (int64_t) n_head_kv * hd, nkmax = pbase + nt;
+    static const size_t budget = (getenv("G9_ATTN_PF_MB") ? atoll(getenv("G9_ATTN_PF_MB")) : 512) << 20;   // S + P bytes
+    int tb = (int) std::min<int64_t>(nt, std::max<int64_t>(1, (int64_t) (budget / ((size_t) G * nkmax * 6))));
+    grow(aq_, (size_t) G * tb * hd * 2, st_);
+    grow(as_, (size_t) G * tb * nkmax * 4, st_);
+    grow(ap_, (size_t) G * tb * nkmax * 2, st_);
+    grow(ao_, (size_t) G * tb * hd * 4, st_);
+    rocblas_handle h = (rocblas_handle) h_;
+    const float one = 1.0f, zero = 0.0f;
+    for (int g = 0; g < n_head_kv; ++g)
+        for (int t0 = 0; t0 < nt; t0 += tb) {
+            const int t1 = std::min(nt, t0 + tb), rows = G * (t1 - t0);
+            const int nk = pbase + t1;
+            const int64_t nq = (int64_t) rows * hd;
+            k_attn_q2h<<<(unsigned) ((nq + 255) / 256), 256, 0, st_>>>(q, aq_.as<__half>(), t0, rows, G, g, n_head, hd);
+            // S[r][key] (column-major C(key, r)) = K(key, :) . Q(r, :)
+            G9_RB(rocblas_gemm_ex(h, rocblas_operation_transpose, rocblas_operation_none, nk, rows, hd, &scale,
+                (const __half *) kc + (int64_t) g * hd, rocblas_datatype_f16_r, (rocblas_int) L, aq_.p, rocblas_datatype_f16_r, hd,
+                &zero, as_.p, rocblas_datatype_f32_r, nk, as_.p, rocblas_datatype_f32_r, nk, rocblas_datatype_f32_r,
+                rocblas_gemm_algo_standard, 0, 0));
+            k_attn_softmax<<<rows, 256, 0, st_>>>(as_.as<float>(), ap_.as<__half>(), nk, pbase, t0, G);
+            // O[r][d] (column-major C(d, r)) = sum_key V(key, d) P(r, key)
+            G9_RB(rocblas_gemm_ex(h, rocblas_operation_none, rocblas_operation_none, hd, rows, nk, &one,
+                (const __half *) vc + (int64_t) g * hd, rocblas_datatype_f16_r, (rocblas_int) L, ap_.p, rocblas_datatype_f16_r, nk,
+                &zero, ao_.p, rocblas_datatype_f32_r, hd, ao_.p, rocblas_datatype_f32_r, hd, rocblas_datatype_f32_r,
+                rocblas_gemm_algo_standard, 0, 0));
+            k_attn_gate<<<(unsigned) ((nq + 255) / 256), 256, 0, st_>>>(ao_.as<float>(), gate, ao, t0, rows, G, g, n_head, hd);
+        }
 }
 
 } // namespace g9
