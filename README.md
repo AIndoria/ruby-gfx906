@@ -9,7 +9,7 @@
 <p align="center">Loads the GGUF files you already use, matches llama.cpp's output quality, and runs faster.</p>
 
 <p align="center">
-  <a href="#status"><b>Status</b></a> · <a href="docs/architecture-light.svg">Architecture</a> ·
+  <a href="#status"><b>Status</b></a> · <a href="docs/architecture.md">Architecture</a> ·
   <a href="#benchmarks">Benchmarks</a> · <a href="docs/env.md">Settings</a> ·
   <a href="https://github.com/G0ldd1/ruby-gfx906/discussions">Discussions</a>
 </p>
@@ -44,10 +44,8 @@ Pre-release. v1.0 is the first public release.
 
 ## How it works
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-dark.svg">
-  <img alt="Ruby architecture: load, run on the GPU, serve" src="docs/architecture-light.svg" width="100%">
-</picture>
+Ruby repacks the GGUF weights at load, runs decode, prefill and MTP on its own gfx906 kernels, and serves
+the result over an OpenAI-compatible API. See the [architecture diagram](docs/architecture.md).
 
 ## Benchmarks
 
