@@ -157,11 +157,49 @@ int main(int argc, char ** argv) {
             }
             rgbs = (double) (rb * N) / (best * 1e-6) / 1e9;
         }
-        const bool ok = nq < 1e-6 && nf < 5e-4 && diff == 0 && (!rowp || rq < 1e-6);   // IQ1_S/IQ2/IQ3_XXS: vecdotq rounds scales in integers (llama.cpp GPU math), ~1e-7
+        // ROW + R4 repack (ruby), same activations; GB/s counted on the GGUF bytes (as the other columns)
+        double r4gbs = 0, r4q = 0;
+        if (rowp && r4_type(t.type)) {
+            V4Layout L4 = row4_layout(t.type, K, N, nmat);
+            std::vector<uint8_t> h4(L4.bytes);
+            v4_pack(L4, f.data(t), h4.data());
+            DevBuf d4(L4.bytes + 256);
+            G9_CK(hipMemcpy(d4.p, h4.data(), L4.bytes, hipMemcpyHostToDevice));
+            DevMat W4{L4, d4.as<uint8_t>()};
+            auto run4 = [&]() { mv_q8(W4, 0, dq.p, K / 32, dout.as<float>(), N, NT, st); };
+            run4();
+            G9_CK(hipStreamSynchronize(st));
+            std::vector<float> out4((size_t) NT * N);
+            G9_CK(hipMemcpy(out4.data(), dout.p, out4.size() * 4, hipMemcpyDeviceToHost));
+            double e = 0, ss = 0;
+            for (int64_t r = 0; r < N; ++r) {
+                tr->to_float(f.data(t) + (size_t) r * rb, row.data(), K);
+                for (int tt = 0; tt < NT; ++tt) {
+                    double a = 0;
+                    for (int64_t k = 0; k < K; ++k) a += (double) row[k] * xq[tt * K + k];
+                    const double o = out4[(size_t) tt * N + r];
+                    e += (o - a) * (o - a); ss += a * a;
+                }
+            }
+            r4q = e / std::max(ss, 1e-30);
+            for (int i = 0; i < 10; ++i) run4();
+            double best = 1e30;
+            for (int trial = 0; trial < 5; ++trial) {
+                G9_CK(hipEventRecord(e0, st));
+                for (int i = 0; i < 20; ++i) run4();
+                G9_CK(hipEventRecord(e1, st));
+                G9_CK(hipEventSynchronize(e1));
+                float ms; G9_CK(hipEventElapsedTime(&ms, e0, e1));
+                best = std::min(best, ms * 1e3 / 20);
+            }
+            r4gbs = (double) (rb * N) / (best * 1e-6) / 1e9;
+        }
+        const bool ok = nq < 1e-6 && nf < 5e-4 && diff == 0 && (!rowp || rq < 1e-6) && (r4gbs == 0 || r4q < 1e-6);   // IQ1_S/IQ2/IQ3_XXS: vecdotq rounds scales in integers (llama.cpp GPU math), ~1e-7
         bad += !ok; ++n;
         char shape[64]; snprintf(shape, sizeof shape, "%lldx%lld%s", (long long) K, (long long) N, nmat > 1 ? "xE" : "");
-        char rs[64] = "";
+        char rs[128] = "";
         if (rowp) snprintf(rs, sizeof rs, "  row %7.1f GB/s (nmse %.1e)", rgbs, rq);
+        if (r4gbs > 0) snprintf(rs + strlen(rs), sizeof rs - strlen(rs), "  r4 %7.1f GB/s (nmse %.1e)", r4gbs, r4q);
         printf("%-40s %-8s %14s %10.2e %10.2e %8.1f %8.1f  generic %7.1f GB/s%s  %s%s\n", t.name.c_str(), type_name(t.type), shape, nq, nf, us, gbs,
                (double) (rb * N) / (usg * 1e-6) / 1e9, rs, diff ? "NOT BIT-IDENTICAL " : "", ok ? "" : "<-- FAIL");
         fflush(stdout);

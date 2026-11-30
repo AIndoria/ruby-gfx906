@@ -243,6 +243,9 @@ V4Layout pick_layout(ggml_type t, int64_t K, int64_t N, int64_t n_mat) {
     }
     if (env && !strcmp(env, "v4")) row = false;
     if (env && !strcmp(env, "row")) row = can;
+    // R4 (ruby): IQ3_XXS / IQ3_S ROW matrices repacked losslessly into 4-bit codes (repack.h), default on; G9_R4=0 off
+    static const int r4 = getenv("G9_R4") ? atoi(getenv("G9_R4")) : 1;
+    if (row && r4 && r4_type(t) && K < 2 * N) return row4_layout(t, K, N, n_mat);   // not ffn_down: R4 x0.85-1.0 there (mvtest)
     return row ? row_layout(t, K, N, n_mat) : v4_layout(t, K, N, n_mat);
 }
 
@@ -281,11 +284,11 @@ template <int NC>
 static void dispatch_row(const DevMat & W, int64_t m, const void * y, int64_t ys, float * out, int64_t os, hipStream_t s) {
     const V4Layout & L = W.L;
     bool ran = false;
-    switch (L.type) {
+    switch (L.r4 == 1 ? G9_R4X : L.r4 == 2 ? G9_R4S : L.type) {
 #define C(T) case T: ran = row_launch<T, NC>(W.mat(m), (const block_q8_1 *) y, out, (int) L.K, (int) L.N, L.row_bytes, ys, os, s); break;
         C(GGML_TYPE_Q4_K) C(GGML_TYPE_Q5_K) C(GGML_TYPE_IQ4_XS) C(GGML_TYPE_Q6_K) C(GGML_TYPE_IQ4_NL) C(GGML_TYPE_Q3_K)
         C(GGML_TYPE_IQ3_S) C(GGML_TYPE_Q1_0) C(GGML_TYPE_Q2_0) C(GGML_TYPE_IQ2_S) C(GGML_TYPE_IQ3_XXS) C(GGML_TYPE_IQ2_XXS)
-        C(GGML_TYPE_IQ2_XS) C(GGML_TYPE_Q2_K)
+        C(GGML_TYPE_IQ2_XS) C(GGML_TYPE_Q2_K) C(G9_R4X) C(G9_R4S)
 #undef C
         default: break;
     }
@@ -295,12 +298,12 @@ static void dispatch_row(const DevMat & W, int64_t m, const void * y, int64_t ys
 bool mv_q8_glu(const DevMat & up, const DevMat & gate, const void * y, float * out, hipStream_t s) {
     static const bool off = getenv("G9_NO_GLU") != nullptr;
     const V4Layout & L = up.L;
-    if (off || !L.row || !gate.L.row || gate.L.type != L.type || gate.L.K != L.K || gate.L.N != L.N) return false;
-    switch (L.type) {
+    if (off || !L.row || !gate.L.row || gate.L.type != L.type || gate.L.r4 != L.r4 || gate.L.K != L.K || gate.L.N != L.N) return false;
+    switch (L.r4 == 1 ? G9_R4X : L.r4 == 2 ? G9_R4S : L.type) {
 #define C(T) case T: return row_launch_glu<T>(up.mat(0), gate.mat(0), (const block_q8_1 *) y, out, (int) L.K, (int) L.N, L.row_bytes, s);
         C(GGML_TYPE_Q4_K) C(GGML_TYPE_Q5_K) C(GGML_TYPE_IQ4_XS) C(GGML_TYPE_Q6_K) C(GGML_TYPE_IQ4_NL) C(GGML_TYPE_Q3_K)
         C(GGML_TYPE_IQ3_S) C(GGML_TYPE_Q1_0) C(GGML_TYPE_Q2_0) C(GGML_TYPE_IQ2_S) C(GGML_TYPE_IQ3_XXS) C(GGML_TYPE_IQ2_XXS)
-        C(GGML_TYPE_IQ2_XS) C(GGML_TYPE_Q2_K)
+        C(GGML_TYPE_IQ2_XS) C(GGML_TYPE_Q2_K) C(G9_R4X) C(G9_R4S)
 #undef C
         default: return false;
     }

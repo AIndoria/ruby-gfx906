@@ -14,6 +14,9 @@
 // rules (launch1) minus the off-by-default variants (WIDE, PIPE).
 #define G906_DEVICE 1
 
+// ruby R4 rows (repack.h row4_layout): pseudo types inside ggml_type's range (it has 6 bits: 0..63; COUNT = 44)
+static constexpr ggml_type G9_R4X = (ggml_type) 60, G9_R4S = (ggml_type) 61;
+
 namespace fk {
 
 typedef unsigned int u4v __attribute__((ext_vector_type(4)));
@@ -190,6 +193,51 @@ template <> struct kq<GGML_TYPE_IQ4_XS> {
         return v.d * s.dl * (float) r;
     }
 };
+
+// ruby R4 (from IQ3_XXS: V = 0, from IQ3_S: V = 1): IQ4_XS's layout and lookup, 4-bit scales, value d (1 + 2 s) m with
+// the sign in bit 3 of the code: magnitudes {4, 12, ..., 52, 62} / 4 or {1, 3, ..., 15}
+template <int V> struct kq_r4 {
+    static constexpr int BS = 136;
+    typedef kq<GGML_TYPE_IQ4_XS>::Y Y;
+    typedef kq<GGML_TYPE_IQ4_XS>::W W;
+    struct S { float dl; };
+    static __device__ __forceinline__ void load_w(const uint8_t * blk, int c, W & w) { w.h = ldw<uint2>(blk); w.q = ldw16(blk + 8 + 16 * c); }
+    static __device__ __forceinline__ void load_y(const block_q8_1 * y, int c, Y & v) { kq<GGML_TYPE_IQ4_XS>::load_y(y, c, v); }
+    static __device__ __forceinline__ void prep(const W & w, int c, S & s) {
+        const int ls = (int) ((w.h.y >> (4 * c)) & 15u);
+        s.dl = h2f_lo(w.h.x) * (float) (1 + 2 * ls) * (V == 0 ? 0.25f : 1.0f);
+    }
+    static __device__ __forceinline__ int lut_s(uint32_t q) {
+        const uint32_t t0 = V == 0 ? 0x1C140C04u : 0x07050301u, t1 = V == 0 ? 0x3E342C24u : 0x0F0D0B09u;
+        const uint32_t t2 = V == 0 ? 0xE4ECF4FCu : 0xF9FBFDFFu, t3 = V == 0 ? 0xC2CCD4DCu : 0xF1F3F5F7u;
+#if defined(__gfx906__)
+        const uint32_t sel = q & 0x07070707u;
+        const uint32_t lo = __builtin_amdgcn_perm(t1, t0, sel), hi = __builtin_amdgcn_perm(t3, t2, sel);
+        const uint32_t fs = ((q >> 1) & 0x04040404u) | 0x03020100u;
+        return (int) __builtin_amdgcn_perm(hi, lo, fs);
+#else
+        uint32_t r = 0;
+        for (int b = 0; b < 4; ++b) {
+            const int i = (q >> (8 * b)) & 15;
+            const uint32_t t = i < 4 ? t0 : i < 8 ? t1 : i < 12 ? t2 : t3;
+            r |= ((t >> (8 * (i & 3))) & 255u) << (8 * b);
+        }
+        return (int) r;
+#endif
+    }
+    static __device__ __forceinline__ float dot(const W & w, const S & s, const Y & v, int) {
+        int r = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t q = w.q[k];
+            r = dot4(lut_s(q), (int) v.a[k], r);
+            r = dot4(lut_s(q >> 4), (int) v.b[k], r);
+        }
+        return v.d * s.dl * (float) r;
+    }
+};
+template <> struct kq<G9_R4X> : kq_r4<0> {};
+template <> struct kq<G9_R4S> : kq_r4<1> {};
 
 // Q6_K: 210-byte super-block (ql[128], qh[64], scales[16] int8, d). Chunk c: n = c/4 (128-weight half), sub = c%4;
 // ql bytes 64n+16sub..+15: low nibbles = weights 128n+16sub+i, high = 128n+64+16sub+i; their 2 high bits come from
@@ -683,6 +731,9 @@ template <> struct kq2<GGML_TYPE_IQ4_XS> {
     }
 };
 
+template <> struct kq2<G9_R4X> : kq2<GGML_TYPE_IQ4_XS> {};   // same header dwords (d, scales) shared by shuffles
+template <> struct kq2<G9_R4S> : kq2<GGML_TYPE_IQ4_XS> {};
+
 template <> struct kq2<GGML_TYPE_Q3_K> {
     typedef kq<GGML_TYPE_Q3_K> Q;
     struct Wr { uint32_t hd; uint2 q, h; };   // lanes 0..2: scales dword c; lanes 3..7: d
@@ -1022,6 +1073,7 @@ static int pick_r(ggml_type type, bool gate, bool bias, int ncols_x, int nrows_x
     if (nrows_x < 4096 || ncols_x > 8192 && !bias) return 2;
     switch (type) {
         case GGML_TYPE_IQ4_XS: return bias ? 3 : gate ? 4 : nrows_x >= 8192 ? 8 : 4;
+        case G9_R4X: case G9_R4S: return bias ? 3 : gate ? 4 : nrows_x >= 8192 ? 8 : 4;   // (ruby: as IQ4_XS, first guess)
         case GGML_TYPE_Q4_K:   return bias ? 3 : gate ? 2 : 4;
         case GGML_TYPE_Q5_K:   return bias || gate ? 2 : 3;
         case GGML_TYPE_Q6_K:   return bias || gate ? 2 : nrows_x >= 65536 ? 8 : 4;
@@ -1161,7 +1213,7 @@ __global__ void __launch_bounds__(MAXT) mmvq1p_kernel(const void * vx, const voi
 template <ggml_type T> struct RowOk { static constexpr bool ok =
     T == GGML_TYPE_Q4_K || T == GGML_TYPE_Q5_K || T == GGML_TYPE_IQ4_XS || T == GGML_TYPE_Q6_K || T == GGML_TYPE_IQ4_NL ||
     T == GGML_TYPE_Q3_K || T == GGML_TYPE_IQ3_S || T == GGML_TYPE_Q1_0 || T == GGML_TYPE_Q2_0 || T == GGML_TYPE_IQ2_S ||
-    T == GGML_TYPE_IQ3_XXS || T == GGML_TYPE_IQ2_XXS || T == GGML_TYPE_IQ2_XS || T == GGML_TYPE_Q2_K; };
+    T == GGML_TYPE_IQ3_XXS || T == GGML_TYPE_IQ2_XXS || T == GGML_TYPE_IQ2_XS || T == GGML_TYPE_Q2_K || T == G9_R4X || T == G9_R4S; };
 
 // fork launch1 (NC columns, R rows a block); false when the row is too long for the activations in registers
 template <ggml_type T, int NC, bool GATE, int R>
