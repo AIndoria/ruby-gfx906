@@ -3,6 +3,8 @@
 // drift. Order of a layer, from llama.cpp src/models/qwen35.cpp:
 //   x += mixer(rms(x) * attn_norm); x += mlp(rms(x) * post_attention_norm); logits = output(rms(x) * output_norm)
 #include "qwen35.h"
+#include <cstdio>
+#include <cstdlib>
 #include "device.h"
 #include <hip/hip_fp16.h>
 #include <cmath>
@@ -453,12 +455,14 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) 
     q_.alloc((size_t) c.n_head * hd * 4); gate_.alloc((size_t) c.n_head * hd * 4); ao_.alloc((size_t) c.n_head * hd * 4);
     fg_.alloc(F * 4); fu_.alloc(F * 4); fh_.alloc(F * 4);
     logits_.alloc((size_t) c.n_vocab * 4);
+    tkv_.alloc(((size_t) ((c.n_vocab + 4095) / 4096) + 1) * 64 * 4); tki_.alloc(((size_t) ((c.n_vocab + 4095) / 4096) + 1) * 64 * 4);
+    G9_CK(hipHostMalloc((void **) &tk_host_, 128 * 4));
     scores_.alloc((size_t) c.n_head * o.n_ctx * 4);
     hrow_.resize(E);
     reset();
 }
 
-Qwen35::~Qwen35() { if (st_) (void) hipStreamDestroy(st_); }
+Qwen35::~Qwen35() { if (tk_host_) (void) hipHostFree(tk_host_); if (st_) (void) hipStreamDestroy(st_); }
 
 void Qwen35::reset() {
     for (auto & b : ssm_) if (b.p) G9_CK(hipMemsetAsync(b.p, 0, b.n, st_));
@@ -574,6 +578,7 @@ const float * Qwen35::decode(int token, const float * embd, const int * pos4in) 
     G9_CK(hipMemcpyAsync(xres_[cur_].p, embd, E * 4, hipMemcpyHostToDevice, st_));
     int pos4[4] = {n_past_, n_past_, n_past_, n_past_};
     if (pos4in) for (int i = 0; i < 4; ++i) pos4[i] = pos4in[i];
+    auto body = [&]() {
     const float * pend = nullptr;   // residual not yet added (the last FFN output): fused into the next norm
     for (int il = 0; il < c.n_layer; ++il) {
         norm_q8(pend, w_.vec(L(il, "attn_norm.weight")));
@@ -585,8 +590,66 @@ const float * Qwen35::decode(int token, const float * embd, const int * pos4in) 
     norm_q8(pend, w_.vec("output_norm.weight"));
     const bool tied = f_.find("output.weight") == nullptr;
     mv(tied ? "token_embd.weight" : "output.weight", xn_.as<float>(), E, logits_.as<float>());
+    };
+    body();
     ++n_past_;
     return logits_.as<float>();
+}
+
+// top-K, two passes of the same kernel: blocks of 1024 threads x P values held in registers, K rounds of a block
+// argmax (ties: the lower id), the winner knocked out each round. Pass 1: 4096 logits a block -> K candidates a block;
+// pass 2: one block over those (<= 61 x 64 for 248320 logits).
+template <int P>
+__global__ void __launch_bounds__(1024) k_topk(const float * __restrict__ x, const int * __restrict__ xi, int n, int K,
+                                               float * __restrict__ ov, int * __restrict__ oi) {
+    __shared__ float rv[16]; __shared__ int ri[16]; __shared__ int win;
+    const int t = threadIdx.x, base = blockIdx.x * 1024 * P;
+    float v[P]; int id[P];
+#pragma unroll
+    for (int p = 0; p < P; ++p) {
+        const int i = base + p * 1024 + t;
+        v[p] = i < n ? x[i] : -INFINITY; id[p] = i < n ? (xi ? xi[i] : i) : 0x7fffffff;
+    }
+    for (int k = 0; k < K; ++k) {
+        float bv = v[0]; int bi = id[0];
+#pragma unroll
+        for (int p = 1; p < P; ++p) if (v[p] > bv || (v[p] == bv && id[p] < bi)) { bv = v[p]; bi = id[p]; }
+#pragma unroll
+        for (int o = 32; o > 0; o >>= 1) {
+            const float a = __shfl_xor(bv, o, 64); const int ai = __shfl_xor(bi, o, 64);
+            if (a > bv || (a == bv && ai < bi)) { bv = a; bi = ai; }
+        }
+        if ((t & 63) == 0) { rv[t >> 6] = bv; ri[t >> 6] = bi; }
+        __syncthreads();
+        if (t < 64) {
+            bv = t < 16 ? rv[t] : -INFINITY; bi = t < 16 ? ri[t] : 0x7fffffff;
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) {
+                const float a = __shfl_xor(bv, o, 64); const int ai = __shfl_xor(bi, o, 64);
+                if (a > bv || (a == bv && ai < bi)) { bv = a; bi = ai; }
+            }
+            if (t == 0) { ov[blockIdx.x * K + k] = bv; oi[blockIdx.x * K + k] = bi; win = bi; }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int p = 0; p < P; ++p) if (id[p] == win) v[p] = -INFINITY;
+        __syncthreads();
+    }
+}
+
+void Qwen35::topk_to_host(int K, int32_t * ids, float * vals) {
+    if (K < 1 || K > 64) throw std::runtime_error("qwen35: top-k 1..64");
+    const int n = c_.n_vocab, nb = (n + 4095) / 4096, m = nb * K;
+    if (m > 4096 * 4) throw std::runtime_error("qwen35: top-k pass 2 too large");
+    float * cv = tkv_.as<float>(); int * ci = (int *) tki_.p;
+    k_topk<4><<<nb, 1024, 0, st_>>>(logits_.as<float>(), nullptr, n, K, cv, ci);
+    float * fv = cv + m; int * fi = ci + m;   // pass 2 writes after the candidates (buffers hold 64 a block, nb >= 2)
+    if (m <= 4096) k_topk<4><<<1, 1024, 0, st_>>>(cv, ci, m, K, fv, fi);
+    else k_topk<16><<<1, 1024, 0, st_>>>(cv, ci, m, K, fv, fi);
+    G9_CK(hipMemcpyAsync(tk_host_, fv, K * 4, hipMemcpyDeviceToHost, st_));
+    G9_CK(hipMemcpyAsync(tk_host_ + 64, fi, K * 4, hipMemcpyDeviceToHost, st_));
+    G9_CK(hipStreamSynchronize(st_));
+    memcpy(vals, tk_host_, K * 4); memcpy(ids, tk_host_ + 64, K * 4);
 }
 
 void Qwen35::logits_to_host(float * out) const {

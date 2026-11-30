@@ -3,6 +3,7 @@
 #include "common.h"
 #include "chat.h"
 #include <stdexcept>
+#include <cstdlib>
 
 namespace g9 {
 
@@ -66,6 +67,8 @@ Sampler::Sampler(const SamplerParams & p, int n_vocab) : n_vocab_(n_vocab) {
         llama_sampler_chain_add(chain_, llama_sampler_init_dist(p.seed));
     }
     cand_.resize(sizeof(llama_token_data) * n_vocab);
+    k_need_ = p.temp <= 0.f ? 1 : p.top_k > 0 && p.top_k <= 64 ? p.top_k : 0;
+    if (getenv("G9_NO_TOPK")) k_need_ = 0;
 }
 
 Sampler::~Sampler() { if (chain_) llama_sampler_free(chain_); }
@@ -74,6 +77,14 @@ int32_t Sampler::sample(const float * logits) {
     auto * c = (llama_token_data *) cand_.data();
     for (int i = 0; i < n_vocab_; ++i) c[i] = {i, logits[i], 0.f};
     llama_token_data_array a{c, (size_t) n_vocab_, -1, false};
+    llama_sampler_apply(chain_, &a);
+    return a.data[a.selected].id;
+}
+
+int32_t Sampler::sample_topk(const int32_t * ids, const float * vals, int k) {
+    auto * c = (llama_token_data *) cand_.data();
+    for (int i = 0; i < k; ++i) c[i] = {ids[i], vals[i], 0.f};
+    llama_token_data_array a{c, (size_t) k, -1, true};   // sorted, largest first
     llama_sampler_apply(chain_, &a);
     return a.data[a.selected].id;
 }

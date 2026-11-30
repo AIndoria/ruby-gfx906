@@ -52,11 +52,16 @@ public:
     Sampler(const SamplerParams & p, int n_vocab);
     ~Sampler();
     int32_t sample(const float * logits);   // host logits, n_vocab
+    // K > 0: the chain only needs the K largest logits (greedy: 1, top_k <= 64: top_k), so sample_topk on those
+    // gives the same token as sample on all of them. 0: it needs them all.
+    int topk_needed() const { return k_need_; }
+    int32_t sample_topk(const int32_t * ids, const float * vals, int k);
     void accept(int32_t tok);
 private:
     llama_sampler * chain_ = nullptr;
     std::vector<uint8_t> cand_;              // llama_token_data[n_vocab]
     int n_vocab_;
+    int k_need_ = 0;
 };
 
 } // namespace g9

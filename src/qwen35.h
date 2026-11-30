@@ -29,6 +29,8 @@ public:
     // pos4: M-RoPE (t, h, w, e) position; nullptr = text (all four = n_past). Returns device logits.
     const float * decode(int token, const float * embd = nullptr, const int * pos4 = nullptr);
     void logits_to_host(float * out) const;         // n_vocab floats, synchronous
+    // the K (1..64) largest logits, ids and values, largest first (equal values: lower id first), synchronous
+    void topk_to_host(int K, int32_t * ids, float * vals);
     hipStream_t stream() const { return st_; }
 
 private:
@@ -57,6 +59,8 @@ private:
     DevBuf xn_, q8_, t_, qkv_, z_, beta_, alpha_, co_, g_, b_, go_, gn_, qg_, kk_, vv_, q_, gate_, ao_, fg_, fu_, fh_, logits_, scores_;
     std::vector<float> hrow_;
     DevBuf q8b_;                           // a second q8_1 buffer (fused kernels write it while q8_ is still read)
+    DevBuf tkv_, tki_;                     // top-K: per-block candidates (topk_to_host)
+    float * tk_host_ = nullptr;            // pinned: K values then K ids
     bool fuse_ = true;                     // fused small-op kernels (G9_NO_FUSE=1: the separate kernels, for A/B)
     const float * q8_src_ = nullptr;       // what q8_ currently holds (to reuse a quantisation)
 };

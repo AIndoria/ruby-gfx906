@@ -55,19 +55,22 @@ int main(int argc, char ** argv) {
     std::vector<float> lg(m.n_vocab());
     auto t0 = clk::now();
     for (int32_t t : toks) { m.decode(t); smp.accept(t); }
-    m.logits_to_host(lg.data());
+    const int K = smp.topk_needed();
+    std::vector<int32_t> tki(64); std::vector<float> tkv(64);
+    auto next = [&]() { if (K) m.topk_to_host(K, tki.data(), tkv.data()); else m.logits_to_host(lg.data()); };
+    next();
     auto t1 = clk::now();
     if (!chat) printf("%s", prompt.c_str());
     fflush(stdout);
     int n = 0;
     for (; n < n_gen; ++n) {
-        const int32_t t = smp.sample(lg.data());
+        const int32_t t = K ? smp.sample_topk(tki.data(), tkv.data(), K) : smp.sample(lg.data());
         smp.accept(t);
         if (tx.is_eog(t)) break;
         printf("%s", tx.piece(t).c_str());
         fflush(stdout);
         m.decode(t);
-        m.logits_to_host(lg.data());
+        next();
     }
     auto t2 = clk::now();
     const double tp = std::chrono::duration<double>(t1 - t0).count(), tg = std::chrono::duration<double>(t2 - t1).count();
