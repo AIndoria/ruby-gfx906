@@ -1279,7 +1279,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) 
         while (pm_ > 2 * (int) NMAX && (size_t) pm_ * row + fixed + (1536u << 20) > fr) pm_ /= 2;
     }
     if (pm_ > 0) gemm_ = std::make_unique<Gemm>(st_);
-    const size_t NB = std::max<size_t>(NM, pm_);   // rows of the token-row buffers
+    const size_t NB = std::max<size_t>(std::max<size_t>(NM, BMAX), pm_);   // rows of the token-row buffers
     xres_[0].alloc(NB * E * 4); xres_[1].alloc(NB * E * 4); xn_.alloc(NB * E * 4); t_.alloc(NB * E * 4);
     q8_.alloc(NB * q8_bytes(std::max<int64_t>(F, 2 * E)) + 64);
     q8b_.alloc(NB * q8_bytes(std::max<int64_t>(F, 2 * E)) + 64);
@@ -1290,7 +1290,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) 
     qg_.alloc(NB * 2 * c.n_head * hd * 4); kk_.alloc(NB * c.n_head_kv * hd * 4); vv_.alloc(NB * c.n_head_kv * hd * 4);
     q_.alloc(NB * c.n_head * hd * 4); gate_.alloc(NB * c.n_head * hd * 4); ao_.alloc(NB * c.n_head * hd * 4);
     fg_.alloc(NB * F * 4); fu_.alloc(NB * F * 4); fh_.alloc(NB * F * 4);
-    logits_.alloc(NM * c.n_vocab * 4);
+    logits_.alloc(std::max<size_t>(NM, BMAX) * c.n_vocab * 4);
     hbuf_.alloc(NB * E * 4);
     if (pm_ > 0) gpf_.alloc((size_t) pm_ * (2 * c.key_dim() + 2 * c.ssm_v_heads * c.ssm_state + 2 * c.ssm_v_heads) * 4);   // GDN prefill q k v g out
     {   // forward_n / commit scratch: per recurrent layer k / v / gates and the qkv rows of NMAX tokens
@@ -1298,16 +1298,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) 
         gsv_per_ = NM * (Hk * SV + H * SV + 2 * H); qkvs_per_ = NM * c.conv_dim();
         for (int il = 0; il < c.n_layer; ++il) n_recr_ += c.is_recr[il] ? 1 : 0;
         gsv_.alloc(gsv_per_ * n_recr_ * 4); qkvs_.alloc(qkvs_per_ * n_recr_ * 4);
-        std::vector<GdnCommitL> tab;
-        int r = 0;
-        for (int il = 0; il < c.n_layer; ++il) {
-            if (!c.is_recr[il]) continue;
-            float * g = gsv_.as<float>() + gsv_per_ * r;
-            tab.push_back({ssm_[il].as<float>(), conv_[il].as<float>(), qkvs_.as<float>() + qkvs_per_ * r, g, g + NM * Hk * SV, g + NM * (Hk * SV + H * SV)});
-            ++r;
-        }
-        cl_.alloc(tab.size() * sizeof(GdnCommitL) + 16);
-        G9_CK(hipMemcpy(cl_.p, tab.data(), tab.size() * sizeof(GdnCommitL), hipMemcpyHostToDevice));
+        build_commit_table(ssm_, conv_, cl_);
     }
     mtp_on_ = (o.load_mtp && c.has_mtp) || drafter;
     if (mtp_on_) { mtpe_.alloc(NB * E * 4); cat_.alloc(NB * 2 * E * 4); mtph_.alloc(E * 4); mtplog_.alloc((size_t) c.n_vocab * 4); }
@@ -1318,7 +1309,46 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) 
     attn_part_.alloc((size_t) 256 * NM * c.n_head * (c.head_dim + 2) * 4);   // k_attn_split(q): <= 256 chunks, NMAX tokens
     attn_old_ = !kvq8_ && (getenv("G9_ATTN_OLD") != nullptr || c.head_dim != 256 || c.n_head / c.n_head_kv > 8);
     hrow_.resize(NB * E);
+    park_.resize(std::max(1, o.n_slots));
+    for (size_t s = 1; s < park_.size(); ++s) {   // the other slots: the same state buffers, zeroed
+        SlotState & S = park_[s];
+        auto same = [&](const std::vector<DevBuf> & a, std::vector<DevBuf> & b) {
+            b.resize(a.size());
+            for (size_t i = 0; i < a.size(); ++i) if (a[i].n) { b[i].alloc(a[i].n); G9_CK(hipMemset(b[i].p, 0, b[i].n)); }
+        };
+        same(kv_k_, S.kv_k); same(kv_v_, S.kv_v); same(ssm_, S.ssm); same(conv_, S.conv);
+        S.hpend.alloc(hpend_.n); G9_CK(hipMemset(S.hpend.p, 0, S.hpend.n));
+        build_commit_table(S.ssm, S.conv, S.cl);
+    }
     reset();
+}
+
+void Qwen35::build_commit_table(const std::vector<DevBuf> & ssm, const std::vector<DevBuf> & conv, DevBuf & cl) {
+    const QwenConfig & c = c_;
+    const size_t SV = c.ssm_state, H = c.ssm_v_heads, Hk = c.ssm_k_heads, NM = NMAX;
+    std::vector<GdnCommitL> tab;
+    int r = 0;
+    for (int il = 0; il < c.n_layer; ++il) {
+        if (!c.is_recr[il]) continue;
+        float * g = gsv_.as<float>() + gsv_per_ * r;   // forward_n scratch: shared by the slots
+        tab.push_back({ssm[il].as<float>(), conv[il].as<float>(), qkvs_.as<float>() + qkvs_per_ * r, g, g + NM * Hk * SV, g + NM * (Hk * SV + H * SV)});
+        ++r;
+    }
+    cl.alloc(tab.size() * sizeof(GdnCommitL) + 16);
+    G9_CK(hipMemcpy(cl.p, tab.data(), tab.size() * sizeof(GdnCommitL), hipMemcpyHostToDevice));
+}
+
+void Qwen35::use_slot(int s) {
+    if (s < 0 || s >= (int) park_.size()) throw std::runtime_error("qwen35: no slot " + std::to_string(s));
+    if (s == slot_) return;
+    if (last_n_) throw std::runtime_error("qwen35: use_slot between forward_n and commit");
+    auto swap_in = [&](SlotState & S) {
+        std::swap(kv_k_, S.kv_k); std::swap(kv_v_, S.kv_v); std::swap(ssm_, S.ssm); std::swap(conv_, S.conv);
+        std::swap(hpend_, S.hpend); std::swap(cl_, S.cl); std::swap(n_past_, S.n_past);
+    };
+    swap_in(park_[slot_]);   // park the current slot
+    swap_in(park_[s]);       // bring s in
+    slot_ = s;
 }
 
 const DevMat & Qwen35::M(const std::string & n) const {
@@ -1360,7 +1390,7 @@ void Qwen35::mvq(const DevMat & W, float * out) {
 void Qwen35::mvm(std::initializer_list<std::pair<std::string, float *>> mo, const float * x, int64_t K, int nt) {
     static const bool nofuse = getenv("G9_GEMM_NOFUSE") != nullptr;
     const DevMat * W[4]; float * out[4]; int n = 0;
-    bool ok = !nofuse && nt > NMAX && gemm_ && mo.size() <= 4 && !getenv("G9_GEMM_OUT");
+    bool ok = !nofuse && nt > mv_cols_ && gemm_ && mo.size() <= 4 && !getenv("G9_GEMM_OUT");
     for (auto & p : mo) {
         if (n == 4) break;
         W[n] = &M(p.first); out[n] = p.second;
@@ -1375,11 +1405,11 @@ void Qwen35::mvm(std::initializer_list<std::pair<std::string, float *>> mo, cons
 void Qwen35::mv(const std::string & name, const float * x, int64_t K, float * out, int nt) {
     const DevMat & W = M(name);
     if (W.L.K != K) throw std::runtime_error("qwen35: " + name + " K mismatch");
-    if (nt > NMAX && (!gemm_ || !dq_supported(W.L.type) || W.L.K % 32)) {   // no dequant for this type: matvecs, NMAX columns a launch
+    if (nt > mv_cols_ && (!gemm_ || !dq_supported(W.L.type) || W.L.K % 32)) {   // no dequant for this type: matvecs, NMAX columns a launch
         for (int r = 0; r < nt; r += NMAX) mv(name, x + (size_t) r * K, K, out + (size_t) r * W.L.N, std::min(NMAX, nt - r));
         return;
     }
-    if (nt > NMAX) {   // prefill chunk: fp16 dequant + rocBLAS
+    if (nt > mv_cols_) {   // prefill chunk: fp16 dequant + rocBLAS
         gemm_->run(W, x, K, out, W.L.N, nt);
         return;
     }
@@ -1674,6 +1704,87 @@ const float * Qwen35::decode(int token, const float * embd, const int * pos4in) 
     body();
     ++n_past_;
     return logits_.as<float>();
+}
+
+const float * Qwen35::decode_batch(const int * slots, const int32_t * toks, int B) {
+    const QwenConfig & c = c_;
+    const int E = c.n_embd;
+    if (B < 1 || B > BMAX) throw std::runtime_error("qwen35: decode_batch 1..BMAX slots");
+    if (last_n_) throw std::runtime_error("qwen35: decode_batch between forward_n and commit");
+    for (int b = 0; b < B; ++b) {
+        if (slots[b] < 0 || slots[b] >= (int) park_.size()) throw std::runtime_error("qwen35: decode_batch: no such slot");
+        for (int j = 0; j < b; ++j) if (slots[j] == slots[b]) throw std::runtime_error("qwen35: decode_batch: a slot twice");
+        if (st_np(slots[b]) + 1 > o_.n_ctx) throw std::runtime_error("qwen35: context full");
+    }
+    for (int b = 0; b < B; ++b) embed_row(f_, *emb_, toks[b], hrow_.data() + (size_t) b * E);
+    G9_CK(hipMemcpyAsync(xres_[cur_].p, hrow_.data(), (size_t) B * E * 4, hipMemcpyHostToDevice, st_));
+    struct Cols { int & m; int v; Cols(int & m_, int nv) : m(m_), v(m_) { m = nv; } ~Cols() { m = v; } } cols(mv_cols_, BMAX);
+    const float * pend = nullptr;
+    for (int il = 0; il < c.n_layer; ++il) {
+        norm_q8(pend, Vv(L(il, "attn_norm.weight")), B);
+        if (c.is_recr[il]) layer_gdn_b(il, slots, B); else layer_attn_b(il, slots, B);
+        norm_q8(t_.as<float>(), Vv(L(il, "post_attention_norm.weight")), B);
+        layer_ffn(il, B);
+        pend = t_.as<float>();
+    }
+    norm_q8(pend, Vv("output_norm.weight"), B);
+    const bool tied = f_.find("output.weight") == nullptr;
+    mv(tied ? "token_embd.weight" : "output.weight", xn_.as<float>(), E, logits_.as<float>(), B);
+    for (int b = 0; b < B; ++b) ++st_np(slots[b]);
+    return logits_.as<float>();
+}
+
+void Qwen35::layer_gdn_b(int il, const int * slots, int B) {
+    const QwenConfig & c = c_;
+    const int E = c.n_embd, H = c.ssm_v_heads, Hk = c.ssm_k_heads, SV = c.ssm_state, CD = c.conv_dim(), SI = c.ssm_inner;
+    mv(L(il, "attn_qkv.weight"), xn_.as<float>(), E, qkv_.as<float>(), B);
+    mv(L(il, "attn_gate.weight"), xn_.as<float>(), E, z_.as<float>(), B);
+    const DevMat & Wa = M(L(il, "ssm_alpha.weight")), & Wb = M(L(il, "ssm_beta.weight"));
+    const bool fq8 = Wa.L.type == GGML_TYPE_Q8_0 && Wb.L.type == GGML_TYPE_Q8_0, fbf = Wa.L.type == GGML_TYPE_BF16 && Wb.L.type == GGML_TYPE_BF16;
+    if (!(fuse_ && Wa.L.row && Wb.L.row && (fq8 || fbf) && SV == 128 && c.ssm_conv <= 8))
+        throw std::runtime_error("qwen35: decode_batch needs the fused GDN head (q8_0 / bf16 ROW alpha, beta)");
+    const size_t half = (size_t) CD * (c.ssm_conv - 1);
+    auto * kern = fbf ? k_gdn_head<128, true> : k_gdn_head<128, false>;
+    for (int b = 0; b < B; ++b) {   // each column on its slot's state (decode()'s kernel and arithmetic)
+        const int s = slots[b], p = st_np(s) & 1;
+        float * cs = st_conv(s)[il].as<float>();
+        kern<<<H, 512, 0, st_>>>((const block_q8_1 *) q8_.p + (size_t) b * (E / 32), xn_.as<float>() + (size_t) b * E, Wa.mat(0), Wb.mat(0),
+            E / 32, (int64_t) Wa.L.row_bytes, Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkv_.as<float>() + (size_t) b * CD,
+            cs + p * half, cs + (p ^ 1) * half, Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), st_ssm(s)[il].as<float>(),
+            z_.as<float>() + (size_t) b * SI, Vv(L(il, "ssm_norm.weight")), gn_.as<float>() + (size_t) b * SI,
+            (block_q8_1 *) q8b_.p + (size_t) b * (SI / 32), Hk, c.eps, 1.0f / sqrtf((float) SV));
+    }
+    const DevMat & Wo = M(L(il, "ssm_out.weight"));
+    mv_q8(Wo, 0, q8b_.p, Wo.L.K / QK8, t_.as<float>(), Wo.L.N, B, st_);
+}
+
+void Qwen35::layer_attn_b(int il, const int * slots, int B) {
+    const QwenConfig & c = c_;
+    const int E = c.n_embd, hd = c.head_dim, nh = c.n_head, nkv = c.n_head_kv;
+    mvm({{L(il, "attn_q.weight"), qg_.as<float>()}, {L(il, "attn_k.weight"), kk_.as<float>()}, {L(il, "attn_v.weight"), vv_.as<float>()}},
+        xn_.as<float>(), E, B);
+    RopeP rp{powf(c.rope_base, -2.0f / c.rope_dims), c.rope_dims, {c.rope_sections[0], c.rope_sections[1], c.rope_sections[2], c.rope_sections[3]}};
+    if (attn_old_ || nh / nkv > 8) throw std::runtime_error("qwen35: decode_batch needs the split attention kernels");
+    for (int b = 0; b < B; ++b) {   // decode()'s attention for column b on its slot's cache
+        const int s = slots[b], pb = st_np(s), n_kv = pb + 1;
+        uint8_t * K = (uint8_t *) st_kv(s, false)[il].p, * V = (uint8_t *) st_kv(s, true)[il].p;
+        const size_t qo = (size_t) b * nh * hd;
+        k_attn_prep<<<dim3(nh + nkv, 1), hd, (hd + 8) * 4, st_>>>(qg_.as<float>() + (size_t) b * 2 * nh * hd, kk_.as<float>() + (size_t) b * nkv * hd,
+            vv_.as<float>() + (size_t) b * nkv * hd, Vv(L(il, "attn_q_norm.weight")), Vv(L(il, "attn_k_norm.weight")), q_.as<float>() + qo,
+            gate_.as<float>() + qo, K + (size_t) pb * nkv * kv_rb_, V + (size_t) pb * nkv * kv_rb_, nh, nkv, hd, c.eps, rp, pb, pb, pb, pb,
+            kvq8_ ? 1 : 0);
+        const int CH = 32 * (((n_kv + 31) / 32 + 255) / 256), nch = (n_kv + CH - 1) / CH;
+        const dim3 gr(nkv, nch);
+#define G9_AS(G) if (kvq8_) k_attn_split_q8<G><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, K, V, attn_part_.as<float>(), n_kv, nkv, CH, c.attn_scale, nh); \
+                 else k_attn_split<G><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, (const __half *) K, (const __half *) V, attn_part_.as<float>(), n_kv, nkv, CH, c.attn_scale, nh)
+        switch (nh / nkv) {
+            case 1: G9_AS(1); break; case 2: G9_AS(2); break; case 3: G9_AS(3); break; case 4: G9_AS(4); break;
+            case 5: G9_AS(5); break; case 6: G9_AS(6); break; case 7: G9_AS(7); break; default: G9_AS(8); break;
+        }
+#undef G9_AS
+        k_attn_combine<<<nh, 256, 0, st_>>>(attn_part_.as<float>(), gate_.as<float>() + qo, ao_.as<float>() + qo, nch, nh);
+    }
+    mv(L(il, "attn_output.weight"), ao_.as<float>(), (int64_t) nh * hd, t_.as<float>(), B);
 }
 
 void Qwen35::forward_n(const int32_t * toks, int n) {

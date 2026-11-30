@@ -25,7 +25,7 @@ int main(int argc, char ** argv) {
     int n_gen = 128, n_ctx = 4096, mtp_d = 0;
     bool check_n = false;
     std::string mtp_file;
-    int depth = 0, pp = 0;
+    int depth = 0, pp = 0, batch = 0;
     bool kv_q8 = false;
     SamplerParams sp;
     for (int i = 2; i < argc; ++i) {
@@ -43,6 +43,7 @@ int main(int argc, char ** argv) {
         else if (a == "--kv") kv_q8 = next() == "q8_0";            // KV cache type: f16 (default) or q8_0   // bench: start at KV depth N (zero rows), tg at depth
         else if (a == "--mtp-file") mtp_file = next();       // MTP head from another GGUF (files without nextn)            // forward_n / commit vs decode(), logits bit for bit
         else if (a == "--ctx") n_ctx = std::stoi(next());
+        else if (a == "--batch") batch = std::stoi(next());   // test: B prompts in B slots, decode_batch vs each alone (greedy)
         else if (a == "--temp") sp.temp = std::stof(next());
         else if (a == "--top-k") sp.top_k = std::stoi(next());
         else if (a == "--top-p") sp.top_p = std::stof(next());
@@ -62,7 +63,48 @@ int main(int argc, char ** argv) {
     ModelConfig mc = load_config(f);
     if (mc.arch != Arch::QWEN35) { fprintf(stderr, "g9-gen: only qwen35 so far\n"); return 1; }
     QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_q8;
+    if (batch > 0) o.n_slots = batch;
     Qwen35 m(f, mc.qwen, o);
+    if (batch > 0) {   // B prompts (the prompt + " (variant b)"): each decoded alone in slot 0, then all B together
+        if (batch > Qwen35::BMAX) { fprintf(stderr, "g9-gen: --batch 1..%d\n", Qwen35::BMAX); return 1; }
+        const int B = batch, V = m.n_vocab();
+        std::vector<std::vector<int32_t>> P(B), ref(B), got(B);
+        for (int b = 0; b < B; ++b) P[b] = tx.tokenize(b ? prompt + " (variant " + std::to_string(b) + ")" : prompt, true, true);
+        std::vector<int32_t> ids(B); std::vector<float> vals(B);
+        auto argmax = [&](const float * lg, int rows) { m.topk_rows(lg, V, rows, 1, ids.data(), vals.data()); };
+        double t_alone = 0;
+        for (int b = 0; b < B; ++b) {
+            m.use_slot(0); m.reset();
+            argmax(m.prefill(P[b].data(), (int) P[b].size(), false), 1);
+            int32_t y = ids[0];
+            auto a = std::chrono::steady_clock::now();
+            for (int i = 0; i < n_gen; ++i) { ref[b].push_back(y); argmax(m.decode(y), 1); y = ids[0]; }
+            t_alone += std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count();
+        }
+        std::vector<int> sl(B); std::vector<int32_t> y(B);
+        for (int b = 0; b < B; ++b) {
+            sl[b] = b; m.use_slot(b); m.reset();
+            argmax(m.prefill(P[b].data(), (int) P[b].size(), false), 1);
+            y[b] = ids[0];
+        }
+        auto a = std::chrono::steady_clock::now();
+        for (int i = 0; i < n_gen; ++i) {
+            for (int b = 0; b < B; ++b) got[b].push_back(y[b]);
+            argmax(m.decode_batch(sl.data(), y.data(), B), B);
+            for (int b = 0; b < B; ++b) y[b] = ids[b];
+        }
+        const double t_b = std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count();
+        int same = 0;
+        for (int b = 0; b < B; ++b) {
+            int k = 0;
+            while (k < n_gen && ref[b][k] == got[b][k]) ++k;
+            same += k == n_gen;
+            if (k < n_gen) fprintf(stderr, "slot %d: first difference at token %d\n", b, k);
+        }
+        fprintf(stderr, "batch %d: %d tokens a slot; alone %.1f tok/s, batched %.1f tok/s total (%.1f a slot, %.2fx); %d of %d slots token-identical\n",
+                B, n_gen, B * n_gen / t_alone, B * n_gen / t_b, n_gen / t_b, t_alone / t_b, same, B);
+        return same == B ? 0 : 2;
+    }
     if (pp > 0) {
         std::vector<int32_t> rt(pp);
         uint32_t r = 12345;

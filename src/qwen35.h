@@ -19,6 +19,7 @@ struct QwenOptions {
     std::string mtp_path;   // a GGUF holding blk.<n_layer> (nextn), for files without one
     bool kv_q8 = false;     // q8_0 KV cache (272-byte rows; G9_KV=q8_0 also turns it on)
     int prefill_chunk = 1024;  // batched GEMM prefill: tokens a chunk, halved until it fits in memory (0: off; G9_PCHUNK sets it exactly)
+    int n_slots = 1;        // independent sequences, each with its own KV cache, GDN / conv state and MTP h (use_slot)
 };
 
 class Gemm;
@@ -33,7 +34,17 @@ public:
     int n_ctx() const { return o_.n_ctx; }
     int n_past() const { return n_past_; }
 
-    void reset();                                   // empty sequence: zero GDN/conv state, KV length 0
+    void reset();                                   // empty sequence: zero GDN/conv state, KV length 0 (the current slot)
+    // slots (QwenOptions::n_slots): every call below works on the current slot's sequence. Switching is O(1) (the
+    // state buffers swap) and stream-ordered; not between a forward_n and its commit.
+    int n_slots() const { return (int) park_.size(); }
+    int slot() const { return slot_; }
+    void use_slot(int s);
+    // one decode step for B (1..BMAX) different slots: token toks[b] of slot slots[b]. The matvecs run B columns at
+    // once; the GDN and attention steps run per column on that slot's state. Returns device logits, row b for slot
+    // slots[b]. Per column the arithmetic is decode()'s (the multi-column matvecs are bit-identical per column).
+    static constexpr int BMAX = 8;
+    const float * decode_batch(const int * slots, const int32_t * toks, int B);
     // one decode step; token >= 0 looks up the embedding, else embd (n_embd floats, host) is the input row.
     // pos4: M-RoPE (t, h, w, e) position; nullptr = text (all four = n_past). Returns device logits.
     const float * decode(int token, const float * embd = nullptr, const int * pos4 = nullptr);
@@ -81,6 +92,13 @@ private:
     void layer_gdn_pf(int il, int nt);             // prefill: the chunk's tokens, state committed
     void layer_attn(int il, const int pos4[4], int nt, int pbase);
     void layer_ffn(int il, int nt = 1);
+    void layer_gdn_b(int il, const int * slots, int B);                     // decode_batch: per-slot GDN state
+    void layer_attn_b(int il, const int * slots, int B);                    // decode_batch: per-slot KV cache
+    std::vector<DevBuf> & st_kv(int s, bool v) { return s == slot_ ? (v ? kv_v_ : kv_k_) : (v ? park_[s].kv_v : park_[s].kv_k); }
+    std::vector<DevBuf> & st_ssm(int s) { return s == slot_ ? ssm_ : park_[s].ssm; }
+    std::vector<DevBuf> & st_conv(int s) { return s == slot_ ? conv_ : park_[s].conv; }
+    int & st_np(int s) { return s == slot_ ? n_past_ : park_[s].n_past; }
+    int mv_cols_ = NMAX;                   // matvec (not GEMM) up to this many columns (decode_batch: BMAX)
     void mv(const std::string & name, const float * x, int64_t K, float * out, int nt = 1);   // quantise x (if needed) + matvec
     // several matrices on the same x; a prefill chunk runs them as one GEMM (G9_GEMM_NOFUSE=1: separately)
     void mvm(std::initializer_list<std::pair<std::string, float *>> mo, const float * x, int64_t K, int nt);
@@ -127,6 +145,14 @@ private:
     int pm_ = 0;                           // prefill chunk (0: no GEMM prefill)
     int pf_min_ = 26;                      // prefill() below this many tokens: forward_n chunks (G9_PF_MIN)
     std::unique_ptr<Gemm> gemm_;
+    struct SlotState {                     // a parked slot's sequence state (the current slot's lives in the members)
+        std::vector<DevBuf> kv_k, kv_v, ssm, conv;
+        DevBuf hpend, cl;
+        int n_past = 0;
+    };
+    std::vector<SlotState> park_;          // n_slots entries; park_[slot_] is empty while slot_ is current
+    int slot_ = 0;
+    void build_commit_table(const std::vector<DevBuf> & ssm, const std::vector<DevBuf> & conv, DevBuf & cl);
 };
 
 } // namespace g9
