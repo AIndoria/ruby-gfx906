@@ -19,6 +19,10 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
         Item it{&t, is_mat(t), {}, 0, 0};
         if (it.mat) {
             it.L = pick_layout(t.type, t.ne[0], t.ne[1], t.ne[2] * t.ne[3]);
+            // bf16 GDN alpha / beta (the GSQ files): raw rows for the fused k_gdn_head (qwen35.hip), as q8_0 in pick_layout
+            if (t.type == GGML_TYPE_BF16 && t.ne[1] <= 64 && t.ne[2] * t.ne[3] == 1 && !getenv("G9_NO_FUSE") &&
+                (t.name.find("ssm_alpha") != std::string::npos || t.name.find("ssm_beta") != std::string::npos))
+                it.L = row_layout(t.type, t.ne[0], t.ne[1], 1);
             it.bytes = it.L.bytes;
         } else {
             it.bytes = (size_t) t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3] * 4;

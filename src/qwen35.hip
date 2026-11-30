@@ -174,13 +174,14 @@ __global__ void k_gated_norm(const float * __restrict__ x, const float * __restr
 // The whole GDN mixer after the qkv / z matvecs, one block (512 threads) per v head h (replaces the alpha / beta
 // matvecs, conv, l2norm, gates, step, gated norm and the q8 of ssm_out's input: 8 launches -> 1):
 //  1. alpha_h, beta_h: q8_0 rows (ROW layout, 34-byte blocks) . q8_1 xn, vec_dot_q8_0_q8_1 math, fixed-order sums;
+//     BF: bf16 rows (the GSQ files) . fp32 xn, as the f32 matvec of the unfused path;
 //     g = softplus(alpha + dt) * a, b = sigmoid(beta) (k_gdn_gates formulas)
 //  2. conv + silu of the head's q / k (k head hk = h % Hk) and v channels; state ping-pong (read sin, write sout) so
 //     blocks sharing hk never race; q / k state is written by the block with h < Hk
 //  3. l2norm q, k (k_l2norm formula); 4. the step (k_gdn_step math and lane order); 5. rms norm * w * silu(z)
 //     (k_gated_norm), written fp32 and q8_1 (ggml quantize math)
-template <int SV>
-__global__ void __launch_bounds__(512) k_gdn_head(const block_q8_1 * __restrict__ xq, const uint8_t * __restrict__ wa,
+template <int SV, bool BF>
+__global__ void __launch_bounds__(512) k_gdn_head(const block_q8_1 * __restrict__ xq, const float * __restrict__ xf, const uint8_t * __restrict__ wa,
         const uint8_t * __restrict__ wb, int nbE, int64_t rowb, const float * __restrict__ dt, const float * __restrict__ sa,
         const float * __restrict__ qkv, const float * __restrict__ sin, float * __restrict__ sout, const float * __restrict__ cw,
         int KC, int key_dim, float * __restrict__ S, const float * __restrict__ z, const float * __restrict__ nw,
@@ -191,7 +192,13 @@ __global__ void __launch_bounds__(512) k_gdn_head(const block_q8_1 * __restrict_
     {
         const int i = t & 255;
         float p = 0.0f;
-        if (i < nbE) {
+        if constexpr (BF) {
+            const uint8_t * w = (t < 256 ? wa : wb) + (int64_t) h * rowb;
+            for (int j = 2 * i; j < 32 * nbE; j += 512) {
+                const uint32_t u = *(const uint32_t *) (w + 2 * j);
+                p += __uint_as_float(u << 16) * xf[j] + __uint_as_float(u & 0xFFFF0000u) * xf[j + 1];
+            }
+        } else if (i < nbE) {
             const uint8_t * w = (t < 256 ? wa : wb) + (int64_t) h * rowb + (int64_t) i * 34;
             __half_raw hr; hr.x = *(const uint16_t *) w;
             const float d8_0 = __half2float(__half(hr));
@@ -499,11 +506,13 @@ void Qwen35::layer_gdn(int il) {
     mv(L(il, "attn_qkv.weight"), xn_.as<float>(), E, qkv_.as<float>());
     mv(L(il, "attn_gate.weight"), xn_.as<float>(), E, z_.as<float>());
     const DevMat & Wa = w_.mat(L(il, "ssm_alpha.weight")), & Wb = w_.mat(L(il, "ssm_beta.weight"));
-    if (fuse_ && Wa.L.row && Wb.L.row && Wa.L.type == GGML_TYPE_Q8_0 && Wb.L.type == GGML_TYPE_Q8_0 && SV == 128 && c.ssm_conv <= 8) {
+    const bool fq8 = Wa.L.type == GGML_TYPE_Q8_0 && Wb.L.type == GGML_TYPE_Q8_0, fbf = Wa.L.type == GGML_TYPE_BF16 && Wb.L.type == GGML_TYPE_BF16;
+    if (fuse_ && Wa.L.row && Wb.L.row && (fq8 || fbf) && SV == 128 && c.ssm_conv <= 8) {
         const size_t half = (size_t) c.conv_dim() * (c.ssm_conv - 1);
         float * cs = conv_[il].as<float>();
         const int p = n_past_ & 1;
-        k_gdn_head<128><<<H, 512, 0, st_>>>((const block_q8_1 *) q8_.p, Wa.mat(0), Wb.mat(0), E / 32, (int64_t) Wa.L.row_bytes,
+        auto * kern = fbf ? k_gdn_head<128, true> : k_gdn_head<128, false>;
+        kern<<<H, 512, 0, st_>>>((const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0), E / 32, (int64_t) Wa.L.row_bytes,
             w_.vec(L(il, "ssm_dt.bias")), w_.vec(L(il, "ssm_a")), qkv_.as<float>(), cs + p * half, cs + (p ^ 1) * half,
             w_.vec(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), ssm_[il].as<float>(), z_.as<float>(),
             w_.vec(L(il, "ssm_norm.weight")), gn_.as<float>(), (block_q8_1 *) q8b_.p, Hk, c.eps, 1.0f / sqrtf((float) SV));
