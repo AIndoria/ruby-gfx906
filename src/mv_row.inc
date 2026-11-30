@@ -972,13 +972,20 @@ template <class Q> static __device__ __forceinline__ float dotd(const int (&g)[8
 // zeros) and the R x NV partials of a lane are summed over the wave by halving: round O (32, 16, ...) has the lane
 // with bit O set keep the upper half of what it holds and add its partner's copy, so M - 1 shuffles in all instead of
 // 6 x M, then the remaining rounds on one value. Each add is (own partial) + (partner's partial) over the same lane
-// pairs in the same order as the 6-round all-reduce, so the result is bit-identical. NC = 3 keeps the all-reduce
-// (12 values pad to 16: measured slower). kernel-lab g9verify: 1 column 0.98x, 2 columns 1.27x (was 1.34x), 4 columns
-// 1.52x (was 1.70x) the stock 1-column time on the UD shapes. G906_ROW_RS=0: the all-reduce everywhere (A/B).
+// pairs in the same order as the 6-round all-reduce, so the result is bit-identical. A count that is not a power of
+// 2 runs as two reduce-scatters (12 = 8 + 4; padding 12 to 16 measured slower than the all-reduce). kernel-lab
+// g9verify, time over the stock 1-column time on the UD shapes: 1 column 0.98x, 2 columns 1.27x (was 1.34x),
+// 3 columns 1.38x (was 1.45x), 4 columns 1.52x (was 1.70x). G906_ROW_RS=0: the all-reduce everywhere (A/B).
 #ifndef G906_ROW_RS
 #define G906_ROW_RS 1
 #endif
-template <int NC> static constexpr bool row_rs() { return G906_ROW_RS != 0 && NC != 3; }
+#ifndef G906_ROW_RS3
+#define G906_ROW_RS3 1   // 0: NC = 3 keeps the all-reduce (A/B)
+#endif
+#ifndef G906_ROW_RS_SPLIT
+#define G906_ROW_RS_SPLIT 1   // a partial count that is not a power of 2 runs as two reduce-scatters (8 + 4) instead of padding
+#endif
+template <int NC> static constexpr bool row_rs() { return G906_ROW_RS != 0 && (NC != 3 || G906_ROW_RS3 != 0); }
 template <int M, int O> struct rs_red {
     static __device__ __forceinline__ void go(float * v, int lane, int & idx) {
         if constexpr (O > 0) {
@@ -1095,18 +1102,34 @@ __global__ void __launch_bounds__(MAXT) G906_WPE_ATTR mmvq1_kernel(const void * 
         constexpr int N0 = R * NV;
         static_assert(N0 <= 64, "reduce-scatter: at most 64 partials a lane");
         constexpr int P = N0 <= 1 ? 1 : N0 <= 2 ? 2 : N0 <= 4 ? 4 : N0 <= 8 ? 8 : N0 <= 16 ? 16 : N0 <= 32 ? 32 : 64;
-        float v[P];
+        constexpr int P1 = P == N0 ? P : P / 2, N1 = N0 - P1;   // N0 not a power of 2: P1 + the rest, padded
+        constexpr int P2 = N1 <= 1 ? 1 : N1 <= 2 ? 2 : N1 <= 4 ? 4 : N1 <= 8 ? 8 : N1 <= 16 ? 16 : 32;
+        float f[N0];
 #pragma unroll
         for (int r = 0; r < R; ++r) {
 #pragma unroll
-            for (int j = 0; j < NC; ++j) v[r * NV + j] = acc[r][j];
-            if constexpr (GATE) v[r * NV + NC] = accg[r];
+            for (int j = 0; j < NC; ++j) f[r * NV + j] = acc[r][j];
+            if constexpr (GATE) f[r * NV + NC] = accg[r];
         }
+        if constexpr (G906_ROW_RS_SPLIT && N1 > 0) {
+            float v[P1], u[P2];
 #pragma unroll
-        for (int i = N0; i < P; ++i) v[i] = 0.0f;
-        int idx = 0;
-        rs_red<P, 32>::go(v, lane, idx);
-        if (idx < N0 && (lane & (64 / P - 1)) == 0) (&part[wv][0][0])[idx] = v[0];
+            for (int i = 0; i < P1; ++i) v[i] = f[i];
+#pragma unroll
+            for (int i = 0; i < P2; ++i) u[i] = i < N1 ? f[P1 + i] : 0.0f;
+            int idx = 0, idx2 = 0;
+            rs_red<P1, 32>::go(v, lane, idx);
+            rs_red<P2, 32>::go(u, lane, idx2);
+            if ((lane & (64 / P1 - 1)) == 0) (&part[wv][0][0])[idx] = v[0];
+            if (idx2 < N1 && (lane & (64 / P2 - 1)) == 0) (&part[wv][0][0])[P1 + idx2] = u[0];
+        } else {
+            float v[P];
+#pragma unroll
+            for (int i = 0; i < P; ++i) v[i] = i < N0 ? f[i] : 0.0f;
+            int idx = 0;
+            rs_red<P, 32>::go(v, lane, idx);
+            if (idx < N0 && (lane & (64 / P - 1)) == 0) (&part[wv][0][0])[idx] = v[0];
+        }
     } else {
 #pragma unroll
         for (int o = 32; o > 0; o >>= 1)
