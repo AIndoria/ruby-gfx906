@@ -53,7 +53,7 @@ Pre-release. v1.0 is the first public release.
 
 Every measured result goes into [`bench/results.csv`](bench/results.csv), with the commit, the KLD and a same-day
 llama.cpp-gfx906 baseline on the same file. [`bench/chart.py`](bench/chart.py) draws the charts and
-[`bench/latest.md`](bench/latest.md) (the same numbers as a table).
+[`bench/README.md`](bench/README.md) (per-model tables and the full run history).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="bench/charts/decode_mtp-dark.svg">
