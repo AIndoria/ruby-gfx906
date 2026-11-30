@@ -14,12 +14,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "results.csv")
 OUT = os.path.join(HERE, "charts")
 
-METRICS = OrderedDict([("decode_mtp", "Decode with MTP, prose prompt"), ("decode", "Decode"),
+METRICS = OrderedDict([("decode_mtp", "Decode with MTP depth 1, prose prompt"), ("decode", "Decode"),
                        ("pp512", "Prefill, 512-token prompt"),
                        ("pp8192", "Prefill, 8192-token prompt, sustained (2nd run)")])
 # Rows a metric's chart and table use when several kinds exist: notes must contain this tag. A model with no
 # tagged rows for that metric falls back to all of its rows.
-PREFER = {"decode_mtp": "prose", "pp8192": "run 2"}
+# decode_mtp: depth 1, the depth the fork's draft-mtp comparison (n-max 1) runs at
+PREFER = {"decode_mtp": "MTP depth 1 prose", "mtp_verify_ms": "MTP depth 1 prose", "pp8192": "run 2"}
 MODEL_ORDER = ["UD-IQ3_XXS", "GSQ-IQ2_S", "GSQ-IQ3_XXS", "Huihui-Q4_K_M"]
 MODEL_NAMES = {"UD-IQ3_XXS": "Qwen3.8-27B UD-IQ3_XXS", "GSQ-IQ2_S": "Qwen3.8-27B GSQ IQ2_S",
                "GSQ-IQ3_XXS": "Qwen3.8-27B GSQ IQ3_XXS", "Huihui-Q4_K_M": "Qwen3.8-27B Huihui Q4_K_M"}
@@ -49,7 +50,11 @@ def load():
     rows = [r for r in rows if num(r.get("value")) is not None and (num(r.get("ctx")) or 0) == 0]
     tagged = {(r["metric"], r["model"]) for r in rows
               if r["metric"] in PREFER and PREFER[r["metric"]] in (r.get("notes") or "")}
-    # a row without a fork number borrows one measured the same day for the same model and metric
+    def kept(r):
+        tag = PREFER.get(r["metric"])
+        return not (tag and (r["metric"], r["model"]) in tagged and tag not in (r.get("notes") or ""))
+    rows = [r for r in rows if kept(r)]
+    # a row without a fork number borrows one measured the same day for the same model and metric (same kind of row)
     same_day_fork = {}
     for r in rows:
         if num(r.get("fork_value")) is not None:
@@ -57,9 +62,6 @@ def load():
     for r in rows:
         if num(r.get("fork_value")) is None and (r["metric"], r["model"], r["date"]) in same_day_fork:
             r = dict(r, fork_value=same_day_fork[(r["metric"], r["model"], r["date"])])
-        tag = PREFER.get(r["metric"])
-        if tag and (r["metric"], r["model"]) in tagged and tag not in (r.get("notes") or ""):
-            continue
         data[r["metric"]][r["model"]][r["date"]] = (num(r["value"]), num(r.get("fork_value")), r.get("commit", ""),
                                                      num(r.get("kld_mean")))
     return data
@@ -148,7 +150,7 @@ def chart(metric, models, t):
     return "\n".join(o)
 
 
-SHORT = {"decode_mtp": "Decode with MTP (prose)", "decode": "Decode", "pp512": "Prefill, 512 tokens",
+SHORT = {"decode_mtp": "Decode with MTP depth 1 (prose)", "mtp_verify_ms": "MTP depth 1 verify a cycle, ms (lower is better)", "decode": "Decode", "pp512": "Prefill, 512 tokens",
          "pp8192": "Prefill, 8K tokens (sustained)"}
 
 
