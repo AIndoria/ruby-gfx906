@@ -1,5 +1,5 @@
-// Inkling 2 Mini plain decode graph (see inkling.h). First version: correctness against the llama.cpp KLD reference;
-// one launch per op and per expert, the expert ids read back to the host once a layer.
+// Inkling 2 Mini plain decode graph (see inkling.h), checked against the llama.cpp KLD reference. The selected experts
+// run in grouped launches (ids on the device, no host sync); the stream and block states are pool rows (no copies).
 #include "inkling.h"
 #include "device.h"
 #include "mv.h"
@@ -298,21 +298,6 @@ __global__ void __launch_bounds__(256) k_attn(const float * __restrict__ q, cons
     }
 }
 
-__global__ void k_mul_sigmoid(float * __restrict__ x, const float * __restrict__ g, int n) {
-    const int i = blockIdx.x * 256 + threadIdx.x;
-    if (i < n) x[i] *= 1.0f / (1.0f + expf(-g[i]));
-}
-
-__global__ void k_add(const float * __restrict__ a, const float * __restrict__ b, float * __restrict__ y, int n) {
-    const int i = blockIdx.x * 256 + threadIdx.x;
-    if (i < n) y[i] = a[i] + b[i];
-}
-
-__global__ void k_axpy(float * __restrict__ y, const float * __restrict__ x, float a, int n) {
-    const int i = blockIdx.x * 256 + threadIdx.x;
-    if (i < n) y[i] += a * x[i];
-}
-
 // router: s = sigmoid(l); the K largest s + b (ties: lower id); weights s / (sum + 1e-20) * scale.
 // One wave, n <= 256 (4 experts a lane): K rounds of a wave argmax.
 __global__ void k_route(const float * __restrict__ lg, const float * __restrict__ b, int n, int K, float scale, int * __restrict__ ids, float * __restrict__ wts) {
@@ -546,15 +531,14 @@ void Inkling::moe(int blk, const float * x, float * out) {
     q8_src_ = nullptr;   // the q8_1 cache is keyed by pointer: x's buffer is rewritten later (the output norm writes inp_)
 }
 
-// one visit: the stream curp_ in and out (pool rows). blocks / pool are managed by decode().
-static std::vector<const float *> * g_blocks = nullptr;
+// one visit: the stream curp_ in and out (pool rows). blocks_ / the pool are managed by decode().
 
 void Inkling::layer(int vi, const float * const * msgs) {
     const InklingConfig & c = c_;
     Visit & vs = vis_[vi];
     const int b = vs.block, E = c.n_embd, H = c.n_head[b], HK = c.n_head_kv[b], D = c.head_dim, CQ = H * D, CK = HK * D;
     const std::string p = "blk." + std::to_string(b) + ".";
-    std::vector<const float *> & blocks = *g_blocks;
+    std::vector<const float *> & blocks = blocks_;
     q8_src_ = nullptr;   // the input buffers below are rewritten each visit
     const float * inp = curp_;   // inpSA: a pool row, never rewritten this token (it may become a block state)
     // attention inputs
@@ -653,8 +637,8 @@ const float * Inkling::decode(int token) {
     float * h0 = pool_new();
     k_rms<<<1, 256, 0, st_>>>(inp_.as<float>(), V("token_embd_norm.weight"), h0, E, c.eps);
     curp_ = h0;
-    std::vector<const float *> blocks;
-    g_blocks = &blocks;
+    std::vector<const float *> & blocks = blocks_;
+    blocks.clear();
     int vi = 0;
     for (int b = 0; b < c.loop_start; ++b) layer(vi++, nullptr);
     if (c.loop_count > 1 || c.loop_start < c.loop_end) {
@@ -687,7 +671,6 @@ const float * Inkling::decode(int token) {
     mvx(M("output.weight"), 0, inp_.as<float>(), logit_.as<float>());
     k_softcap<<<nb(c.n_vocab), 256, 0, st_>>>(logit_.as<float>(), c.n_vocab, c.softcap);
     ++n_past_;
-    g_blocks = nullptr;
     q8_src_ = nullptr;
     return logit_.as<float>();
 }

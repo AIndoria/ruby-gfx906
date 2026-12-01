@@ -64,6 +64,7 @@ private:
     int pool_n_ = 0, pool_rows_ = 0;
     const float * q8_src_ = nullptr;
     const float * curp_ = nullptr;   // the stream (a pool row)
+    std::vector<const float *> blocks_;   // this token's block states (pool rows), for the depth mixing
     std::vector<float> hrow_;
 };
 

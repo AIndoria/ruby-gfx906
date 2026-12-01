@@ -74,7 +74,9 @@ int main(int argc, char ** argv) {
             fprintf(stderr, "g9-gen: Inkling runs plain decode only (no --mtp, --check-n, --batch, --depth, --pp, --image, --kv)\n");
             return 1;
         }
+        if ((int) toks.size() + n_gen > n_ctx) { fprintf(stderr, "prompt + n exceeds ctx %d\n", n_ctx); return 1; }
         InkOptions io; io.n_ctx = n_ctx;
+        try {
         Inkling m(f, mc.ink, io);
         print_vram_use("g9-gen");
         Sampler smp(sp, m.n_vocab());
@@ -99,6 +101,7 @@ int main(int argc, char ** argv) {
         const double tp = std::chrono::duration<double>(t1 - t0).count(), tg = std::chrono::duration<double>(t2 - t1).count();
         fprintf(stderr, "\n\nprefill %zu tokens %.2f s (%.1f tok/s)   decode %d tokens %.2f s (%.1f tok/s)\n", toks.size(), tp,
                 toks.size() / tp, n, tg, n / tg);
+        } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
         return 0;
     }
     if (mc.arch != Arch::QWEN35) { fprintf(stderr, "g9-gen: unsupported architecture\n"); return 1; }
