@@ -249,3 +249,9 @@ date,commit,model,metric,value,fork_value,kld_mean,ctx,power_w,notes
 2026-12-01,091773c,Huihui-Q4_K_M,decode,34.4,,,0,,(rejected) 4 rows a block for the K 17408 down projections (stock 2); same binary interleaved 4 rounds; stock 34.9 every round; text identical
 2026-12-01,9fd62cc,Inkling-GSQ-IQ3_S,kld,0.005096,,0.005096,0,,plain decode graph; 4 x 512 vs llama.cpp -ub 1 (upstream a866b4a); same top 97.255 %; llama.cpp batched -ub 512 vs the same reference 0.004799 / 96.961 %; gate PASS
 2026-12-01,9fd62cc,Inkling-UD-Q4_K_XL,kld,0.005300,,0.005300,0,,plain decode graph; 4 x 512 vs llama.cpp -ub 1 (upstream a866b4a); same top 96.667 %; llama.cpp batched -ub 512 vs the same reference 0.005460 / 97.059 %; gate PASS
+2026-12-01,3fb32bc,Inkling-GSQ-IQ3_S,decode,48.7,,0.005684,0,190,run 1 of 2; g9-gen 7-token prompt greedy 128; fork cannot load this arch: upstream llama.cpp a866b4a tg128 same session 28.80
+2026-12-01,3fb32bc,Inkling-GSQ-IQ3_S,decode,49.7,,0.005684,0,190,run 2 of 2; upstream llama.cpp a866b4a tg128 same session 28.86; maya-ik2 b14a9d5 83.6 earlier today
+2026-12-01,3fb32bc,Inkling-UD-Q4_K_XL,decode,44.8,,0.005673,0,190,run 1 of 2; g9-gen 7-token prompt greedy 128; fork cannot load this arch: upstream llama.cpp a866b4a tg128 same session 28.09
+2026-12-01,3fb32bc,Inkling-UD-Q4_K_XL,decode,44.9,,0.005673,0,190,run 2 of 2; upstream llama.cpp a866b4a tg128 same session 28.15
+2026-12-01,3fb32bc,Inkling-GSQ-IQ3_S,kld,0.005684,,0.005684,0,,grouped experts build; 4 x 512 vs llama.cpp -ub 1; same top 96.667 %; gate PASS
+2026-12-01,3fb32bc,Inkling-UD-Q4_K_XL,kld,0.005673,,0.005673,0,,grouped experts build; 4 x 512 vs llama.cpp -ub 1; same top 97.157 %; gate PASS
