@@ -42,6 +42,43 @@ __global__ void k_rms(const float * __restrict__ x, const float * __restrict__ w
     for (int i = threadIdx.x; i < n; i += 256) y[i] = w ? x[i] * sc * w[i] : x[i] * sc;
 }
 
+// q8_1 (the layout of ggml's block_q8_1: half2 (d, d * sum q) + 32 int8), the math of mv.hip's k_quantize_q8_1:
+// called by 32 consecutive lanes holding one 32-block, k the element index within the row
+struct Q8B { __half2 ds; int8_t qs[32]; };
+static_assert(sizeof(Q8B) == 36, "q8_1 block");
+__device__ __forceinline__ void q8_store(float xi, Q8B * __restrict__ row, int k) {
+    float amax = fabsf(xi);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+    const float d = amax / 127.0f;
+    const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+    int sum = q;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 32);
+    Q8B * b = row + k / 32;
+    b->qs[k % 32] = q;
+    if (k % 32 == 0) b->ds = make_half2(d, d * sum);   // as mv.hip (round to nearest)
+}
+
+// k_rms for up to 3 rows (blockIdx.y), blocks over n: each block redoes the row's sum of squares (k_rms's order, so
+// the same scale), then writes its slice of y and of y's q8_1 (n % 32 == 0). x and y must not overlap.
+struct RmsRows { const float * x[3]; const float * w[3]; float * y[3]; Q8B * q[3]; };
+__global__ void k_rms_q8(RmsRows r, int n, float eps) {
+    __shared__ float sh[4];
+    const int j = blockIdx.y;
+    const float * x = r.x[j];
+    float s = 0.0f;
+    for (int i = threadIdx.x; i < n; i += 256) s += x[i] * x[i];
+    s = block_sum<256>(s, sh);
+    const float sc = rsqrtf(s / n + eps);
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= n) return;   // whole 32-groups exit together
+    const float * w = r.w[j];
+    const float yi = w ? x[i] * sc * w[i] : x[i] * sc;
+    r.y[j][i] = yi;
+    q8_store(yi, r.q[j], i);
+}
+
 constexpr int MAXS = 16;
 struct Ptrs { const float * p[MAXS]; };
 
@@ -117,6 +154,7 @@ __global__ void k_ctl_down(Ctl t, int n, int R, float eps, float * __restrict__ 
 }
 
 // pass 2, threads over n: gain / forget rows [n][R] (R <= 128)
+template <bool V4>
 __global__ void k_ctl_out(Ctl t, int n, int R, const float * __restrict__ cg) {
     __shared__ float g[128];
     const int c = blockIdx.y;
@@ -126,7 +164,16 @@ __global__ void k_ctl_out(Ctl t, int n, int R, const float * __restrict__ cg) {
     if (i >= n) return;
     const float * gw = t.gain[c] + (int64_t) i * R, * fw = t.fgt[c] + (int64_t) i * R;
     float a = 0.0f, f = 0.0f;
-    for (int r = 0; r < R; ++r) { a += gw[r] * g[r]; f += fw[r] * g[r]; }
+    if (V4) {   // R % 4 == 0 and 16-byte aligned rows: the same order, a quarter of the loads
+        const float4 * g4 = (const float4 *) gw, * f4 = (const float4 *) fw;
+        for (int r = 0; r < R / 4; ++r) {
+            const float4 u = g4[r], v = f4[r];
+            a += u.x * g[4 * r]; a += u.y * g[4 * r + 1]; a += u.z * g[4 * r + 2]; a += u.w * g[4 * r + 3];
+            f += v.x * g[4 * r]; f += v.y * g[4 * r + 1]; f += v.z * g[4 * r + 2]; f += v.w * g[4 * r + 3];
+        }
+    } else {
+        for (int r = 0; r < R; ++r) { a += gw[r] * g[r]; f += fw[r] * g[r]; }
+    }
     const float x = t.x[c][i];
     t.out[c][i] = x - tanhf(f) * x + tanhf(a) * t.m[c][i];
 }
@@ -298,36 +345,24 @@ __global__ void __launch_bounds__(256) k_attn(const float * __restrict__ q, cons
     }
 }
 
-// router: s = sigmoid(l); the K largest s + b (ties: lower id); weights s / (sum + 1e-20) * scale.
-// One wave, n <= 256 (4 experts a lane): K rounds of a wave argmax.
-__global__ void k_route(const float * __restrict__ lg, const float * __restrict__ b, int n, int K, float scale, int * __restrict__ ids, float * __restrict__ wts) {
-    __shared__ float pw[32];
+// router: s = sigmoid(l); the K largest s + b (ties: lower id), in that order; weights s / (sum + 1e-20) * scale.
+// A block of 256 (n <= 256): each expert counts the keys ranked above it.
+__global__ void __launch_bounds__(256) k_route(const float * __restrict__ lg, const float * __restrict__ b, int n, int K, float scale,
+                                               int * __restrict__ ids, float * __restrict__ wts) {
+    __shared__ float ks[256], pw[32];
     __shared__ int pid[32];
-    const int l = threadIdx.x;
-    float key[4], sv[4];
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int e = l + 64 * j;
-        sv[j] = e < n ? 1.0f / (1.0f + expf(-lg[e])) : 0.0f;
-        key[j] = e < n ? sv[j] + (b ? b[e] : 0.0f) : -INFINITY;
-    }
-    for (int k = 0; k < K; ++k) {
-        float bv = key[0]; int bi = l;
-#pragma unroll
-        for (int j = 1; j < 4; ++j) if (key[j] > bv) { bv = key[j]; bi = l + 64 * j; }
-#pragma unroll
-        for (int o = 32; o > 0; o >>= 1) {
-            const float ov = __shfl_xor(bv, o, 64); const int oi = __shfl_xor(bi, o, 64);
-            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-        }
-        if ((bi & 63) == l) {
-            const int j = bi >> 6;
-#pragma unroll
-            for (int jj = 0; jj < 4; ++jj) if (jj == j) { if (l == (bi & 63)) { pid[k] = bi; pw[k] = sv[jj]; } key[jj] = -INFINITY; }
-        }
+    const int e = threadIdx.x;
+    const float sv = e < n ? 1.0f / (1.0f + expf(-lg[e])) : 0.0f;
+    const float key = e < n ? sv + (b ? b[e] : 0.0f) : -INFINITY;
+    ks[e] = key;
+    __syncthreads();
+    if (e < n) {
+        int rank = 0;
+        for (int j = 0; j < n; ++j) { const float kj = ks[j]; rank += kj > key || (kj == key && j < e); }
+        if (rank < K) { pid[rank] = e; pw[rank] = sv; }
     }
     __syncthreads();
-    if (l == 0) {
+    if (e == 0) {
         float sum = 0.0f;
         for (int k = 0; k < K; ++k) sum += pw[k];
         for (int k = 0; k < K; ++k) { ids[k] = pid[k]; wts[k] = pw[k] / (sum + 1e-20f) * scale; }
@@ -335,17 +370,20 @@ __global__ void k_route(const float * __restrict__ lg, const float * __restrict_
 }
 
 // SiTU for slot z = blockIdx.y: h = cg tanh(g / cg) sigmoid(g) * cu tanh(u / cu), g and u (rows [0, F) and [F, 2F)
-// of the slot's gate_up output) times the expert's scale (sc[ids[z]], none: 1)
+// of the slot's gate_up output) times the expert's scale (sc[ids[z]], none: 1), written as q8_1 rows of F (h: fp32 too)
 __global__ void k_situ(const float * __restrict__ gu, int F, const int * __restrict__ ids, const float * __restrict__ sc, float cg, float cu,
-                       float * __restrict__ h) {
+                       float * __restrict__ h, Q8B * __restrict__ hq) {
     const int i = blockIdx.x * 256 + threadIdx.x, z = blockIdx.y;
-    if (i >= F) return;
+    if (i >= F) return;   // F % 32 == 0
     const float s = sc ? sc[ids[z]] : 1.0f;
     const float g = gu[(int64_t) z * 2 * F + i] * s, u = gu[(int64_t) z * 2 * F + F + i] * s;
-    h[(int64_t) z * F + i] = cg * tanhf(g / cg) / (1.0f + expf(-g)) * cu * tanhf(u / cu);
+    const float v = cg * tanhf(g / cg) / (1.0f + expf(-g)) * cu * tanhf(u / cu);
+    if (h) h[(int64_t) z * F + i] = v;
+    q8_store(v, hq + (int64_t) z * (F / 32), i);
 }
 
-// out = sum over the slots, in slot order, of (w[z] * sc[ids[z]]) * dn[z]
+// out = sum over the slots, in slot order, of (w[z] * sc[ids[z]]) * dn[z]. (Fusing the ffn post conv in here
+// changed the results in the last bits, cause not found; kept separate so the arithmetic stays that of k_conv.)
 __global__ void k_moe_sum(const float * __restrict__ dn, int K, int n, const int * __restrict__ ids, const float * __restrict__ w,
                           const float * __restrict__ sc, float * __restrict__ out) {
     const int i = blockIdx.x * 256 + threadIdx.x;
@@ -420,6 +458,7 @@ Inkling::Inkling(const GGUFFile & f, const InklingConfig & c, const InkOptions &
     pool_.alloc((size_t) pool_rows_ * E * 4);
     ares_.alloc((size_t) MAXS * 5 * 4);
     q8_.alloc(q8_bytes(mx) + 64);
+    q8n_.alloc(3 * q8_bytes(E) + 64); ctl3_.alloc((size_t) 3 * E * 4);
     hrow_.resize(E);
     reset();
 }
@@ -459,7 +498,22 @@ void Inkling::control(int nc, const float * const * x, const float * const * msg
         t.down[c] = V(pre[c] + "down.weight"); t.gain[c] = V(pre[c] + "gain.weight"); t.fgt[c] = V(pre[c] + "forget.weight");
     }
     k_ctl_down<<<dim3(R, nc), 256, 0, st_>>>(t, E, R, 1e-6f, cg_.as<float>());
-    k_ctl_out<<<dim3(nb(E), nc), 256, 0, st_>>>(t, E, R, cg_.as<float>());
+    bool v4 = R % 4 == 0;
+    for (int c = 0; c < nc; ++c) v4 = v4 && (uintptr_t) t.gain[c] % 16 == 0 && (uintptr_t) t.fgt[c] % 16 == 0;
+    if (v4) k_ctl_out<true><<<dim3(nb(E), nc), 256, 0, st_>>>(t, E, R, cg_.as<float>());
+    else k_ctl_out<false><<<dim3(nb(E), nc), 256, 0, st_>>>(t, E, R, cg_.as<float>());
+}
+
+void Inkling::mvq(const DevMat & W, const float * x, const void * xq, float * out) {
+    if (!W.quant()) { mv_f32(W, 0, x, W.L.K, out, W.L.N, 1, st_); return; }
+    mv_q8(W, 0, xq, W.L.K / QK8, out, W.L.N, 1, st_);
+}
+
+void Inkling::rms_q8(int nr, const float * const * x, const float * const * w, float * y, void * yq) {
+    const int E = c_.n_embd;
+    RmsRows r{};
+    for (int j = 0; j < nr; ++j) { r.x[j] = x[j]; r.w[j] = w[j]; r.y[j] = y + (size_t) j * E; r.q[j] = (Q8B *) yq + (size_t) j * (E / QK8); }
+    k_rms_q8<<<dim3(nb(E), nr), 256, 0, st_>>>(r, E, c_.eps);
 }
 
 void Inkling::mvx(const DevMat & W, int64_t e, const float * x, float * out) {
@@ -474,7 +528,7 @@ void Inkling::conv(const float * x, const float * w, float * st, int C, const fl
     k_conv<<<nb(C), 256, 0, st_>>>(x, w, st, C, dyn, heads, scale, out, res);
 }
 
-void Inkling::moe(int blk, const float * x, float * out) {
+void Inkling::moe(int blk, const float * x, const void * xq, float * cst, const float * res, float * out) {
     const InklingConfig & c = c_;
     const std::string p = "blk." + std::to_string(blk) + ".";
     const int E = c.n_embd, F = c.expert_ff, K = c.n_expert_used;
@@ -482,13 +536,12 @@ void Inkling::moe(int blk, const float * x, float * out) {
     int * ids = sel_.as<int>();
     float * wts = (float *) (sel_.as<int>() + 32);
     if (c.n_expert > 256 || K > 32) throw std::runtime_error("inkling: router sizes");
-    k_route<<<1, 64, 0, st_>>>(route_.as<float>(), Vf(p + "exp_probs_b.bias"), c.n_expert, K, c.expert_weights_scale, ids, wts);
+    k_route<<<1, 256, 0, st_>>>(route_.as<float>(), Vf(p + "exp_probs_b.bias"), c.n_expert, K, c.expert_weights_scale, ids, wts);
     // the K experts at once, their ids read on the device (no host sync)
     const DevMat & Wgu = M(p + "ffn_gate_up_exps.weight");
     const DevMat & Wdn = M(p + "ffn_down_exps.weight");
     if (!Wgu.quant() || !Wdn.quant()) throw std::runtime_error("inkling: float expert matrices not supported");
-    if (q8_src_ != x) { quantize_q8_1(x, q8_.p, E, 1, st_); q8_src_ = x; }
-    if (!mv_q8_ids(Wgu, ids, K, q8_.p, 0, gu_.as<float>(), 2 * F, st_)) throw std::runtime_error("inkling: no grouped kernel for gate_up");
+    if (!mv_q8_ids(Wgu, ids, K, xq, 0, gu_.as<float>(), 2 * F, st_)) throw std::runtime_error("inkling: no grouped kernel for gate_up");
     static const bool check = getenv("G9_INK_CHECK") != nullptr;   // debug: grouped vs one expert a launch
     if (check && n_past_ == 0) {
         int hid[32];
@@ -497,7 +550,7 @@ void Inkling::moe(int blk, const float * x, float * out) {
         G9_CK(hipMemcpyAsync(hid, ids, (size_t) K * 4, hipMemcpyDeviceToHost, st_));
         G9_CK(hipStreamSynchronize(st_));
         for (int z = 0; z < K; ++z) {
-            mv_q8(Wgu, hid[z], q8_.p, E / QK8, t.as<float>(), 2 * F, 1, st_);
+            mv_q8(Wgu, hid[z], xq, E / QK8, t.as<float>(), 2 * F, 1, st_);
             G9_CK(hipMemcpyAsync(bref.data(), t.p, (size_t) 2 * F * 4, hipMemcpyDeviceToHost, st_));
             G9_CK(hipMemcpyAsync(a.data(), gu_.as<float>() + (size_t) z * 2 * F, (size_t) 2 * F * 4, hipMemcpyDeviceToHost, st_));
             G9_CK(hipStreamSynchronize(st_));
@@ -507,8 +560,8 @@ void Inkling::moe(int blk, const float * x, float * out) {
                     Wgu.L.row ? "row" : "v4", md, mr);
         }
     }
-    k_situ<<<dim3(nb(F), K), 256, 0, st_>>>(gu_.as<float>(), F, ids, Vf(p + "ffn_gate_up_exps.scale"), c.situ_beta, c.situ_linear_beta, hh_.as<float>());
-    quantize_q8_1(hh_.as<float>(), q8h_.p, F, K, st_);
+    k_situ<<<dim3(nb(F), K), 256, 0, st_>>>(gu_.as<float>(), F, ids, Vf(p + "ffn_gate_up_exps.scale"), c.situ_beta, c.situ_linear_beta,
+                                           check ? hh_.as<float>() : nullptr, (Q8B *) q8h_.p);
     if (!mv_q8_ids(Wdn, ids, K, q8h_.p, F / QK8, dn_.as<float>(), E, st_)) throw std::runtime_error("inkling: no grouped kernel for down");
     if (check && n_past_ == 0) {
         int hid[32];
@@ -527,8 +580,8 @@ void Inkling::moe(int blk, const float * x, float * out) {
             fprintf(stderr, "check blk %d slot %d expert %d (%s): down max diff %g (max %g)\n", blk, z, hid[z], ggml_type_name(Wdn.L.type), md, mr);
         }
     }
-    k_moe_sum<<<nb(E), 256, 0, st_>>>(dn_.as<float>(), K, E, ids, wts, Vf(p + "ffn_down_exps.scale"), out);
-    q8_src_ = nullptr;   // the q8_1 cache is keyed by pointer: x's buffer is rewritten later (the output norm writes inp_)
+    k_moe_sum<<<nb(E), 256, 0, st_>>>(dn_.as<float>(), K, E, ids, wts, Vf(p + "ffn_down_exps.scale"), moe_.as<float>());
+    conv(moe_.as<float>(), V(p + "ffn_post_conv.weight"), cst, E, nullptr, 1, out, res);
 }
 
 // one visit: the stream curp_ in and out (pool rows). blocks_ / the pool are managed by decode().
@@ -554,32 +607,30 @@ void Inkling::layer(int vi, const float * const * msgs) {
     if (msgs) {
         // q, k, v controls in one launch pair, into xn (the norms below run in place there)
         const std::string pre[3] = {p + "loop_q_ctrl_", p + "loop_k_ctrl_", p + "loop_v_ctrl_"};
-        float * outs[3] = {xn, xn + E, xn + 2 * E};
+        float * cx = ctl3_.as<float>();   // not xn: the multi-block norms below must not run in place
+        float * outs[3] = {cx, cx + E, cx + 2 * E};
         control(3, in, msgs, pre, outs);
         for (int j = 0; j < 3; ++j) in[j] = outs[j];
     }
-    const float * xq, * xk, * xv;
-    if (vs.swa && msgs) {
-        for (int j = 0; j < 3; ++j) k_rms<<<1, 256, 0, st_>>>(in[j], V(p + "attn_norm.weight"), xn + (size_t) j * E, E, c.eps);
-        xq = xn; xk = xn + E; xv = xn + 2 * E;
-    } else if (vs.swa) {
-        k_rms<<<1, 256, 0, st_>>>(in[0], V(p + "attn_norm.weight"), xn, E, c.eps);
-        xq = xk = xv = xn;
-    } else {
-        k_rms<<<1, 256, 0, st_>>>(in[0], V(p + "attn_q_inp_norm.weight"), xn, E, c.eps);
-        k_rms<<<1, 256, 0, st_>>>(in[1], V(p + "attn_k_inp_norm.weight"), xn + E, E, c.eps);
-        k_rms<<<1, 256, 0, st_>>>(in[2], V(p + "attn_v_inp_norm.weight"), xn + 2 * E, E, c.eps);
-        xq = xn; xk = xn + E; xv = xn + 2 * E;
-    }
+    // the norms, fp32 (for the fp32 projections) and q8_1 (for the quantized ones), one launch
+    const int nr = vs.swa && !msgs ? 1 : 3;
+    const float * nw[3];
+    if (vs.swa) nw[0] = nw[1] = nw[2] = V(p + "attn_norm.weight");
+    else { nw[0] = V(p + "attn_q_inp_norm.weight"); nw[1] = V(p + "attn_k_inp_norm.weight"); nw[2] = V(p + "attn_v_inp_norm.weight"); }
+    rms_q8(nr, in, nw, xn, q8n_.p);
+    const size_t qr = (size_t) (E / QK8) * Q8_BYTES;   // q8_1 bytes a row
+    const float * xq = xn, * xk = nr == 3 ? xn + E : xn, * xv = nr == 3 ? xn + 2 * E : xn;
+    const char * qb = (const char *) q8n_.p;
+    const void * qq = qb, * qk = nr == 3 ? qb + qr : qb, * qv = nr == 3 ? qb + 2 * qr : qb;
     // projections
     float * q = q_.as<float>(), * rr = rr_.as<float>();
     if (c.rel_length > 64 || D != 128) throw std::runtime_error("inkling: k_qr / k_kv sizes");
-    mvx(M(p + "attn_q.weight"), 0, xq, q);
+    mvq(M(p + "attn_q.weight"), xq, qq, q);
     mvd(V(p + "attn_rel.weight"), E, H * c.rel_length, xq, rr);
-    mvx(M(p + "attn_gate.weight"), 0, xq, gate_.as<float>());
+    mvq(M(p + "attn_gate.weight"), xq, qq, gate_.as<float>());
     mvd(V(p + "attn_sink_proj.weight"), E, H, xq, sink_.as<float>());
-    mvx(M(p + "attn_k.weight"), 0, xk, kc_.as<float>());
-    mvx(M(p + "attn_v.weight"), 0, xv, vc_.as<float>());
+    mvq(M(p + "attn_k.weight"), xk, qk, kc_.as<float>());
+    mvq(M(p + "attn_v.weight"), xv, qv, vc_.as<float>());
     const float * dk = nullptr, * dv = nullptr;
     if (!vs.swa) {
         mvd(V(p + "attn_k_conv_proj.weight"), E, c.l_cache * HK, xk, dk_.as<float>()); dk = dk_.as<float>();
@@ -620,10 +671,10 @@ void Inkling::layer(int vi, const float * const * msgs) {
         mi = ctl_.as<float>();
     }
     float * xf = inp_.as<float>();
-    k_rms<<<1, 256, 0, st_>>>(mi, V(p + "ffn_norm.weight"), xf, E, c.eps);
-    moe(b, xf, moe_.as<float>());
+    const float * mis[1] = {mi}, * fw[1] = {V(p + "ffn_norm.weight")};
+    rms_q8(1, mis, fw, xf, q8n_.p);
     float * out = pool_new();
-    conv(moe_.as<float>(), V(p + "ffn_post_conv.weight"), sf, E, nullptr, 1, out, rk);
+    moe(b, xf, q8n_.p, sf, rk, out);   // out = rk + post conv (moe)
     curp_ = out;
 }
 
@@ -666,9 +717,11 @@ const float * Inkling::decode(int token) {
     // output
     std::vector<const float *> st = blocks; st.push_back(curp_);
     attn_res(st, V("output_res_query.weight"), 1, xm_.as<float>());
-    k_rms<<<1, 256, 0, st_>>>(xm_.as<float>(), V("output_norm.weight"), inp_.as<float>(), E, c.eps);
-    q8_src_ = nullptr;
-    mvx(M("output.weight"), 0, inp_.as<float>(), logit_.as<float>());
+    {
+        const float * xs[1] = {xm_.as<float>()}, * ow[1] = {V("output_norm.weight")};
+        rms_q8(1, xs, ow, inp_.as<float>(), q8n_.p);
+    }
+    mvq(M("output.weight"), inp_.as<float>(), q8n_.p, logit_.as<float>());
     k_softcap<<<nb(c.n_vocab), 256, 0, st_>>>(logit_.as<float>(), c.n_vocab, c.softcap);
     ++n_past_;
     q8_src_ = nullptr;

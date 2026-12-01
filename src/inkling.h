@@ -43,9 +43,11 @@ private:
     void attn_res(const std::vector<const float *> & states, const float * q, int nq, float * out);
     void control(int nc, const float * const * x, const float * const * msg, const std::string * pre, float * const * out);   // nc <= 4 at once
     void mvx(const DevMat & W, int64_t e, const float * x, float * out);
+    void mvq(const DevMat & W, const float * x, const void * xq, float * out);   // x's q8_1 given (K = n_embd)
+    void rms_q8(int nr, const float * const * x, const float * const * w, float * y, void * yq);   // nr <= 3 rows of n_embd
     void mvd(const float * W, int K, int N, const float * x, float * out);   // fp32 dense [N][K]
     void conv(const float * x, const float * w, float * st, int C, const float * dyn, int heads, float * out, const float * res);   // out = res + conv
-    void moe(int blk, const float * x, float * out);
+    void moe(int blk, const float * x, const void * xq, float * cst, const float * res, float * out);   // out = res + post conv (moe x)
     const DevMat & M(const std::string & n) const { return w_.mat(n); }
     const float * V(const std::string & n) const { return w_.vec(n); }
     const float * Vf(const std::string & n) const { return w_.find_vec(n); }
@@ -60,7 +62,7 @@ private:
     std::vector<Visit> vis_;
     // scratch (device)
     DevBuf inp_, in3_, xn3_, q_, rr_, gate_, sink_, dk_, dv_, kc_, vc_, tbl_, att_, ao_, xm_;
-    DevBuf logit_, route_, sel_, gu_, hh_, dn_, moe_, cg_, ctl_, msg_, pool_, q8_, ares_, q8h_;
+    DevBuf logit_, route_, sel_, gu_, hh_, dn_, moe_, cg_, ctl_, msg_, pool_, q8_, ares_, q8h_, q8n_, ctl3_;
     int pool_n_ = 0, pool_rows_ = 0;
     const float * q8_src_ = nullptr;
     const float * curp_ = nullptr;   // the stream (a pool row)
