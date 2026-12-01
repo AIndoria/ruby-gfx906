@@ -91,22 +91,44 @@ __global__ void k_ares_out(Ptrs st, int S, const float * __restrict__ part, int 
     }
 }
 
-// cat = [rms(x); rms(m)] (weightless, eps)
-__global__ void k_cat_rms(const float * __restrict__ x, const float * __restrict__ m, float * __restrict__ cat, int n, float eps) {
-    __shared__ float sh[4];
-    const float * a = blockIdx.x ? m : x;
-    float s = 0.0f;
-    for (int i = threadIdx.x; i < n; i += 256) s += a[i] * a[i];
-    s = block_sum<256>(s, sh);
-    const float sc = rsqrtf(s / n + eps);
-    for (int i = threadIdx.x; i < n; i += 256) cat[(int64_t) blockIdx.x * n + i] = a[i] * sc;
+// the loop controls (up to 4 at once, c = blockIdx.y): g = down . [rms(x); rms(m)] (weightless, eps), then
+// out = (1 - tanh(forget . g)) x + tanh(gain . g) m
+struct Ctl { const float * x[4]; const float * m[4]; const float * down[4]; const float * gain[4]; const float * fgt[4]; float * out[4]; };
+
+// pass 1, a block a (rank row, control): each block redoes the two norms (n floats each, from cache)
+__global__ void k_ctl_down(Ctl t, int n, int R, float eps, float * __restrict__ cg) {
+    __shared__ float sh[4][4];
+    const int r = blockIdx.x, c = blockIdx.y;
+    const float * x = t.x[c], * m = t.m[c], * w = t.down[c] + (int64_t) r * 2 * n;
+    float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int i = threadIdx.x; i < n; i += 256) {
+        const float xv = x[i], mv = m[i];
+        a[0] += xv * xv; a[1] += mv * mv; a[2] += w[i] * xv; a[3] += w[n + i] * mv;
+    }
+    const int wv = threadIdx.x >> 6, l = threadIdx.x & 63;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) { a[j] = wave_sum(a[j]); if (l == 0) sh[j][wv] = a[j]; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float s[4];
+        for (int j = 0; j < 4; ++j) s[j] = sh[j][0] + sh[j][1] + sh[j][2] + sh[j][3];
+        cg[c * R + r] = s[2] * rsqrtf(s[0] / n + eps) + s[3] * rsqrtf(s[1] / n + eps);
+    }
 }
 
-// out = (1 - tanh(f)) x + tanh(g) m
-__global__ void k_control(const float * __restrict__ x, const float * __restrict__ m, const float * __restrict__ g,
-                          const float * __restrict__ f, float * __restrict__ out, int n) {
+// pass 2, threads over n: gain / forget rows [n][R] (R <= 128)
+__global__ void k_ctl_out(Ctl t, int n, int R, const float * __restrict__ cg) {
+    __shared__ float g[128];
+    const int c = blockIdx.y;
+    for (int r = threadIdx.x; r < R; r += 256) g[r] = cg[c * R + r];
+    __syncthreads();
     const int i = blockIdx.x * 256 + threadIdx.x;
-    if (i < n) out[i] = x[i] - tanhf(f[i]) * x[i] + tanhf(g[i]) * m[i];
+    if (i >= n) return;
+    const float * gw = t.gain[c] + (int64_t) i * R, * fw = t.fgt[c] + (int64_t) i * R;
+    float a = 0.0f, f = 0.0f;
+    for (int r = 0; r < R; ++r) { a += gw[r] * g[r]; f += fw[r] * g[r]; }
+    const float x = t.x[c][i];
+    t.out[c][i] = x - tanhf(f) * x + tanhf(a) * t.m[c][i];
 }
 
 // y[r] = sum_k W[r][k] x[k], fp32, a wave a row
@@ -344,7 +366,8 @@ Inkling::Inkling(const GGUFFile & f, const InklingConfig & c, const InkOptions &
             const std::string & n = t.name;
             if (n == "output.weight") return true;
             for (const char * s : {".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".attn_output.weight", ".attn_gate.weight",
-                                   ".attn_rel.weight", ".attn_sink_proj.weight", ".attn_k_conv_proj.weight", ".attn_v_conv_proj.weight",
+                                   // attn_rel / attn_sink_proj / attn_{k,v}_conv_proj (BF16, 24-384 rows): fp32 arrays,
+                                   // the block-per-row kernel (the v4 kernel had too few row groups for them)
                                    "_exps.weight"})
                 if (has(n, s)) return true;
             return false;
@@ -371,17 +394,17 @@ Inkling::Inkling(const GGUFFile & f, const InklingConfig & c, const InkOptions &
     }
     const int H = c.n_head[0], CQ = H * D, F = c.expert_ff;
     const size_t mx = (size_t) std::max({CQ, 2 * E, 2 * F, E});
-    for (DevBuf * b : {&cur_, &inp_, &r_, &mres_, &xm_, &moe_, &att_, &ao_, &gate_, &q_, &ctl_, &cgain_, &cfgt_})
+    for (DevBuf * b : {&cur_, &inp_, &r_, &mres_, &xm_, &moe_, &att_, &ao_, &gate_, &q_, &ctl_})
         b->alloc(mx * 4);
     const int KU = c.n_expert_used;   // the expert slots: gate_up out [KU][2F], SiTU [KU][F] (+ q8_1), down out [KU][E]
     if (F % QK8) throw std::runtime_error("inkling: expert_ff % 32");
     hh_.alloc((size_t) KU * F * 4); dn_.alloc((size_t) KU * E * 4); q8h_.alloc(q8_bytes((int64_t) KU * F) + 64);
-    in3_.alloc(3 * mx * 4); xn3_.alloc(3 * mx * 4); msg_.alloc(4 * (size_t) E * 4); cat_.alloc(2 * (size_t) E * 4);
+    in3_.alloc(3 * mx * 4); xn3_.alloc(3 * mx * 4); msg_.alloc(4 * (size_t) E * 4);
     k_.alloc((size_t) CK * 4); v_.alloc((size_t) CK * 4); kc_.alloc((size_t) CK * 4); vc_.alloc((size_t) CK * 4);
     rr_.alloc((size_t) H * c.rel_length * 4); sink_.alloc((size_t) H * 4);
     dk_.alloc((size_t) 4 * HK * 4); dv_.alloc((size_t) 4 * HK * 4);
     tbl_.alloc((size_t) H * std::max(c.rel_extent, c.n_swa) * 4);
-    cg_.alloc((size_t) std::max(c.gate_rank, 1) * 4);
+    cg_.alloc((size_t) 4 * std::max(c.gate_rank, 1) * 4);   // up to 4 controls at once
     gu_.alloc((size_t) KU * 2 * F * 4);
     route_.alloc((size_t) c.n_expert * 4); sel_.alloc(64 * 4);
     logit_.alloc((size_t) c.n_vocab * 4);
@@ -421,13 +444,16 @@ void Inkling::mvd(const float * W, int K, int N, const float * x, float * out) {
     else k_mv_f32<<<(N + 3) / 4, 256, 0, st_>>>(W, x, out, K, N);
 }
 
-void Inkling::control(const float * x, const float * msg, const std::string & pre, float * out) {
+void Inkling::control(int nc, const float * const * x, const float * const * msg, const std::string * pre, float * const * out) {
     const int E = c_.n_embd, R = c_.gate_rank;
-    k_cat_rms<<<2, 256, 0, st_>>>(x, msg, cat_.as<float>(), E, 1e-6f);
-    mvd(V(pre + "down.weight"), 2 * E, R, cat_.as<float>(), cg_.as<float>());
-    mvd(V(pre + "gain.weight"), R, E, cg_.as<float>(), cgain_.as<float>());
-    mvd(V(pre + "forget.weight"), R, E, cg_.as<float>(), cfgt_.as<float>());
-    k_control<<<nb(E), 256, 0, st_>>>(x, msg, cgain_.as<float>(), cfgt_.as<float>(), out, E);
+    if (nc > 4 || R > 128) throw std::runtime_error("inkling: control sizes");
+    Ctl t{};
+    for (int c = 0; c < nc; ++c) {
+        t.x[c] = x[c]; t.m[c] = msg[c]; t.out[c] = out[c];
+        t.down[c] = V(pre[c] + "down.weight"); t.gain[c] = V(pre[c] + "gain.weight"); t.fgt[c] = V(pre[c] + "forget.weight");
+    }
+    k_ctl_down<<<dim3(R, nc), 256, 0, st_>>>(t, E, R, 1e-6f, cg_.as<float>());
+    k_ctl_out<<<dim3(nb(E), nc), 256, 0, st_>>>(t, E, R, cg_.as<float>());
 }
 
 void Inkling::mvx(const DevMat & W, int64_t e, const float * x, float * out) {
@@ -521,10 +547,11 @@ void Inkling::layer(int vi, const float * const * msgs) {
     }
     float * xn = xn3_.as<float>();
     if (msgs) {
-        static const char * mod[3] = {"loop_q_ctrl_", "loop_k_ctrl_", "loop_v_ctrl_"};
-        for (int j = 0; j < 3; ++j) control(in[j], msgs[j], p + mod[j], xn + (size_t) j * E);
-        for (int j = 0; j < 3; ++j) G9_CK(hipMemcpyAsync(in3 + (size_t) j * E, xn + (size_t) j * E, (size_t) E * 4, hipMemcpyDeviceToDevice, st_));
-        for (int j = 0; j < 3; ++j) in[j] = in3 + (size_t) j * E;
+        // q, k, v controls in one launch pair, into xn (the norms below run in place there)
+        const std::string pre[3] = {p + "loop_q_ctrl_", p + "loop_k_ctrl_", p + "loop_v_ctrl_"};
+        float * outs[3] = {xn, xn + E, xn + 2 * E};
+        control(3, in, msgs, pre, outs);
+        for (int j = 0; j < 3; ++j) in[j] = outs[j];
     }
     const float * xq, * xk, * xv;
     if (vs.swa && msgs) {
@@ -542,15 +569,15 @@ void Inkling::layer(int vi, const float * const * msgs) {
     // projections
     float * q = q_.as<float>(), * k = k_.as<float>(), * v = v_.as<float>(), * rr = rr_.as<float>();
     mvx(M(p + "attn_q.weight"), 0, xq, q);
-    mvx(M(p + "attn_rel.weight"), 0, xq, rr);
+    mvd(V(p + "attn_rel.weight"), E, H * c.rel_length, xq, rr);
     mvx(M(p + "attn_gate.weight"), 0, xq, gate_.as<float>());
-    mvx(M(p + "attn_sink_proj.weight"), 0, xq, sink_.as<float>());
+    mvd(V(p + "attn_sink_proj.weight"), E, H, xq, sink_.as<float>());
     mvx(M(p + "attn_k.weight"), 0, xk, kc_.as<float>());
     mvx(M(p + "attn_v.weight"), 0, xv, vc_.as<float>());
     const float * dk = nullptr, * dv = nullptr;
     if (!vs.swa) {
-        mvx(M(p + "attn_k_conv_proj.weight"), 0, xk, dk_.as<float>()); dk = dk_.as<float>();
-        mvx(M(p + "attn_v_conv_proj.weight"), 0, xv, dv_.as<float>()); dv = dv_.as<float>();
+        mvd(V(p + "attn_k_conv_proj.weight"), E, c.l_cache * HK, xk, dk_.as<float>()); dk = dk_.as<float>();
+        mvd(V(p + "attn_v_conv_proj.weight"), E, c.l_cache * HK, xv, dv_.as<float>()); dv = dv_.as<float>();
     }
     float * cs = vs.conv.as<float>();   // [3][k | v | attn | ffn]
     const int CC = 2 * CK + 2 * E;
@@ -589,7 +616,13 @@ void Inkling::layer(int vi, const float * const * msgs) {
     std::vector<const float *> st = blocks; st.push_back(rk);
     float * mi = xm_.as<float>();
     attn_res(st, V(p + "ffn_res_query.weight"), 1, mi);
-    if (msgs) { control(mi, msgs[3], p + "loop_ffn_ctrl_", ctl_.as<float>()); mi = ctl_.as<float>(); }
+    if (msgs) {
+        const std::string pre = p + "loop_ffn_ctrl_";
+        const float * xs[1] = {mi}, * ms[1] = {msgs[3]};
+        float * os[1] = {ctl_.as<float>()};
+        control(1, xs, ms, &pre, os);
+        mi = ctl_.as<float>();
+    }
     float * xf = inp_.as<float>();
     k_rms<<<1, 256, 0, st_>>>(mi, V(p + "ffn_norm.weight"), xf, E, c.eps);
     moe(b, xf, moe_.as<float>());
