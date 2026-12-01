@@ -157,7 +157,7 @@ SHORT = {"image_kld": "Image input KLD vs llama.cpp (lower is better)", "image_d
          "pp8192": "Prefill, 8K tokens (sustained)"}
 
 
-PLAIN = {"decode_mtp": "Decode with MTP", "decode": "Decode", "decode_batch": "Decode, parallel requests (total)", "server_parallel": "Server, requests at once (total)", "pp512": "Prefill, 512 tokens",
+PLAIN = {"decode_q8kv": "Decode, q8_0 KV", "decode_mtp": "Decode with MTP", "decode": "Decode", "decode_batch": "Decode, parallel requests (total)", "server_parallel": "Server, requests at once (total)", "pp512": "Prefill, 512 tokens",
          "pp8192": "Prefill, 8K tokens"}
 
 
@@ -208,7 +208,7 @@ def page(data, rows):
                 o.append(speed_row(SHORT.get(m, m), v, fv, d, c, k, m in LOWER))
         longc = OrderedDict()
         for r in sorted(mrows, key=lambda r: r["date"]):
-            if (num(r.get("ctx")) or 0) > 0:
+            if (num(r.get("ctx")) or 0) > 0 and "(opt-in)" not in (r.get("notes") or ""):   # tables: the default config
                 longc[(r["metric"], int(num(r["ctx"])))] = r
         if longc:
             o += ["", "At long context:", "", head]

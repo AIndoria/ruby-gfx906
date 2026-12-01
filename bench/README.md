@@ -46,13 +46,23 @@ At long context:
 | Decode with MTP at 128K | **22.6** |  |  |  | 2026-11-30 · `2577fe6` |
 | Decode with MTP at 258K | **16.3** |  |  |  | 2026-11-30 · `2577fe6` |
 | Decode at 32K | **28.1** |  |  |  | 2026-11-30 · `2577fe6` |
-| Decode at 128K | **17.3** |  |  |  | 2026-11-30 · `2577fe6` |
-| Decode at 258K | **11.9** |  |  |  | 2026-11-30 · `2577fe6` |
+| Decode at 128K | **20.5** | 13.05 | **1.57×** | 0.00055 | 2026-12-01 · `aa8aac5` |
+| Decode at 258K | **15** | 9.27 | **1.62×** | 0.00055 | 2026-12-01 · `aa8aac5` |
+| Decode, q8_0 KV at 128K | **17.4** | 8.93 | **1.95×** | 0.00053 | 2026-12-01 · `aa8aac5` |
+| Decode, q8_0 KV at 258K | **11.9** | 5.45 | **2.18×** | 0.00053 | 2026-12-01 · `aa8aac5` |
 
-<details><summary>All 85 runs</summary>
+<details><summary>All 93 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-01 | `aa8aac5` | Decode, q8_0 KV | 258K | 20.5 | 5.45 | 0.00054 | G9_ATTN2=2 (opt-in); q8_0 KV; plain tg128 at depth 258048; interleaved with stock; 2 rounds identical |
+| 2026-12-01 | `aa8aac5` | Decode, q8_0 KV | 258K | 11.9 | 5.45 | 0.00053 | stock attention; q8_0 KV; plain tg128 at depth 258048; fork llama-bench -ctk q8_0 -ctv q8_0 -fa 1 -d 258048 |
+| 2026-12-01 | `aa8aac5` | Decode | 258K | 18.8 | 9.27 | 0.0005 | G9_ATTN2=2 (opt-in); f16 KV; plain tg128 at depth 258048; interleaved with stock; 2 rounds identical |
+| 2026-12-01 | `aa8aac5` | Decode | 258K | 15 | 9.27 | 0.00055 | stock attention; f16 KV; plain tg128 at depth 258048 (--ctx 262144); fork llama-bench -fa 1 -d 258048 |
+| 2026-12-01 | `aa8aac5` | Decode, q8_0 KV | 128K | 25.4 | 8.93 | 0.00054 | G9_ATTN2=2 (opt-in); q8_0 KV; plain tg128 at depth 131072; interleaved with stock; 2 rounds identical |
+| 2026-12-01 | `aa8aac5` | Decode, q8_0 KV | 128K | 17.4 | 8.93 | 0.00053 | stock attention; q8_0 KV; plain tg128 at depth 131072; fork llama-bench -ctk q8_0 -ctv q8_0 -fa 1 |
+| 2026-12-01 | `aa8aac5` | Decode | 128K | 24.1 | 13.05 | 0.0005 | G9_ATTN2=2 (opt-in); f16 KV; plain tg128 at depth 131072; interleaved with stock in the same binary; 2 rounds identical |
+| 2026-12-01 | `aa8aac5` | Decode | 128K | 20.5 | 13.05 | 0.00055 | stock attention; f16 KV; plain tg128 at depth 131072 (zero rows); fork llama-bench -fa 1 -d 131072 (real prefill); same night |
 | 2026-12-01 | `6c0fc45` | image_decode | empty | 38.1 | 29.8 | 0.00344 | tok/s after an image prompt (chart.png 506 prompt tokens); 64 tokens greedy; g9-server plain decode vs fork llama-server -np 1 |
 | 2026-12-01 | `6c0fc45` | image_wall_repeat | empty | 3.13 | 2.51 | 0.00344 | repeated image; lower is better; nyt.jpg again after 5 other requests; Ruby: encoder cache hit (12 ms) and a full prefill (its 4 slots were reused); fork: prompt cache hit (316 of 320 tokens) |
 | 2026-12-01 | `6c0fc45` | image_wall_wide | empty | 25.62 | 9.02 | 0.00344 | first request; lower is better; wide.jpg 1280x960 1230 prompt tokens + 64 tokens; Ruby CPU encoder 19.3 s; fork GPU encoder; texts differ at char 37 (Ruby matches the llama.cpp CPU reference) |
