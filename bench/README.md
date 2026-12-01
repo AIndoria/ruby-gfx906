@@ -25,7 +25,6 @@ the mean KL divergence of Ruby's output against a llama.cpp reference (lower is 
 |---|--:|--:|--:|--:|---|
 | Decode with MTP depth 1 (prose) | **47.6** | 34.3 | **1.39×** | 0.00055 | 2026-11-30 · `5c63bb7` |
 | Decode | **38.4** | 29.9 | **1.28×** | 0.00055 | 2026-11-30 · `5c63bb7` |
-| Decode, 4 parallel requests (total) | **74.2** |  |  | 0.00055 | 2026-11-30 · `5c63bb7` |
 | Prefill, 512 tokens | **298.2** | 232 | **1.29×** | 0.00049 | 2026-11-30 · `a24bca4` |
 | Prefill, 8K tokens (sustained) | **254.9** | 191 | **1.33×** |  | 2026-11-30 · `a24bca4` |
 | Decode after an image prompt | **38.1** | 29.8 | **1.28×** | 0.00344 | 2026-12-01 · `6c0fc45` |
@@ -36,7 +35,6 @@ the mean KL divergence of Ruby's output against a llama.cpp reference (lower is 
 | MTP depth 1 verify a cycle, ms (lower is better) | **32.42** |  |  | 0.00055 | 2026-11-30 · `3bb62bf` |
 | pp24 | **61.1** |  |  |  | 2026-11-30 · `ab8ae71` |
 | pp8 | **62.5** |  |  |  | 2026-11-30 · `ab8ae71` |
-| Server, 4 requests at once (total) | **58.3** |  |  | 0.00055 | 2026-12-01 · `cfadc29` |
 
 At long context:
 
@@ -305,7 +303,6 @@ At long context:
 |---|--:|--:|--:|--:|---|
 | Decode with MTP depth 1 (prose) | **43.5** | 34.4 | **1.26×** | 0.0005 | 2026-11-30 · `5c63bb7` |
 | Decode | **34.9** | 30.3 | **1.15×** | 0.0005 | 2026-11-30 · `5c63bb7` |
-| Decode, 4 parallel requests (total) | **61.1** |  |  | 0.0005 | 2026-11-30 · `5c63bb7` |
 | Prefill, 512 tokens | **278.9** | 208.6 | **1.34×** | 0.00047 | 2026-11-30 · `a24bca4` |
 | Prefill, 8K tokens (sustained) | **239** | 203 | **1.18×** |  | 2026-11-30 · `0c9aa0a` |
 | pp8 | **52.6** |  |  |  | 2026-11-30 · `ab8ae71` |

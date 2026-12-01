@@ -83,11 +83,10 @@ Set these with `-e NAME=value` on `docker run`:
 | Variable | Default | What it does |
 |---|---|---|
 | `MODEL` | (required) | GGUF file name in the mounted `/models` folder |
-| `CTX` | 32768, lowered to fit | Context length per slot |
+| `CTX` | 32768, lowered to fit | Context length |
 | `MTP` | 1 | MTP draft depth (0 = off). 1 is fastest for chat, 2 for code. Files without an MTP head turn it off. |
 | `KV` | f16 | `q8_0` halves the KV cache: about twice the context, recommended on 16 GB cards |
 | `MMPROJ` | none | Vision projector GGUF in `/models` (e.g. `mmproj-Qwen3.8-27B-BF16.gguf`) to accept images |
-| `SLOTS` | 1 | Requests served at the same time |
 | `PORT` | 8080 | Port inside the container |
 | `API_KEY` | none | Require `Authorization: Bearer <key>`. Set one if the port is reachable from other machines. |
 | `ALIAS` | file name | Model name shown on `/v1/models` |
@@ -101,6 +100,6 @@ To make it reachable from other machines on your network, publish `-p 8080:8080`
 - **`no /dev/kfd`**: the `--device` flags are missing, or the host has no `amdgpu` driver loaded.
 - **`hipErrorNoBinaryForGpu` or no device found**: the card isn't gfx906, or the `--group-add` flags are missing
   (the container user needs the `video` and `render` groups).
-- **`out of GPU memory` or `does not fit`**: lower `CTX`, set `KV=q8_0`, use fewer `SLOTS`, or a smaller file.
+- **`out of GPU memory` or `does not fit`**: lower `CTX`, set `KV=q8_0`, or use a smaller file.
 - Anything else: open a thread in [Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions) with the
   full log.

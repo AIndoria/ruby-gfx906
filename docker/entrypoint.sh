@@ -1,10 +1,9 @@
 #!/bin/bash
 # Ruby container entrypoint: env vars -> g9-server arguments.
 #   MODEL    GGUF file name in /models (or a full path)                    required
-#   CTX      context per slot; unset = 32768, lowered to what fits the card
+#   CTX      context; unset = 32768, lowered to what fits the card
 #   MTP      MTP draft depth, 0 = off (default 1; files without an MTP head turn it off)
 #   KV       f16 (default) or q8_0
-#   SLOTS    parallel requests (default 1)
 #   PORT     default 8080
 #   API_KEY  require "Authorization: Bearer <key>" (recommended if the port is reachable from other machines)
 #   ALIAS    model name shown on /v1/models (default: the file name)

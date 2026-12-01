@@ -13,7 +13,7 @@
 #     --group-add $(getent group render | cut -d: -f3) --security-opt seccomp=unconfined \
 #     -p 127.0.0.1:8080:8080 -v ~/models:/models -e MODEL=Qwen3.8-27B-UD-IQ3_XXS.gguf ruby
 #
-# Settings are env vars, read by docker/entrypoint.sh: MODEL, CTX, MTP, KV, MMPROJ, SLOTS, PORT, API_KEY, ALIAS, ARGS.
+# Settings are env vars, read by docker/entrypoint.sh: MODEL, CTX, MTP, KV, MMPROJ, PORT, API_KEY, ALIAS, ARGS.
 
 FROM mixa3607/rocm-gfx906:7.14-complete@sha256:2dfc7673bc16a68ad1b3b72d4e9ec9304f335f8a41c037143e58f1541538b3ae
 

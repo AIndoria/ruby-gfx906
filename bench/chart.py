@@ -21,6 +21,8 @@ METRICS = OrderedDict([("decode_mtp", "Decode with MTP depth 1, prose prompt"), 
 # tagged rows for that metric falls back to all of its rows.
 # decode_mtp: depth 1, the depth the fork's draft-mtp comparison (n-max 1) runs at
 PREFER = {"decode_batch": "4 slots", "server_parallel": "4 requests", "decode_mtp": "MTP depth 1 prose", "mtp_verify_ms": "MTP depth 1 prose", "pp8192": "run 2"}
+# Kept in results.csv and the run history, left out of the latest tables (multi-slot isn't a v1.0 feature)
+HIDE = {"decode_batch", "server_parallel"}
 MODEL_ORDER = ["UD-IQ3_XXS", "GSQ-IQ2_S", "GSQ-IQ3_XXS", "Huihui-Q4_K_M", "Inkling-GSQ-IQ3_S", "Inkling-UD-Q4_K_XL"]
 MODEL_NAMES = {"UD-IQ3_XXS": "Qwen3.8-27B UD-IQ3_XXS", "GSQ-IQ2_S": "Qwen3.8-27B GSQ IQ2_S",
                "GSQ-IQ3_XXS": "Qwen3.8-27B GSQ IQ3_XXS", "Huihui-Q4_K_M": "Qwen3.8-27B Huihui Q4_K_M",
@@ -189,7 +191,7 @@ def picture(metric, alt):
 
 
 def page(data, rows):
-    metrics = [m for m in METRICS if m in data] + sorted(m for m in data if m not in METRICS)
+    metrics = [m for m in METRICS if m in data and m not in HIDE] + sorted(m for m in data if m not in METRICS and m not in HIDE)
     models = order({m for d in data.values() for m in d} | {r["model"] for r in rows})
     head = "| | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |\n|---|--:|--:|--:|--:|---|"
     o = ["# Benchmarks", "",

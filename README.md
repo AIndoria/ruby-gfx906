@@ -32,18 +32,18 @@ against a llama.cpp reference before it ships.
 
 ## Status
 
-Pre-release. v1.0 is the first public release.
+Pre-release. v1.0 is the first public release. Qwen3.8-27B (text and images) is done and Inkling 2 Mini is in
+progress; follow along in the [progress thread](https://github.com/G0ldd1/ruby-gfx906/discussions/3).
 
 | | v1.0 scope |
 |---|---|
 | Models | Qwen3.8-27B and its fine-tunes, Inkling 2 Mini (UD-Q4_K_XL), Qwen 4 when it ships |
 | Decoding | MTP speculative decoding (lossless), GPU sampling |
-| Server | OpenAI-compatible, tool calls, thinking, up to 8 parallel slots (best at up to 4) |
+| Server | OpenAI-compatible, streaming, tool calls, thinking |
 | Context | Up to 262K, f16 or q8_0 KV cache |
 | Input | Text and images |
 
-Planned for v1.1: a new multi-column matvec kernel (cheaper MTP verify and parallel slots), better scaling
-to 8 slots, and n-gram drafting.
+Planned for v1.1: a new multi-column matvec kernel (cheaper MTP verify) and n-gram drafting.
 
 ## How it works
 
