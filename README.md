@@ -41,9 +41,10 @@ progress; follow along in the [progress thread](https://github.com/G0ldd1/ruby-g
 | Decoding | MTP speculative decoding (lossless), GPU sampling |
 | Server | OpenAI-compatible, streaming, tool calls, thinking |
 | Context | Up to 262K, f16 or q8_0 KV cache |
-| Input | Text and images |
+| Input | Text and images (v1.0 encodes images on the CPU: a few seconds an image; GPU encoder in v1.1) |
 
-Planned for v1.1: a new multi-column matvec kernel (cheaper MTP verify) and n-gram drafting.
+Planned for v1.1: a new multi-column matvec kernel (cheaper MTP verify), n-gram drafting and the image encoder
+on the GPU.
 
 ## How it works
 
