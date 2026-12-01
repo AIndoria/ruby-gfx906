@@ -77,7 +77,7 @@ private:
     DevBuf taus_;                    // tau of every position (full layers), host-computed once
     DevBuf yg_, rows_;               // prefill MoE: inputs gathered by expert; row -> token, row -> expert, slot -> row
     std::vector<int> hids_, hrow_tok_;
-    int pool_n_ = 0, pool_rows_ = 0;
+    int pool_n_ = 0, pool_rows_ = 0, rows_max_ = 0;
     const float * curp_ = nullptr;   // the stream (pool rows)
     std::vector<const float *> blocks_;   // this chunk's block states (pool rows), for the depth mixing
     std::vector<float> hrow_;

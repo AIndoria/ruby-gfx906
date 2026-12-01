@@ -31,6 +31,11 @@ void mv_f32(const DevMat & W, int64_t mat, const float * x, int64_t x_stride, fl
 // MoE decode: out + z * oz = W[ids[z]] . (y + z * yz q8_1 blocks) for z < nz, one launch; ids on the device (no host
 // sync). v4 quant layouts only: false (nothing run) for ROW or float matrices.
 bool mv_q8_ids(const DevMat & W, const int * ids, int nz, const void * y, int64_t yz, float * out, int64_t oz, hipStream_t s);
+// MoE prefill: n items (expert e, row r0) on the device (int pairs), one launch: out rows r0 .. r0 + nt - 1 (os floats
+// apart) = W[e] . y rows r0 .. (ys q8_1 blocks apart), nt = mv_q8_items_nt(W) columns an item (the same per-column
+// arithmetic as mv_q8). v4 quant layouts only: nt 0 / false (nothing run) for ROW or float matrices.
+int mv_q8_items_nt(const DevMat & W);
+bool mv_q8_items(const DevMat & W, const int * items, int n, const void * y, int64_t ys, float * out, int64_t os, hipStream_t s);
 
 // The layout a matrix is uploaded in: ROW (the fork's kernel, mv_row.inc) or v4. G9_LAYOUT=v4|row overrides; the
 // default per type and shape comes from g9-mvtest side-by-side numbers (the faster one).

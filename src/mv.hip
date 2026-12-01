@@ -470,6 +470,72 @@ __global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(G9_FAS
     mv_fast_body<T, 1, 0>(W0 + (size_t) ids[z] * mat_bytes, y + z * yz, 0, out + z * oz, 0, N, nsb_full, rem, W_tail, rg_bytes, 0);
 }
 
+// MoE prefill: items (expert, first row) of NT rows each, blockIdx.z = the item
+template <ggml_type T, int NT>
+__global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(G9_FASTN_WPE))) k_mv_fastn_items(const uint8_t * __restrict__ W0,
+        size_t mat_bytes, const int2 * __restrict__ items, const block_q8_1 * __restrict__ y, int64_t ys, float * __restrict__ out, int64_t os, int N,
+        int nsb_full, int rem, int W_tail, size_t rg_bytes) {
+    const int2 it = items[blockIdx.z];
+    mv_fast_body<T, NT, 0>(W0 + (size_t) it.x * mat_bytes, y + (int64_t) it.y * ys, ys, out + (int64_t) it.y * os, os, N, nsb_full, rem, W_tail, rg_bytes, 0);
+}
+
+template <ggml_type T, int NT>
+__global__ void __launch_bounds__(512) k_mv_q8_items(const uint8_t * __restrict__ W0, size_t mat_bytes, const int2 * __restrict__ items,
+        const block_q8_1 * __restrict__ y, int64_t ys, float * __restrict__ out, int64_t os, int N, int nsb_full, int rem, int W_tail, size_t rg_bytes) {
+    const int2 it = items[blockIdx.z];
+    mv_q8_body<T, NT>(W0 + (size_t) it.x * mat_bytes, y + (int64_t) it.y * ys, ys, out + (int64_t) it.y * os, os, N, nsb_full, rem, W_tail, rg_bytes, 0);
+}
+
+template <ggml_type T> static int items_nt() {
+    if constexpr (Fast<T>::ok) { if (!g_generic) return 8; }
+    const int m = q8_nt_mask<T>();
+    return m >> 8 & 1 ? 8 : m >> 4 & 1 ? 4 : m >> 2 & 1 ? 2 : 1;
+}
+
+template <ggml_type T>
+static void launch_items(const DevMat & W, const int2 * it, int n, const block_q8_1 * y, int64_t ys, float * out, int64_t os, hipStream_t s) {
+    const V4Layout & L = W.L;
+    const int S = waves_for(L), nt = items_nt<T>();
+    const dim3 grid((unsigned) L.n_rg, 1, (unsigned) n);
+#define G9_IA W.d, L.mat_bytes, it, y, ys, out, os, (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes
+    if constexpr (Fast<T>::ok) {
+        if (!g_generic) { k_mv_fastn_items<T, 8><<<grid, 64 * S, 8 * S * 64 * sizeof(float), s>>>(G9_IA); return; }
+    }
+    if (nt == 8) k_mv_q8_items<T, 8><<<grid, 64 * S, 8 * S * 64 * sizeof(float), s>>>(G9_IA);
+    else if (nt == 4) k_mv_q8_items<T, 4><<<grid, 64 * S, 4 * S * 64 * sizeof(float), s>>>(G9_IA);
+    else if (nt == 2) k_mv_q8_items<T, 2><<<grid, 64 * S, 2 * S * 64 * sizeof(float), s>>>(G9_IA);
+    else k_mv_q8_items<T, 1><<<grid, 64 * S, 1 * S * 64 * sizeof(float), s>>>(G9_IA);
+#undef G9_IA
+}
+
+#define G9_ITEM_TYPES(C) C(GGML_TYPE_Q4_0) C(GGML_TYPE_Q4_1) C(GGML_TYPE_Q5_0) C(GGML_TYPE_Q5_1) C(GGML_TYPE_Q8_0) C(GGML_TYPE_Q1_0) \
+    C(GGML_TYPE_Q2_0) C(GGML_TYPE_MXFP4) C(GGML_TYPE_NVFP4) C(GGML_TYPE_Q2_K) C(GGML_TYPE_Q3_K) C(GGML_TYPE_Q4_K) C(GGML_TYPE_Q5_K) \
+    C(GGML_TYPE_Q6_K) C(GGML_TYPE_IQ2_XXS) C(GGML_TYPE_IQ2_XS) C(GGML_TYPE_IQ2_S) C(GGML_TYPE_IQ3_XXS) C(GGML_TYPE_IQ3_S) C(GGML_TYPE_IQ1_S) \
+    C(GGML_TYPE_IQ1_M) C(GGML_TYPE_IQ4_NL) C(GGML_TYPE_IQ4_XS)
+
+int mv_q8_items_nt(const DevMat & W) {
+    if (W.L.row || !W.quant()) return 0;
+    switch (W.L.type) {
+#define C(T) case T: return items_nt<T>();
+        G9_ITEM_TYPES(C)
+#undef C
+        default: return 0;
+    }
+}
+
+bool mv_q8_items(const DevMat & W, const int * items, int n, const void * y, int64_t ys, float * out, int64_t os, hipStream_t s) {
+    if (W.L.row || !W.quant() || n < 1) return false;
+    const int2 * it = (const int2 *) items;
+    const block_q8_1 * yb = (const block_q8_1 *) y;
+    switch (W.L.type) {
+#define C(T) case T: launch_items<T>(W, it, n, yb, ys, out, os, s); return true;
+        G9_ITEM_TYPES(C)
+#undef C
+        default: return false;
+    }
+}
+#undef G9_ITEM_TYPES
+
 bool mv_q8_ids(const DevMat & W, const int * ids, int nz, const void * y, int64_t yz, float * out, int64_t oz, hipStream_t s) {
     const V4Layout & L = W.L;
     if (L.row || !W.quant() || nz < 1) return false;
