@@ -1,11 +1,14 @@
 // g9-server MODEL.gguf [--host H] [--port P] [--ctx N] [--mtp D] [--mtp-file F] [--alias NAME] [--no-think]
-//                 [--kv q8_0] [--api-key KEY | --api-key-file F]
+//                 [--kv q8_0] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B]
 // Listens on 127.0.0.1 unless --host says otherwise; with an API key every route but /health needs "Authorization: Bearer KEY".
 // OpenAI-compatible HTTP server on ruby: GET /health, GET /v1/models, POST /v1/chat/completions (streaming SSE and
 // not). Chat template, tool calls and the reasoning split come from llama.cpp common/chat (Jinja + its output parser
-// + its streaming diffs), so they behave as in llama-server. One slot: requests run one at a time, later ones wait.
-// The slot keeps its tokens; a request sharing a prefix continues from it, else the longest saved checkpoint of the
-// recurrent state (taken after each prompt) is restored. --mtp D: greedy requests (temperature 0) decode with MTP.
+// + its streaming diffs), so they behave as in llama-server. --slots N (default 1): up to N requests decode at once,
+// each in its own slot with its own KV cache of --ctx tokens (so N x the KV memory), batched in steps of at most
+// --batch-max (default 4) columns; more wait. Throughput is best at up to 4 slots. A slot keeps its tokens; a request
+// sharing a prefix continues from it, else the longest saved checkpoint of the slot's recurrent state (taken after
+// each prompt) is restored. --mtp D: a request running alone decodes with MTP (greedy at temperature 0, sampled MTP
+// above); one that shares the GPU with other slots decodes plainly.
 #include "httplib.h"
 #include <nlohmann/json.hpp>
 #include "chat.h"
@@ -20,6 +23,9 @@
 #include <cctype>
 #include <cstdlib>
 #include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <thread>
 #include <chrono>
 #include <cstdio>
 #include <ctime>
@@ -83,193 +89,400 @@ static int32_t draw(const std::vector<std::pair<int32_t, float>> & d, std::mt199
     return d[0].first;
 }
 
+// One request: the HTTP thread that made it waits here and streams its text; the engine thread fills it in.
+struct Job {
+    std::vector<int32_t> T;
+    GenReq r;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::string text;               // text so far that is safe to show (no half stop string or UTF-8 character)
+    bool fin = false, fresh = false;
+    std::atomic<bool> cancel{false};
+    GenOut out;
+    std::string err;
+};
+
+// The model and its slots. One engine thread owns the GPU and runs a scheduler loop:
+// - a new request takes the idle slot whose tokens share the longest prefix with its prompt (else the least recently
+//   used one), restores that slot's longest checkpoint if the state went past the shared prefix, and prefills the rest
+//   (the other slots wait for that prefill);
+// - every step, the active slots decode together (decode_batch, at most --batch-max columns a call; per column the
+//   arithmetic is decode()'s, so a greedy request gives the same tokens alone or batched);
+// - a request that has run alone since its prompt uses MTP (greedy, or sampled MTP when temperature > 0). Once it
+//   shares a step with another slot it decodes plainly to the end (its MTP state is no longer current). MTP is lossless,
+//   so greedy output is the same either way.
 class Engine {
 public:
-    Engine(const std::string & path, int n_ctx, int mtp_d, const std::string & mtp_file, bool kv_q8) : mtp_d_(mtp_d), n_ctx_(n_ctx) {
+    Engine(const std::string & path, int n_ctx, int mtp_d, const std::string & mtp_file, bool kv_q8, int n_slots, int bmax)
+        : mtp_d_(mtp_d), n_ctx_(n_ctx), bmax_(std::max(1, std::min(bmax, (int) Qwen35::BMAX))) {
         tx = std::make_unique<Text>(path);
         f_.open(path);
         mc_ = load_config(f_);
         if (mc_.arch != Arch::QWEN35) throw std::runtime_error("g9-server: only qwen35 so far");
-        QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_q8;
+        if (n_slots < 1) n_slots = 1;
+        QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_q8; o.n_slots = n_slots;
         m_ = std::make_unique<Qwen35>(f_, mc_.qwen, o);
         if (mtp_d_ > 0 && !m_->has_mtp()) { fprintf(stderr, "g9-server: no MTP head: --mtp off\n"); mtp_d_ = 0; }
-        ck_ = std::make_unique<CheckpointStore>(m_->state_regions(), 4, (size_t) 4 << 30);
+        S_.resize(n_slots);
+        const int nv = std::max(1, 4 / n_slots);   // checkpoints a slot kept in VRAM (~160 MB each); the rest go to host RAM
+        for (int s = 0; s < n_slots; ++s) {        // each slot's state buffers keep their addresses, so a store per slot
+            m_->use_slot(s);
+            S_[s].ck = std::make_unique<CheckpointStore>(m_->state_regions(), nv, ((size_t) 4 << 30) / n_slots);
+        }
+        m_->use_slot(0);
+        th_ = std::thread([this] { loop(); });
+    }
+    ~Engine() {
+        { std::lock_guard<std::mutex> lk(qm_); stop_ = true; }
+        qcv_.notify_all();
+        if (th_.joinable()) th_.join();
     }
     std::unique_ptr<Text> tx;
+    int n_slots() const { return (int) S_.size(); }
 
-    // run one request: on_text(text so far, final) after every token; it returns false to cancel (client gone)
+    // run one request: on_text(text so far, final) as text arrives (in the calling thread); it returns false to cancel
     GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) {
-        std::lock_guard<std::mutex> lk(mu_);
-        GenOut out;
+        if (T.empty()) throw std::runtime_error("empty prompt");
+        if ((int) T.size() + 8 > n_ctx_) throw std::runtime_error("prompt longer than the context (" + std::to_string(n_ctx_) + ")");
+        auto j = std::make_shared<Job>();
+        j->T = T; j->r = r;
+        { std::lock_guard<std::mutex> lk(qm_); q_.push_back(j); }
+        qcv_.notify_one();
+        for (;;) {
+            std::string t;
+            bool fin;
+            {
+                std::unique_lock<std::mutex> lk(j->mu);
+                j->cv.wait(lk, [&] { return j->fresh || j->fin; });
+                t = j->text; fin = j->fin; j->fresh = false;
+            }
+            if (fin) break;
+            if (!j->cancel && !on_text(t, false)) j->cancel = true;
+        }
+        if (!j->err.empty()) throw std::runtime_error(j->err);
+        on_text(j->out.text, true);
+        return j->out;
+    }
+
+private:
+    struct Slot {
+        std::vector<int32_t> cur;                 // the tokens the slot's state holds (its n_past)
+        std::unique_ptr<CheckpointStore> ck;
+        std::shared_ptr<Job> job;                 // the request it runs, or none
+        uint64_t used = 0;                        // last use (least recently used goes first)
+        // the request's decoding state
+        int mode = 0;                             // 0 plain sampling, 1 greedy MTP, 2 sampled MTP
+        bool mtp_live = false;                    // MTP state current: ran alone since the prompt
+        size_t mtp_n = 0;                         // leading tokens of cur whose MTP state (MTP KV, pending h) is current
+        bool done = false;
+        int32_t y = -1;                           // the last token emitted, not yet fed
+        const float * ph = nullptr;               // MTP: the hidden state the next draft starts from
+        std::vector<int32_t> pt;                  // MTP: tokens since ph
+        std::unique_ptr<Sampler> smp;
+        std::mt19937 rng;
+        int max_new = 0;
+        size_t maxstop = 0;
+        clk::time_point t1;
+    };
+
+    void publish(Job & j, const std::string & t, bool fin) {
+        { std::lock_guard<std::mutex> lk(j.mu); if (fin) j.fin = true; else { j.text = t; j.fresh = true; } }
+        j.cv.notify_one();
+    }
+
+    // emit token t for slot S; false: the request is done
+    bool emit(Slot & S, int32_t t) {
+        Job & j = *S.job;
+        GenOut & out = j.out;
+        if (S.done) return false;
+        if (j.cancel) { out.finish = "cancelled"; S.done = true; return false; }
+        if (tx->is_eog(t)) { out.finish = "stop"; S.done = true; return false; }
+        out.text += tx->piece(t);
+        ++out.n_gen;
+        for (auto & s : j.r.stop) {
+            const size_t from = out.text.size() > s.size() + 64 ? out.text.size() - s.size() - 64 : 0;
+            const size_t p = s.empty() ? std::string::npos : out.text.find(s, from);
+            if (p != std::string::npos) { out.text.resize(p); out.finish = "stop"; S.done = true; return false; }
+        }
+        if (out.n_gen >= S.max_new) { out.finish = "length"; S.done = true; }
+        // hold back a possible stop-string start and an unfinished UTF-8 character
+        const size_t safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), S.maxstop ? S.maxstop - 1 : 0)));
+        publish(j, out.text.substr(0, safe), false);
+        return !S.done;
+    }
+
+    void finish(int s) {
+        Slot & S = S_[s];
+        Job & j = *S.job;
+        j.out.t_gen = std::chrono::duration<double>(clk::now() - S.t1).count();
+        const GenOut & o = j.out;
+        fprintf(stderr, "g9-server: slot %d: prompt %d (%d reused), %d generated (%s), %.1f tok/s, %s%s",
+                s, o.n_prompt, o.n_reused, o.n_gen, o.finish.c_str(), o.t_gen > 0 ? o.n_gen / o.t_gen : 0.0,
+                S.mode == 0 ? "plain" : S.mode == 1 ? "greedy" : "sampled", S.mode && !o.cycles ? " (MTP off: shared)" : "");
+        if (o.cycles) fprintf(stderr, ", %d MTP cycles (%.2f drafts accepted a cycle)", o.cycles, (double) o.accepted / o.cycles);
+        if (prof_ && pf_steps_) fprintf(stderr, "; engine since last: %d plain steps (mean width %.2f), decode %.1f ms, pick %.1f ms, emit %.1f ms a step",
+                                        pf_steps_, (double) pf_cols_ / pf_steps_, pf_dec_ / pf_steps_, pf_pick_ / pf_steps_, pf_emit_ / pf_steps_);
+        fprintf(stderr, "\n");
+        pf_steps_ = pf_cols_ = 0; pf_dec_ = pf_pick_ = pf_emit_ = 0;
+        publish(j, "", true);
+        S.job.reset();
+        S.smp.reset();
+        S.used = ++tick_;
+    }
+
+    // the next token from logits row `row` (device) for a slot decoding plainly
+    int32_t pick(Slot & S, const float * row) {
+        Qwen35 & m = *m_;
+        if (S.mode == 1) { int32_t y; float v; m.topk_rows(row, 0, 1, 1, &y, &v); return y; }   // greedy, as the MTP verify
+        const int K = S.smp->topk_needed();
+        int32_t t;
+        if (K) {
+            std::vector<int32_t> ki(K); std::vector<float> kv(K);
+            m.topk_rows(row, 0, 1, K, ki.data(), kv.data());
+            t = S.smp->sample_topk(ki.data(), kv.data(), K);
+        } else {
+            std::vector<float> lg(m.n_vocab());
+            G9_CK(hipMemcpy(lg.data(), row, lg.size() * 4, hipMemcpyDeviceToHost));
+            t = S.smp->sample(lg.data());
+        }
+        S.smp->accept(t);
+        return t;
+    }
+
+    // a request on slot s: prefix reuse / checkpoint, prefill, the first token
+    void start(int s) {
+        Slot & S = S_[s];
+        Job & j = *S.job;
+        GenOut & out = j.out;
+        const std::vector<int32_t> & T = j.T;
         const int N = (int) T.size();
         out.n_prompt = N;
-        if (N == 0) throw std::runtime_error("empty prompt");
-        if (N + 8 > n_ctx_) throw std::runtime_error("prompt longer than the context (" + std::to_string(n_ctx_) + ")");
-        const int max_new = std::min(r.max_tokens, n_ctx_ - N - 8);
+        S.max_new = std::min(j.r.max_tokens, n_ctx_ - N - 8);
+        S.maxstop = 0;
+        for (auto & x : j.r.stop) S.maxstop = std::max(S.maxstop, x.size());
+        S.done = false;
         Qwen35 & m = *m_;
+        m.use_slot(s);
         const hipStream_t st = m.stream();
-        const int E = mc_.qwen.n_embd, NM = Qwen35::NMAX, V = m.n_vocab();
+        const int E = mc_.qwen.n_embd, NM = Qwen35::NMAX;
         auto t0 = clk::now();
         // ---- prefix reuse
         size_t L = 0;
-        while (L < cur_.size() && L < T.size() && cur_[L] == T[L]) ++L;
-        if (L < cur_.size() || L >= (size_t) N) {   // the state went past the shared prefix (or covers all of T): restore
-            std::vector<int32_t> pre(T.begin(), T.begin() + std::min<size_t>(L, N - 1));
-            const size_t rr = ck_->restore_longest(pre, st);
+        while (L < S.cur.size() && L < T.size() && S.cur[L] == T[L]) ++L;
+        // restore a checkpoint when the state went past the shared prefix, covers all of T, is stale after an error, or
+        // (MTP) the slot decoded plainly past mtp_n: its MTP KV has no rows for those tokens, so prefill them again
+        const bool mtp_stale = mtp_d_ > 0 && L > S.mtp_n;
+        if (L < S.cur.size() || L >= (size_t) N || m.n_past() != (int) S.cur.size() || mtp_stale) {
+            std::vector<int32_t> pre(T.begin(), T.begin() + std::min<size_t>(mtp_stale ? std::min(L, S.mtp_n) : L, N - 1));
+            const size_t rr = S.ck->restore_longest(pre, st);
             if (rr == 0) m.reset();
             m.set_n_past((int) rr);
-            cur_.assign(T.begin(), T.begin() + rr);
+            S.cur.assign(T.begin(), T.begin() + rr);
             L = rr;
         }
         out.n_reused = (int) L;
         // ---- prefill T[L..N): forward_n chunks (+ MTP pairs); checkpoint after N - 1 tokens
         int nl = 0;
-        auto feed = [&](int s, int e) {
-            if (m.pchunk() > 0 && e - s > NM && !getenv("G9_PREFILL_N")) { m.prefill(&T[s], e - s, mtp_d_ > 0); return; }   // GEMM prefill
-            while (s < e) {
-                const int n = std::min(NM, e - s);
-                m.forward_n(&T[s], n);
+        auto feed = [&](int a, int e) {
+            if (m.pchunk() > 0 && e - a > NM && !getenv("G9_PREFILL_N")) { m.prefill(&T[a], e - a, mtp_d_ > 0); return; }   // GEMM prefill
+            while (a < e) {
+                const int n = std::min(NM, e - a);
+                m.forward_n(&T[a], n);
                 m.commit(n);
                 if (mtp_d_ > 0) {
                     G9_CK(hipMemcpyAsync(m.hcat(), m.hpend(), E * 4, hipMemcpyDeviceToDevice, st));
                     if (n > 1) G9_CK(hipMemcpyAsync(m.hcat() + E, m.h_n(0), (size_t) (n - 1) * E * 4, hipMemcpyDeviceToDevice, st));
                     G9_CK(hipMemcpyAsync(m.hpend(), m.h_n(n - 1), E * 4, hipMemcpyDeviceToDevice, st));
-                    m.mtp(m.hcat(), &T[s], n, s, false);
+                    m.mtp(m.hcat(), &T[a], n, a, false);
                 }
-                nl = n; s += n;
+                nl = n; a += n;
             }
         };
-        if ((int) L < N - 1) { feed((int) L, N - 1); ck_->save(std::vector<int32_t>(T.begin(), T.end() - 1), st); }
+        if ((int) L < N - 1) { feed((int) L, N - 1); S.ck->save(std::vector<int32_t>(T.begin(), T.end() - 1), st); }
         feed(N - 1, N);
-        cur_ = T;
+        S.cur = T;
+        S.mtp_n = mtp_d_ > 0 ? T.size() : 0;
         const float * row = m.logits_n(nl - 1);
-        auto t1 = clk::now();
-        out.t_prompt = std::chrono::duration<double>(t1 - t0).count();
-        // ---- generation
-        size_t maxstop = 0;
-        for (auto & s : r.stop) maxstop = std::max(maxstop, s.size());
-        bool done = false;
-        auto emit = [&](int32_t t) {   // false: stop
-            if (done) return false;
-            if (tx->is_eog(t)) { out.finish = "stop"; done = true; return false; }
-            out.text += tx->piece(t);
-            ++out.n_gen;
-            for (auto & s : r.stop) {
-                const size_t from = out.text.size() > s.size() + 64 ? out.text.size() - s.size() - 64 : 0;
-                const size_t p = s.empty() ? std::string::npos : out.text.find(s, from);
-                if (p != std::string::npos) { out.text.resize(p); out.finish = "stop"; done = true; return false; }
-            }
-            if (out.n_gen >= max_new) { out.finish = "length"; done = true; }
-            // hold back a possible stop-string start and an unfinished UTF-8 character
-            const size_t safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), maxstop ? maxstop - 1 : 0)));
-            if (!on_text(out.text.substr(0, safe), false)) { out.finish = "cancelled"; done = true; }
-            return !done;
-        };
-        const bool use_mtp = mtp_d_ > 0 && r.sp.temp <= 0.f;
-        const bool use_smtp = mtp_d_ > 0 && r.sp.temp > 0.f && !getenv("G9_NO_SMTP");
-        if (use_smtp) {   // sampled MTP: greedy drafts, accept d with p(d), else draw from p without d
-            std::mt19937 rng(r.sp.seed == 0xFFFFFFFFu ? std::random_device{}() : r.sp.seed);
-            const int K = std::min(64, r.sp.top_k > 0 ? r.sp.top_k : 64), D = mtp_d_;
-            std::vector<int32_t> ki((size_t) (D + 1) * K), d(NM), in(NM);
-            std::vector<float> kv((size_t) (D + 1) * K), vs(NM);
+        S.t1 = clk::now();
+        out.t_prompt = std::chrono::duration<double>(S.t1 - t0).count();
+        // ---- the first token
+        S.mode = mtp_d_ > 0 && j.r.sp.temp <= 0.f ? 1 : mtp_d_ > 0 && !getenv("G9_NO_SMTP") ? 2 : 0;
+        S.smp = std::make_unique<Sampler>(j.r.sp, m.n_vocab());
+        S.mtp_live = S.mode != 0;
+        S.ph = m.hpend();
+        int32_t y;
+        if (S.mode == 2) {
+            S.rng.seed(j.r.sp.seed == 0xFFFFFFFFu ? std::random_device{}() : j.r.sp.seed);
+            const int K = std::min(64, j.r.sp.top_k > 0 ? j.r.sp.top_k : 64);
+            std::vector<int32_t> ki(K); std::vector<float> kv(K);
             m.topk_rows(row, 0, 1, K, ki.data(), kv.data());
-            int32_t y = draw(sample_dist(ki.data(), kv.data(), K, r.sp), rng);
-            const float * ph = m.hpend();
-            std::vector<int32_t> pt{y};
-            if (emit(y)) {
-                while (!done && m.n_past() + D + 1 < n_ctx_) {
-                    const int np = (int) pt.size();
-                    const float * lgd = m.mtp(ph, pt.data(), np, m.n_past() - np + 1, true);
-                    m.topk_rows(lgd, 0, 1, 1, &d[0], &vs[0]);
-                    for (int k = 1; k < D; ++k) {
-                        lgd = m.mtp(m.mtp_h(), &d[k - 1], 1, m.n_past() + k, true);
-                        m.topk_rows(lgd, 0, 1, 1, &d[k], &vs[0]);
-                    }
-                    in[0] = y;
-                    for (int k = 0; k < D; ++k) in[k + 1] = d[k];
-                    m.forward_n(in.data(), D + 1);
-                    m.topk_rows(m.logits_n(0), V, D + 1, K, ki.data(), kv.data());
-                    int a = 0;
-                    int32_t nxt = -1;
-                    for (; a < D; ++a) {
-                        const auto pd = sample_dist(ki.data() + (size_t) a * K, kv.data() + (size_t) a * K, K, r.sp);
-                        float p = 0.f;
-                        for (auto & e : pd) if (e.first == d[a]) p = e.second;
-                        if (std::uniform_real_distribution<float>(0.f, 1.f)(rng) < p) continue;   // accepted
-                        nxt = draw(pd, rng, d[a]);
-                        break;
-                    }
-                    if (nxt < 0) nxt = draw(sample_dist(ki.data() + (size_t) a * K, kv.data() + (size_t) a * K, K, r.sp), rng);
-                    m.commit(a + 1);
-                    cur_.push_back(y);
-                    for (int k = 0; k < a; ++k) cur_.push_back(d[k]);
-                    ++out.cycles; out.accepted += a;
-                    for (int k = 0; k < a; ++k) if (!emit(d[k])) break;
-                    y = nxt;
-                    if (!done) emit(y);
-                    ph = m.h_n(0);
-                    pt.assign(d.begin(), d.begin() + a); pt.push_back(y);
-                }
-            }
-        } else if (use_mtp) {
-            int32_t y; float yv;
-            m.topk_rows(row, 0, 1, 1, &y, &yv);
-            const float * ph = m.hpend();
-            std::vector<int32_t> pt{y}, d(NM), in(NM), ys(NM);
-            std::vector<float> vs(NM);
-            if (emit(y)) {
-                while (!done && m.n_past() + mtp_d_ + 1 < n_ctx_) {
-                    const int np = (int) pt.size();
-                    const float * lgd = m.mtp(ph, pt.data(), np, m.n_past() - np + 1, true);
-                    m.topk_rows(lgd, 0, 1, 1, &d[0], &vs[0]);
-                    for (int k = 1; k < mtp_d_; ++k) {
-                        lgd = m.mtp(m.mtp_h(), &d[k - 1], 1, m.n_past() + k, true);
-                        m.topk_rows(lgd, 0, 1, 1, &d[k], &vs[0]);
-                    }
-                    in[0] = y;
-                    for (int k = 0; k < mtp_d_; ++k) in[k + 1] = d[k];
-                    m.forward_n(in.data(), mtp_d_ + 1);
-                    m.topk_rows(m.logits_n(0), V, mtp_d_ + 1, 1, ys.data(), vs.data());
-                    int a = 0;
-                    while (a < mtp_d_ && d[a] == ys[a]) ++a;
-                    m.commit(a + 1);
-                    cur_.push_back(y);
-                    for (int k = 0; k < a; ++k) cur_.push_back(d[k]);
-                    ++out.cycles; out.accepted += a;
-                    for (int k = 0; k < a; ++k) if (!emit(d[k])) break;
-                    y = ys[a];
-                    if (!done) emit(y);
-                    ph = m.h_n(0);
-                    pt.assign(d.begin(), d.begin() + a); pt.push_back(y);
-                }
-            }
+            y = draw(sample_dist(ki.data(), kv.data(), K, j.r.sp), S.rng);
         } else {
-            Sampler smp(r.sp, V);
-            const int K = smp.topk_needed();
-            std::vector<int32_t> ki(64); std::vector<float> kv(64), lg;
-            while (!done) {
-                int32_t t;
-                if (K) { m.topk_rows(row, 0, 1, K, ki.data(), kv.data()); t = smp.sample_topk(ki.data(), kv.data(), K); }
-                else { lg.resize(V); G9_CK(hipMemcpy(lg.data(), row, (size_t) V * 4, hipMemcpyDeviceToHost)); t = smp.sample(lg.data()); }
-                smp.accept(t);
-                if (!emit(t) || m.n_past() + 1 >= n_ctx_) break;
-                row = m.decode(t);
-                cur_.push_back(t);
-            }
+            y = pick(S, row);
         }
-        out.t_gen = std::chrono::duration<double>(clk::now() - t1).count();
-        on_text(out.text, true);
-        return out;
+        S.pt.assign(1, y);
+        S.y = y;
+        emit(S, y);
     }
 
-private:
+    // one MTP cycle for slot s (greedy: mode 1, sampled: mode 2), the only active slot
+    void mtp_cycle(int s) {
+        Slot & S = S_[s];
+        Job & j = *S.job;
+        GenOut & out = j.out;
+        Qwen35 & m = *m_;
+        m.use_slot(s);
+        const int D = mtp_d_, NM = Qwen35::NMAX, V = m.n_vocab();
+        if (m.n_past() + D + 1 >= n_ctx_) { out.finish = "length"; S.done = true; return; }
+        std::vector<int32_t> d(NM), in(NM), ys(NM);
+        std::vector<float> vs(NM);
+        const int np = (int) S.pt.size();
+        const float * lgd = m.mtp(S.ph, S.pt.data(), np, m.n_past() - np + 1, true);
+        m.topk_rows(lgd, 0, 1, 1, &d[0], &vs[0]);
+        for (int k = 1; k < D; ++k) {
+            lgd = m.mtp(m.mtp_h(), &d[k - 1], 1, m.n_past() + k, true);
+            m.topk_rows(lgd, 0, 1, 1, &d[k], &vs[0]);
+        }
+        in[0] = S.y;
+        for (int k = 0; k < D; ++k) in[k + 1] = d[k];
+        m.forward_n(in.data(), D + 1);
+        int a = 0;
+        int32_t nxt = -1;
+        if (S.mode == 1) {
+            m.topk_rows(m.logits_n(0), V, D + 1, 1, ys.data(), vs.data());
+            while (a < D && d[a] == ys[a]) ++a;
+            nxt = ys[a];
+        } else {   // sampled MTP: accept draft k with p(draft), else draw from p without it
+            const int K = std::min(64, j.r.sp.top_k > 0 ? j.r.sp.top_k : 64);
+            std::vector<int32_t> ki((size_t) (D + 1) * K);
+            std::vector<float> kv((size_t) (D + 1) * K);
+            m.topk_rows(m.logits_n(0), V, D + 1, K, ki.data(), kv.data());
+            for (; a < D; ++a) {
+                const auto pd = sample_dist(ki.data() + (size_t) a * K, kv.data() + (size_t) a * K, K, j.r.sp);
+                float p = 0.f;
+                for (auto & e : pd) if (e.first == d[a]) p = e.second;
+                if (std::uniform_real_distribution<float>(0.f, 1.f)(S.rng) < p) continue;   // accepted
+                nxt = draw(pd, S.rng, d[a]);
+                break;
+            }
+            if (nxt < 0) nxt = draw(sample_dist(ki.data() + (size_t) a * K, kv.data() + (size_t) a * K, K, j.r.sp), S.rng);
+        }
+        m.commit(a + 1);
+        S.cur.push_back(S.y);
+        for (int k = 0; k < a; ++k) S.cur.push_back(d[k]);
+        S.mtp_n = S.cur.size();
+        ++out.cycles; out.accepted += a;
+        for (int k = 0; k < a; ++k) if (!emit(S, d[k])) break;
+        S.y = nxt;
+        if (!S.done) emit(S, nxt);
+        S.ph = m.h_n(0);
+        S.pt.assign(d.begin(), d.begin() + a); S.pt.push_back(nxt);
+    }
+
+    // one plain decode step for the given slots (decode_batch in chunks of at most bmax_)
+    void plain_step(const std::vector<int> & act) {
+        Qwen35 & m = *m_;
+        const int V = m.n_vocab();
+        for (size_t c0 = 0; c0 < act.size(); c0 += bmax_) {
+            const int B = (int) std::min(act.size() - c0, (size_t) bmax_);
+            std::vector<int> sl(act.begin() + c0, act.begin() + c0 + B);
+            std::vector<int32_t> tk(B);
+            for (int b = 0; b < B; ++b) tk[b] = S_[sl[b]].y;
+            const auto c0t = clk::now();
+            const float * rows;
+            if (B == 1) { m.use_slot(sl[0]); rows = m.decode(tk[0]); }
+            else rows = m.decode_batch(sl.data(), tk.data(), B);
+            if (prof_) G9_CK(hipStreamSynchronize(m.stream()));
+            const auto c1t = clk::now();
+            // the next tokens: one top-k over all B rows (one sync), K = the most any slot needs (greedy: 1);
+            // a sampler that needs the full logits picks on its own
+            int K = 1;
+            for (int b = 0; b < B; ++b) { const Slot & S = S_[sl[b]]; if (S.mode != 1) K = std::max(K, S.smp->topk_needed()); }
+            std::vector<int32_t> ki((size_t) B * K);
+            std::vector<float> kv((size_t) B * K);
+            m.topk_rows(rows, V, B, K, ki.data(), kv.data());
+            std::vector<int32_t> nt(B);
+            for (int b = 0; b < B; ++b) {
+                Slot & S = S_[sl[b]];
+                const int k = S.mode == 1 ? 1 : S.smp->topk_needed();
+                if (S.mode == 1) nt[b] = ki[(size_t) b * K];
+                else if (k > 0) { nt[b] = S.smp->sample_topk(&ki[(size_t) b * K], &kv[(size_t) b * K], k); S.smp->accept(nt[b]); }
+                else nt[b] = pick(S, rows + (size_t) b * V);
+            }
+            const auto c2t = clk::now();
+            for (int b = 0; b < B; ++b) {
+                Slot & S = S_[sl[b]];
+                S.cur.push_back(S.y);
+                S.mtp_live = false;
+                S.y = nt[b];
+                if (emit(S, nt[b]) && (int) S.cur.size() + 1 >= n_ctx_) { S.job->out.finish = "length"; S.done = true; }
+            }
+            if (prof_) {
+                const auto c3t = clk::now();
+                auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+                ++pf_steps_; pf_cols_ += B; pf_dec_ += ms(c0t, c1t); pf_pick_ += ms(c1t, c2t); pf_emit_ += ms(c2t, c3t);
+            }
+        }
+    }
+
+    void loop() {
+        for (;;) {
+            // ---- admit waiting requests into idle slots
+            std::vector<int> started;
+            {
+                std::unique_lock<std::mutex> lk(qm_);
+                auto busy = [&] { for (auto & S : S_) if (S.job) return true; return false; };
+                qcv_.wait(lk, [&] { return stop_ || !q_.empty() || busy(); });
+                if (stop_) return;
+                while (!q_.empty()) {
+                    int best = -1; size_t bl = 0;
+                    for (int s = 0; s < (int) S_.size(); ++s) {
+                        if (S_[s].job) continue;
+                        size_t L = 0;
+                        const auto & c = S_[s].cur; const auto & T = q_.front()->T;
+                        while (L < c.size() && L < T.size() && c[L] == T[L]) ++L;
+                        if (best < 0 || L > bl || (L == bl && S_[s].used < S_[best].used)) { best = s; bl = L; }
+                    }
+                    if (best < 0) break;
+                    S_[best].job = q_.front(); q_.pop_front();
+                    started.push_back(best);
+                }
+            }
+            for (int s : started) {
+                try { start(s); }
+                catch (const std::exception & e) { S_[s].job->err = e.what(); S_[s].done = true; S_[s].cur.clear(); S_[s].mtp_n = 0; }
+            }
+            // ---- one step for the active slots
+            std::vector<int> act;
+            for (int s = 0; s < (int) S_.size(); ++s) {
+                if (S_[s].job && S_[s].done) finish(s);
+                else if (S_[s].job) act.push_back(s);
+            }
+            if (act.empty()) continue;
+            try {
+                if (act.size() == 1 && S_[act[0]].mtp_live) mtp_cycle(act[0]);
+                else plain_step(act);
+            } catch (const std::exception & e) {
+                for (int s : act) { S_[s].job->err = e.what(); S_[s].done = true; S_[s].cur.clear(); S_[s].mtp_n = 0; }
+            }
+            for (int s : act) if (S_[s].job && S_[s].done) finish(s);
+        }
+    }
+
     GGUFFile f_;
     ModelConfig mc_;
     std::unique_ptr<Qwen35> m_;
-    std::unique_ptr<CheckpointStore> ck_;
-    std::vector<int32_t> cur_;   // the tokens the slot's state holds (n_past of them)
-    std::mutex mu_;
-    int mtp_d_, n_ctx_;
+    std::vector<Slot> S_;
+    int mtp_d_, n_ctx_, bmax_;
+    uint64_t tick_ = 0;
+    const bool prof_ = getenv("G9_SRV_PROF") != nullptr;   // step profile in the request log (syncs after decode)
+    int pf_steps_ = 0, pf_cols_ = 0;
+    double pf_dec_ = 0, pf_pick_ = 0, pf_emit_ = 0;
+    std::mutex qm_;
+    std::condition_variable qcv_;
+    std::deque<std::shared_ptr<Job>> q_;
+    bool stop_ = false;
+    std::thread th_;
 };
 
 static std::string rand_id(const char * pre) {
@@ -281,11 +494,11 @@ static std::string rand_id(const char * pre) {
 int main(int argc, char ** argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: g9-server MODEL.gguf [--host H] [--port P] [--ctx N] [--mtp D] [--mtp-file F] [--alias NAME] [--no-think]\n"
-                        "                 [--kv q8_0] [--api-key KEY | --api-key-file F]\n");
+                        "                 [--kv q8_0] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B]\n");
         return 1;
     }
     std::string host = "127.0.0.1", alias, mtp_file, api_key;
-    int port = 8080, n_ctx = 32768, mtp_d = 0;
+    int port = 8080, n_ctx = 32768, mtp_d = 0, n_slots = 1, bmax = 4;
     bool think_default = true, kv_q8 = false;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -311,10 +524,12 @@ int main(int argc, char ** argv) {
         else if (a == "--alias") alias = next();
         else if (a == "--no-think") think_default = false;
         else if (a == "--kv") kv_q8 = next() == "q8_0";
+        else if (a == "--slots") n_slots = std::max(1, std::stoi(next()));
+        else if (a == "--batch-max") bmax = std::max(1, std::stoi(next()));
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
     }
     if (alias.empty()) { alias = argv[1]; alias = alias.substr(alias.find_last_of('/') + 1); }
-    Engine eng(argv[1], n_ctx, mtp_d, mtp_file, kv_q8);
+    Engine eng(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax);
     Text & tx = *eng.tx;
 
     httplib::Server svr;
@@ -455,7 +670,7 @@ int main(int argc, char ** argv) {
             return true;
         });
     });
-    fprintf(stderr, "g9-server: %s on http://%s:%d (ctx %d, mtp %d)\n", alias.c_str(), host.c_str(), port, n_ctx, mtp_d);
+    fprintf(stderr, "g9-server: %s on http://%s:%d (ctx %d a slot, %d slots, mtp %d)\n", alias.c_str(), host.c_str(), port, n_ctx, eng.n_slots(), mtp_d);
     if (!svr.listen(host, port)) { fprintf(stderr, "g9-server: cannot listen on %s:%d\n", host.c_str(), port); return 1; }
     return 0;
 }

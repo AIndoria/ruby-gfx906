@@ -38,9 +38,12 @@ Pre-release. v1.0 is the first public release.
 |---|---|
 | Models | Qwen3.8-27B and its fine-tunes, Inkling 2 Mini (UD-Q4_K_XL), Qwen 4 when it ships |
 | Decoding | MTP speculative decoding (lossless), GPU sampling |
-| Server | OpenAI-compatible, tool calls, thinking, up to 8 parallel slots |
+| Server | OpenAI-compatible, tool calls, thinking, up to 8 parallel slots (best at up to 4) |
 | Context | Up to 262K, f16 or q8_0 KV cache |
 | Input | Text and images |
+
+Planned for v1.1: a new multi-column matvec kernel (cheaper MTP verify and parallel slots), better scaling
+to 8 slots, and n-gram drafting.
 
 ## How it works
 
