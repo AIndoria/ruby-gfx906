@@ -41,18 +41,36 @@ At long context:
 | | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
 |---|--:|--:|--:|--:|---|
 | Decode with MTP at 32K | **35.4** |  |  |  | 2026-11-30 · `2577fe6` |
-| Decode with MTP at 128K | **22.6** |  |  |  | 2026-11-30 · `2577fe6` |
-| Decode with MTP at 258K | **16.3** |  |  |  | 2026-11-30 · `2577fe6` |
+| Decode with MTP at 128K | **26.8** |  |  | 0.0005 | 2026-12-01 · `31ee774` |
+| Decode with MTP at 258K | **19.7** |  |  | 0.0005 | 2026-12-01 · `31ee774` |
 | Decode at 32K | **28.1** |  |  |  | 2026-11-30 · `2577fe6` |
-| Decode at 128K | **20.5** | 13.05 | **1.57×** | 0.00055 | 2026-12-01 · `aa8aac5` |
-| Decode at 258K | **15** | 9.27 | **1.62×** | 0.00055 | 2026-12-01 · `aa8aac5` |
-| Decode, q8_0 KV at 128K | **17.4** | 8.93 | **1.95×** | 0.00053 | 2026-12-01 · `aa8aac5` |
-| Decode, q8_0 KV at 258K | **11.9** | 5.45 | **2.18×** | 0.00053 | 2026-12-01 · `aa8aac5` |
+| Decode at 128K | **24.1** | 13.05 | **1.85×** | 0.0005 | 2026-12-01 · `31ee774` |
+| Decode at 258K | **18.8** | 9.27 | **2.03×** | 0.0005 | 2026-12-01 · `31ee774` |
+| Decode, q8_0 KV at 128K | **25.4** | 8.93 | **2.84×** | 0.00054 | 2026-12-01 · `31ee774` |
+| Decode with MTP, q8_0 KV at 128K | **28.4** |  |  | 0.00054 | 2026-12-01 · `31ee774` |
+| Decode, q8_0 KV at 258K | **20.6** | 5.45 | **3.78×** | 0.00054 | 2026-12-01 · `31ee774` |
+| Decode with MTP, q8_0 KV at 258K | **21.8** |  |  | 0.00054 | 2026-12-01 · `31ee774` |
 
-<details><summary>All 95 runs</summary>
+<details><summary>All 111 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-01 | `31ee774` | Decode with MTP, q8_0 KV | 258K | 21.8 |  | 0.00054 | default attention; MTP depth 1 (82.9 % accepted); q8_0 KV; interleaved with G9_ATTN2=0 in the same binary; 2 rounds; text identical; tg128 at zero-row depth |
+| 2026-12-01 | `31ee774` | Decode with MTP, q8_0 KV | 258K | 11.6 |  | 0.00053 | G9_ATTN2=0 old kernels escape hatch (opt-in); MTP depth 1; q8_0 KV; interleaved with G9_ATTN2=0 in the same binary; 2 rounds; text identical; tg128 at zero-row depth |
+| 2026-12-01 | `31ee774` | Decode, q8_0 KV | 258K | 20.6 | 5.45 | 0.00054 | default attention; q8_0 KV; interleaved with G9_ATTN2=0 in the same binary; 2 rounds; text identical; tg128 at zero-row depth; fork llama-bench -ctk q8_0 -ctv q8_0 -d 258048 same day |
+| 2026-12-01 | `31ee774` | Decode, q8_0 KV | 258K | 11.9 | 5.45 | 0.00053 | G9_ATTN2=0 old kernels escape hatch (opt-in); q8_0 KV; interleaved with G9_ATTN2=0 in the same binary; 2 rounds; text identical; tg128 at zero-row depth |
+| 2026-12-01 | `31ee774` | Decode with MTP | 258K | 19.7 |  | 0.0005 | default attention; MTP depth 1 (82.9 % accepted); f16 KV; interleaved with G9_ATTN2=0 in the same binary; 2 rounds; text identical; tg128 at zero-row depth |
+| 2026-12-01 | `31ee774` | Decode with MTP | 258K | 16.7 |  | 0.00055 | G9_ATTN2=0 old kernels escape hatch (opt-in); MTP depth 1; f16 KV; interleaved with G9_ATTN2=0 in the same binary; 2 rounds; text identical; tg128 at zero-row depth |
+| 2026-12-01 | `31ee774` | Decode | 258K | 18.8 | 9.27 | 0.0005 | default attention (k_attn_split2); f16 KV; interleaved with G9_ATTN2=0 in the same binary; 2 rounds; text identical; tg128 at zero-row depth; fork llama-bench -fa 1 -d 258048 same day |
+| 2026-12-01 | `31ee774` | Decode | 258K | 15 | 9.27 | 0.00055 | G9_ATTN2=0 old kernels escape hatch (opt-in); f16 KV; interleaved with G9_ATTN2=0 in the same binary; 2 rounds; text identical; tg128 at zero-row depth; 15.0 and 15.1 |
+| 2026-12-01 | `31ee774` | Decode with MTP, q8_0 KV | 128K | 28.4 |  | 0.00054 | default attention; MTP depth 1 (84.3 % accepted); q8_0 KV; interleaved with G9_ATTN2=0 in the same binary; 2 rounds; text identical; tg128 at zero-row depth |
+| 2026-12-01 | `31ee774` | Decode with MTP, q8_0 KV | 128K | 17.7 |  | 0.00053 | G9_ATTN2=0 old kernels escape hatch (opt-in); MTP depth 1; q8_0 KV; interleaved with G9_ATTN2=0 in the same binary; 2 rounds; text identical; tg128 at zero-row depth |
+| 2026-12-01 | `31ee774` | Decode, q8_0 KV | 128K | 25.4 | 8.93 | 0.00054 | default attention; q8_0 KV; interleaved with G9_ATTN2=0 in the same binary; 2 rounds; text identical; tg128 at zero-row depth; 25.4 and 25.5; fork llama-bench -ctk q8_0 -ctv q8_0 same day |
+| 2026-12-01 | `31ee774` | Decode, q8_0 KV | 128K | 17.5 | 8.93 | 0.00053 | G9_ATTN2=0 old kernels escape hatch (opt-in); q8_0 KV; interleaved with G9_ATTN2=0 in the same binary; 2 rounds; text identical; tg128 at zero-row depth |
+| 2026-12-01 | `31ee774` | Decode with MTP | 128K | 26.8 |  | 0.0005 | default attention; MTP depth 1 (84.3 % accepted); f16 KV; interleaved with G9_ATTN2=0 in the same binary; 2 rounds; text identical; tg128 at zero-row depth |
+| 2026-12-01 | `31ee774` | Decode with MTP | 128K | 23.8 |  | 0.00055 | G9_ATTN2=0 old kernels escape hatch (opt-in); MTP depth 1; f16 KV; interleaved with G9_ATTN2=0 in the same binary; 2 rounds; text identical; tg128 at zero-row depth |
+| 2026-12-01 | `31ee774` | Decode | 128K | 24.1 | 13.05 | 0.0005 | default attention (k_attn_split2); f16 KV; interleaved with G9_ATTN2=0 in the same binary; 2 rounds; text identical; tg128 at zero-row depth; fork llama-bench -fa 1 -d 131072 same day |
+| 2026-12-01 | `31ee774` | Decode | 128K | 20.6 | 13.05 | 0.00055 | G9_ATTN2=0 old kernels escape hatch (opt-in); f16 KV; interleaved with G9_ATTN2=0 in the same binary; 2 rounds; text identical; tg128 at zero-row depth |
 | 2026-12-01 | `091773c` | Decode | empty | 37.8 |  |  | (rejected) lab g9row1 winner: 4 rows a block for the K 17408 down projections (stock 2); same binary interleaved 4 rounds; stock 38.5 every round; text identical |
 | 2026-12-01 | `091773c` | Decode | empty | 38.2 |  |  | (rejected) lab g9row1 winner: 3 rows a block for the K 17408 down projections (stock 2); same binary interleaved 4 rounds; stock 38.5 every round; text identical |
 | 2026-12-01 | `aa8aac5` | Decode, q8_0 KV | 258K | 20.5 | 5.45 | 0.00054 | G9_ATTN2=2 (opt-in); q8_0 KV; plain tg128 at depth 258048; interleaved with stock; 2 rounds identical |

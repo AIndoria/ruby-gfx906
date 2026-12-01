@@ -161,7 +161,7 @@ SHORT = {"image_kld": "Image input KLD vs llama.cpp (lower is better)", "image_d
          "pp8192": "Prefill, 8K tokens (sustained)"}
 
 
-PLAIN = {"decode_q8kv": "Decode, q8_0 KV", "decode_mtp": "Decode with MTP", "decode": "Decode", "decode_batch": "Decode, parallel requests (total)", "server_parallel": "Server, requests at once (total)", "pp512": "Prefill, 512 tokens",
+PLAIN = {"decode_q8kv": "Decode, q8_0 KV", "decode_mtp": "Decode with MTP", "decode_mtp_q8kv": "Decode with MTP, q8_0 KV", "decode": "Decode", "decode_batch": "Decode, parallel requests (total)", "server_parallel": "Server, requests at once (total)", "pp512": "Prefill, 512 tokens",
          "pp8192": "Prefill, 8K tokens"}
 
 
