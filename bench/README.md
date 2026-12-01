@@ -41,20 +41,36 @@ At long context:
 | | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
 |---|--:|--:|--:|--:|---|
 | Decode with MTP at 32K | **35.4** |  |  |  | 2026-11-30 · `2577fe6` |
-| Decode with MTP at 128K | **26.8** |  |  | 0.0005 | 2026-12-01 · `31ee774` |
+| Decode with MTP at 128K | **27.5** |  |  | 0.0005 | 2026-12-01 · `52330b5` |
 | Decode with MTP at 258K | **19.7** |  |  | 0.0005 | 2026-12-01 · `31ee774` |
-| Decode at 32K | **28.1** |  |  |  | 2026-11-30 · `2577fe6` |
-| Decode at 128K | **24.1** | 13.05 | **1.85×** | 0.0005 | 2026-12-01 · `31ee774` |
-| Decode at 258K | **18.8** | 9.27 | **2.03×** | 0.0005 | 2026-12-01 · `31ee774` |
-| Decode, q8_0 KV at 128K | **25.4** | 8.93 | **2.84×** | 0.00054 | 2026-12-01 · `31ee774` |
+| Decode at 32K | **32.9** |  |  | 0.0005 | 2026-12-01 · `52330b5` |
+| Decode at 128K | **24.9** |  |  | 0.0005 | 2026-12-01 · `52330b5` |
+| Decode at 258K | **19.4** |  |  | 0.0005 | 2026-12-01 · `52330b5` |
+| Decode, q8_0 KV at 32K | **33.3** |  |  | 0.00054 | 2026-12-01 · `52330b5` |
+| Decode, q8_0 KV at 128K | **26.3** |  |  | 0.00054 | 2026-12-01 · `52330b5` |
 | Decode with MTP, q8_0 KV at 128K | **28.4** |  |  | 0.00054 | 2026-12-01 · `31ee774` |
-| Decode, q8_0 KV at 258K | **20.6** | 5.45 | **3.78×** | 0.00054 | 2026-12-01 · `31ee774` |
+| Decode, q8_0 KV at 258K | **21.2** |  |  | 0.00054 | 2026-12-01 · `52330b5` |
 | Decode with MTP, q8_0 KV at 258K | **21.8** |  |  | 0.00054 | 2026-12-01 · `31ee774` |
 
-<details><summary>All 111 runs</summary>
+<details><summary>All 126 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-01 | `31ee774` | Decode with MTP, q8_0 KV | 258K | 20.5 |  |  | G9_ATTNQ_Q8=1 batched verify (opt-in); MTP depth 1; q8_0 KV; 2 rounds; per-token verify 21.8; same text |
+| 2026-12-01 | `31ee774` | Decode with MTP, q8_0 KV | 128K | 27.6 |  |  | G9_ATTNQ_Q8=1 batched verify (opt-in); MTP depth 1; q8_0 KV; 2 rounds; per-token verify 28.4 and 28.5; same text |
+| 2026-12-01 | `31ee774` | Decode, q8_0 KV | 258K | 16.4 |  |  | G9_ATTN_NCH=1024; q8_0 KV; 31ee774; G9_ATTN_NCH sweep at 258048 tg64; 2 rounds; before the combine rework (opt-in) |
+| 2026-12-01 | `31ee774` | Decode, q8_0 KV | 258K | 19.1 |  |  | G9_ATTN_NCH=512; q8_0 KV; 31ee774; G9_ATTN_NCH sweep at 258048 tg64; 2 rounds; before the combine rework (opt-in) |
+| 2026-12-01 | `31ee774` | Decode, q8_0 KV | 258K | 20.8 |  |  | G9_ATTN_NCH=128; q8_0 KV; 31ee774; G9_ATTN_NCH sweep at 258048 tg64; 2 rounds; before the combine rework (opt-in); 256 gave 20.6 |
+| 2026-12-01 | `31ee774` | Decode | 258K | 15.4 |  |  | G9_ATTN_NCH=1024; f16 KV; 31ee774; G9_ATTN_NCH sweep at 258048 tg64; 2 rounds; before the combine rework (opt-in); 15.4 and 15.3 |
+| 2026-12-01 | `31ee774` | Decode | 258K | 17.6 |  |  | G9_ATTN_NCH=512; f16 KV; 31ee774; G9_ATTN_NCH sweep at 258048 tg64; 2 rounds; before the combine rework (opt-in) |
+| 2026-12-01 | `31ee774` | Decode | 258K | 19 |  |  | G9_ATTN_NCH=128; f16 KV; 31ee774; G9_ATTN_NCH sweep at 258048 tg64; 2 rounds; before the combine rework (opt-in); 256 gave 18.9 |
+| 2026-12-01 | `52330b5` | Decode, q8_0 KV | 258K | 21.2 |  | 0.00054 | combine rework; q8_0 KV; interleaved with the previous binary (31ee774); 2 rounds; tg128 at zero-row depth; previous 20.6 |
+| 2026-12-01 | `52330b5` | Decode | 258K | 19.4 |  | 0.0005 | combine rework; f16 KV; interleaved with the previous binary (31ee774); 2 rounds; tg128 at zero-row depth; 19.4 and 19.3; previous 18.8 |
+| 2026-12-01 | `52330b5` | Decode with MTP | 128K | 27.5 |  | 0.0005 | combine rework; MTP depth 1; f16 KV; interleaved with the previous binary (31ee774); 2 rounds; tg128 at zero-row depth; previous 26.8 |
+| 2026-12-01 | `52330b5` | Decode, q8_0 KV | 128K | 26.3 |  | 0.00054 | combine rework; q8_0 KV; interleaved with the previous binary (31ee774); 2 rounds; tg128 at zero-row depth; previous 25.5 |
+| 2026-12-01 | `52330b5` | Decode | 128K | 24.9 |  | 0.0005 | combine rework; f16 KV; interleaved with the previous binary (31ee774); 2 rounds; tg128 at zero-row depth; previous 24.1 |
+| 2026-12-01 | `52330b5` | Decode, q8_0 KV | 32K | 33.3 |  | 0.00054 | combine rework; q8_0 KV; interleaved with the previous binary (31ee774); 2 rounds; tg128 at zero-row depth; previous 32.1 and 32.2 |
+| 2026-12-01 | `52330b5` | Decode | 32K | 32.9 |  | 0.0005 | combine rework; f16 KV; interleaved with the previous binary (31ee774); 2 rounds; tg128 at zero-row depth; previous 31.7 |
 | 2026-12-01 | `31ee774` | Decode with MTP, q8_0 KV | 258K | 21.8 |  | 0.00054 | default attention; MTP depth 1 (82.9 % accepted); q8_0 KV; interleaved with G9_ATTN2=0 in the same binary; 2 rounds; text identical; tg128 at zero-row depth |
 | 2026-12-01 | `31ee774` | Decode with MTP, q8_0 KV | 258K | 11.6 |  | 0.00053 | G9_ATTN2=0 old kernels escape hatch (opt-in); MTP depth 1; q8_0 KV; interleaved with G9_ATTN2=0 in the same binary; 2 rounds; text identical; tg128 at zero-row depth |
 | 2026-12-01 | `31ee774` | Decode, q8_0 KV | 258K | 20.6 | 5.45 | 0.00054 | default attention; q8_0 KV; interleaved with G9_ATTN2=0 in the same binary; 2 rounds; text identical; tg128 at zero-row depth; fork llama-bench -ctk q8_0 -ctv q8_0 -d 258048 same day |

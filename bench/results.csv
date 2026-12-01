@@ -299,3 +299,18 @@ date,commit,model,metric,value,fork_value,kld_mean,ctx,power_w,notes
 2026-12-01,31ee774,UD-IQ3_XXS,decode_q8kv,20.6,5.45,0.000539,258048,,default attention; q8_0 KV; interleaved with G9_ATTN2=0 in the same binary; 2 rounds; text identical; tg128 at zero-row depth; fork llama-bench -ctk q8_0 -ctv q8_0 -d 258048 same day
 2026-12-01,31ee774,UD-IQ3_XXS,decode_mtp_q8kv,11.6,,0.000527,258048,,G9_ATTN2=0 old kernels escape hatch (opt-in); MTP depth 1; q8_0 KV; interleaved with G9_ATTN2=0 in the same binary; 2 rounds; text identical; tg128 at zero-row depth
 2026-12-01,31ee774,UD-IQ3_XXS,decode_mtp_q8kv,21.8,,0.000539,258048,,default attention; MTP depth 1 (82.9 % accepted); q8_0 KV; interleaved with G9_ATTN2=0 in the same binary; 2 rounds; text identical; tg128 at zero-row depth
+2026-12-01,52330b5,UD-IQ3_XXS,decode,32.9,,0.000502,32768,,combine rework; f16 KV; interleaved with the previous binary (31ee774); 2 rounds; tg128 at zero-row depth; previous 31.7
+2026-12-01,52330b5,UD-IQ3_XXS,decode_q8kv,33.3,,0.000539,32768,,combine rework; q8_0 KV; interleaved with the previous binary (31ee774); 2 rounds; tg128 at zero-row depth; previous 32.1 and 32.2
+2026-12-01,52330b5,UD-IQ3_XXS,decode,24.9,,0.000502,131072,,combine rework; f16 KV; interleaved with the previous binary (31ee774); 2 rounds; tg128 at zero-row depth; previous 24.1
+2026-12-01,52330b5,UD-IQ3_XXS,decode_q8kv,26.3,,0.000539,131072,,combine rework; q8_0 KV; interleaved with the previous binary (31ee774); 2 rounds; tg128 at zero-row depth; previous 25.5
+2026-12-01,52330b5,UD-IQ3_XXS,decode_mtp,27.5,,0.000502,131072,,combine rework; MTP depth 1; f16 KV; interleaved with the previous binary (31ee774); 2 rounds; tg128 at zero-row depth; previous 26.8
+2026-12-01,52330b5,UD-IQ3_XXS,decode,19.4,,0.000502,258048,,combine rework; f16 KV; interleaved with the previous binary (31ee774); 2 rounds; tg128 at zero-row depth; 19.4 and 19.3; previous 18.8
+2026-12-01,52330b5,UD-IQ3_XXS,decode_q8kv,21.2,,0.000539,258048,,combine rework; q8_0 KV; interleaved with the previous binary (31ee774); 2 rounds; tg128 at zero-row depth; previous 20.6
+2026-12-01,31ee774,UD-IQ3_XXS,decode,19.0,,,258048,,G9_ATTN_NCH=128; f16 KV; 31ee774; G9_ATTN_NCH sweep at 258048 tg64; 2 rounds; before the combine rework (opt-in); 256 gave 18.9
+2026-12-01,31ee774,UD-IQ3_XXS,decode,17.6,,,258048,,G9_ATTN_NCH=512; f16 KV; 31ee774; G9_ATTN_NCH sweep at 258048 tg64; 2 rounds; before the combine rework (opt-in)
+2026-12-01,31ee774,UD-IQ3_XXS,decode,15.4,,,258048,,G9_ATTN_NCH=1024; f16 KV; 31ee774; G9_ATTN_NCH sweep at 258048 tg64; 2 rounds; before the combine rework (opt-in); 15.4 and 15.3
+2026-12-01,31ee774,UD-IQ3_XXS,decode_q8kv,20.8,,,258048,,G9_ATTN_NCH=128; q8_0 KV; 31ee774; G9_ATTN_NCH sweep at 258048 tg64; 2 rounds; before the combine rework (opt-in); 256 gave 20.6
+2026-12-01,31ee774,UD-IQ3_XXS,decode_q8kv,19.1,,,258048,,G9_ATTN_NCH=512; q8_0 KV; 31ee774; G9_ATTN_NCH sweep at 258048 tg64; 2 rounds; before the combine rework (opt-in)
+2026-12-01,31ee774,UD-IQ3_XXS,decode_q8kv,16.4,,,258048,,G9_ATTN_NCH=1024; q8_0 KV; 31ee774; G9_ATTN_NCH sweep at 258048 tg64; 2 rounds; before the combine rework (opt-in)
+2026-12-01,31ee774,UD-IQ3_XXS,decode_mtp_q8kv,27.6,,,131072,,G9_ATTNQ_Q8=1 batched verify (opt-in); MTP depth 1; q8_0 KV; 2 rounds; per-token verify 28.4 and 28.5; same text
+2026-12-01,31ee774,UD-IQ3_XXS,decode_mtp_q8kv,20.5,,,258048,,G9_ATTNQ_Q8=1 batched verify (opt-in); MTP depth 1; q8_0 KV; 2 rounds; per-token verify 21.8; same text
