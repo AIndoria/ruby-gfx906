@@ -150,7 +150,10 @@ def chart(metric, models, t):
     return "\n".join(o)
 
 
-SHORT = {"decode_mtp": "Decode with MTP depth 1 (prose)", "mtp_verify_ms": "MTP depth 1 verify a cycle, ms (lower is better)", "decode": "Decode", "decode_batch": "Decode, 4 parallel requests (total)", "server_parallel": "Server, 4 requests at once (total)", "pp512": "Prefill, 512 tokens",
+SHORT = {"image_kld": "Image input KLD vs llama.cpp (lower is better)", "image_decode": "Decode after an image prompt",
+         "image_wall_first": "Image request, first time, s (lower is better)", "image_wall_wide": "Image request, 1280x960 image, s (lower is better)",
+         "image_wall_repeat": "Image request, same image again, s (lower is better)",
+         "decode_mtp": "Decode with MTP depth 1 (prose)", "mtp_verify_ms": "MTP depth 1 verify a cycle, ms (lower is better)", "decode": "Decode", "decode_batch": "Decode, 4 parallel requests (total)", "server_parallel": "Server, 4 requests at once (total)", "pp512": "Prefill, 512 tokens",
          "pp8192": "Prefill, 8K tokens (sustained)"}
 
 
@@ -167,8 +170,13 @@ def kld_fmt(k):
     return "" if k is None else f"{k:.5f}".rstrip("0")
 
 
-def speed_row(label, v, fv, d, c, k):
-    up = f"**{v / fv:.2f}×**" if fv and v >= fv else (f"{v / fv:.2f}×" if fv else "")
+# metrics where lower is better (times): the ratio column is then fork / Ruby, so above 1 still means Ruby is faster
+LOWER = {"mtp_verify_ms", "image_wall_first", "image_wall_wide", "image_wall_repeat"}
+
+
+def speed_row(label, v, fv, d, c, k, lower=False):
+    x = (fv / v if lower else v / fv) if fv and v else None
+    up = "" if x is None else (f"**{x:.2f}×**" if x >= 1 else f"{x:.2f}×")
     return (f"| {label} | **{v:g}** | {'' if fv is None else f'{fv:g}'} | {up} | {kld_fmt(k)} | "
             f"{d} · `{c}` |" if c else f"| {label} | **{v:g}** | {'' if fv is None else f'{fv:g}'} | {up} | {kld_fmt(k)} | {d} |")
 
@@ -197,7 +205,7 @@ def page(data, rows):
         for m in metrics:
             if model in data[m]:
                 d, (v, fv, c, k) = next(reversed(data[m][model].items()))
-                o.append(speed_row(SHORT.get(m, m), v, fv, d, c, k))
+                o.append(speed_row(SHORT.get(m, m), v, fv, d, c, k, m in LOWER))
         longc = OrderedDict()
         for r in sorted(mrows, key=lambda r: r["date"]):
             if (num(r.get("ctx")) or 0) > 0:
@@ -206,7 +214,7 @@ def page(data, rows):
             o += ["", "At long context:", "", head]
             for (m, cx), r in sorted(longc.items(), key=lambda kv: (list(METRICS).index(kv[0][0]) if kv[0][0] in METRICS else 99, kv[0][1])):
                 o.append(speed_row(f"{PLAIN.get(m, m)} at {ctx_label(cx)}", num(r["value"]), num(r.get("fork_value")),
-                                   r["date"], r.get("commit", ""), num(r.get("kld_mean"))))
+                                   r["date"], r.get("commit", ""), num(r.get("kld_mean")), m in LOWER))
         o += ["", f"<details><summary>All {len(mrows)} runs</summary>", "",
               "| Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |", "|---|---|---|---|--:|--:|--:|---|"]
         for i, r in sorted(enumerate(mrows), key=lambda ir: (ir[1]["date"], ir[0]), reverse=True):

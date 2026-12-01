@@ -28,6 +28,11 @@ the mean KL divergence of Ruby's output against a llama.cpp reference (lower is 
 | Decode, 4 parallel requests (total) | **74.2** |  |  | 0.00055 | 2026-11-30 · `5c63bb7` |
 | Prefill, 512 tokens | **298.2** | 232 | **1.29×** | 0.00049 | 2026-11-30 · `a24bca4` |
 | Prefill, 8K tokens (sustained) | **254.9** | 191 | **1.33×** |  | 2026-11-30 · `a24bca4` |
+| Decode after an image prompt | **38.1** | 29.8 | **1.28×** | 0.00344 | 2026-12-01 · `6c0fc45` |
+| Image input KLD vs llama.cpp (lower is better) | **0.003437** |  |  | 0.00344 | 2026-12-01 · `6c0fc45` |
+| Image request, first time, s (lower is better) | **8.34** | 4.73 | 0.57× | 0.00344 | 2026-12-01 · `6c0fc45` |
+| Image request, same image again, s (lower is better) | **3.13** | 2.51 | 0.80× | 0.00344 | 2026-12-01 · `6c0fc45` |
+| Image request, 1280x960 image, s (lower is better) | **25.62** | 9.02 | 0.35× | 0.00344 | 2026-12-01 · `6c0fc45` |
 | MTP depth 1 verify a cycle, ms (lower is better) | **32.42** |  |  | 0.00055 | 2026-11-30 · `3bb62bf` |
 | pp24 | **61.1** |  |  |  | 2026-11-30 · `ab8ae71` |
 | pp8 | **62.5** |  |  |  | 2026-11-30 · `ab8ae71` |
@@ -44,10 +49,15 @@ At long context:
 | Decode at 128K | **17.3** |  |  |  | 2026-11-30 · `2577fe6` |
 | Decode at 258K | **11.9** |  |  |  | 2026-11-30 · `2577fe6` |
 
-<details><summary>All 80 runs</summary>
+<details><summary>All 85 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-01 | `6c0fc45` | image_decode | empty | 38.1 | 29.8 | 0.00344 | tok/s after an image prompt (chart.png 506 prompt tokens); 64 tokens greedy; g9-server plain decode vs fork llama-server -np 1 |
+| 2026-12-01 | `6c0fc45` | image_wall_repeat | empty | 3.13 | 2.51 | 0.00344 | repeated image; lower is better; nyt.jpg again after 5 other requests; Ruby: encoder cache hit (12 ms) and a full prefill (its 4 slots were reused); fork: prompt cache hit (316 of 320 tokens) |
+| 2026-12-01 | `6c0fc45` | image_wall_wide | empty | 25.62 | 9.02 | 0.00344 | first request; lower is better; wide.jpg 1280x960 1230 prompt tokens + 64 tokens; Ruby CPU encoder 19.3 s; fork GPU encoder; texts differ at char 37 (Ruby matches the llama.cpp CPU reference) |
+| 2026-12-01 | `6c0fc45` | image_wall_first | empty | 8.34 | 4.73 | 0.00344 | first request; lower is better; nyt.jpg 320 prompt tokens + 64 tokens greedy; g9-server --slots 4 --mmproj (CPU encoder 4.0 s) vs fork llama-server -np 1 (GPU encoder); outputs identical |
+| 2026-12-01 | `6c0fc45` | image_kld | empty | 0.003437 |  | 0.00344 | g9-vkld vs llama.cpp CPU (same mmproj CPU encoder); 6 cases incl. 2 images in one prompt; 384 positions teacher-forced; same top 99.479 %; gate PASS (mean <= 0.01 and same top >= 95 %) |
 | 2026-12-01 | `cfadc29` | Server, requests at once (total) | empty | 54.3 |  | 0.00055 | 6 requests on 4 slots (2 wait); g9-server --ctx 8192 --slots 4 --mtp 2; 128 tokens a request; greedy; total tok/s; all identical to alone |
 | 2026-12-01 | `cfadc29` | Server, requests at once (total) | empty | 58.3 |  | 0.00055 | 4 requests; g9-server --ctx 8192 --slots 4 --mtp 2; 128 tokens a request; greedy; total tok/s incl. prefill and HTTP; all identical to alone |
 | 2026-12-01 | `cfadc29` | Server, requests at once (total) | empty | 46.9 |  | 0.00055 | 2 requests; g9-server --ctx 8192 --slots 4 --mtp 2; 128 tokens a request; greedy; total tok/s incl. prefill and HTTP; all identical to alone |
