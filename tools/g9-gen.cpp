@@ -5,6 +5,10 @@
 #include "config.h"
 #include "qwen35.h"
 #include "text.h"
+#include "vision.h"
+#include "chat.h"
+#include <fstream>
+#include <sstream>
 #include <cstdio>
 #include <cstring>
 #include <chrono>
@@ -24,7 +28,7 @@ int main(int argc, char ** argv) {
     bool chat = false, think = true, show = false;
     int n_gen = 128, n_ctx = 4096, mtp_d = 0;
     bool check_n = false;
-    std::string mtp_file;
+    std::string mtp_file, image, mmproj;
     int depth = 0, pp = 0, batch = 0;
     bool kv_q8 = false;
     SamplerParams sp;
@@ -43,6 +47,8 @@ int main(int argc, char ** argv) {
         else if (a == "--kv") kv_q8 = next() == "q8_0";            // KV cache type: f16 (default) or q8_0   // bench: start at KV depth N (zero rows), tg at depth
         else if (a == "--mtp-file") mtp_file = next();       // MTP head from another GGUF (files without nextn)            // forward_n / commit vs decode(), logits bit for bit
         else if (a == "--ctx") n_ctx = std::stoi(next());
+        else if (a == "--image") image = next();     // with --mmproj: the prompt is a user turn with this image before it
+        else if (a == "--mmproj") mmproj = next();
         else if (a == "--batch") batch = std::stoi(next());   // test: B prompts in B slots, decode_batch vs each alone (greedy)
         else if (a == "--temp") sp.temp = std::stof(next());
         else if (a == "--top-k") sp.top_k = std::stoi(next());
@@ -65,6 +71,46 @@ int main(int argc, char ** argv) {
     QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_q8;
     if (batch > 0) o.n_slots = batch;
     Qwen35 m(f, mc.qwen, o);
+    if (!image.empty()) {   // image + text prompt: vision encoder (mtmd, CPU), our prefill_embd, plain decode
+        if (mmproj.empty()) { fprintf(stderr, "g9-gen: --image needs --mmproj\n"); return 1; }
+        Vision vis(mmproj, tx);
+        std::ifstream fi(image, std::ios::binary);
+        if (!fi) { fprintf(stderr, "g9-gen: cannot read %s\n", image.c_str()); return 1; }
+        std::stringstream ss; ss << fi.rdbuf();
+        const auto p = tx.chat_params({{"user", std::string(vis.marker()) + prompt}}, true, think);
+        const auto t0 = clk::now();
+        const auto segs = vis.segments(p, {ss.str()}, mc.qwen.n_embd);
+        const auto t1 = clk::now();
+        const float * lg = nullptr;
+        int ntok = 0, nimg = 0;
+        for (auto & s : segs) {
+            if (s.image) { lg = m.prefill_embd(s.embd.data(), s.nx, s.ny, mtp_d > 0); ntok += s.nx * s.ny; ++nimg;
+                           fprintf(stderr, "image: %d x %d = %d rows, position advances %d\n", s.nx, s.ny, s.nx * s.ny, std::max(s.nx, s.ny)); }
+            else if (!s.toks.empty()) { lg = m.prefill(s.toks.data(), (int) s.toks.size(), mtp_d > 0); ntok += (int) s.toks.size(); }
+        }
+        G9_CK(hipStreamSynchronize(m.stream()));
+        const auto t2 = clk::now();
+        Sampler smp(sp, m.n_vocab());
+        std::vector<float> row(m.n_vocab());
+        std::string out;
+        int n = 0;
+        const auto t3 = clk::now();
+        for (; n < n_gen; ++n) {
+            int32_t t;
+            if (sp.temp <= 0) { float v; m.topk_rows(lg, 0, 1, 1, &t, &v); }
+            else { G9_CK(hipMemcpy(row.data(), lg, row.size() * 4, hipMemcpyDeviceToHost)); t = smp.sample(row.data()); smp.accept(t); }
+            if (tx.is_eog(t)) break;
+            const std::string pc = tx.piece(t);
+            out += pc; fputs(pc.c_str(), stdout); fflush(stdout);
+            lg = m.decode(t);
+        }
+        const auto t4 = clk::now();
+        auto sec = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double>(b - a).count(); };
+        fprintf(stderr, "\n\nimage encode %.2f s (%d image%s, CPU)   prefill %d rows %.2f s   decode %d tokens %.2f s (%.1f tok/s)\n",
+                vis.encode_ms / 1e3, nimg, nimg == 1 ? "" : "s", ntok, sec(t1, t2), n, sec(t3, t4), n / sec(t3, t4));
+        (void) t0;
+        return 0;
+    }
     if (batch > 0) {   // B prompts (the prompt + " (variant b)"): each decoded alone in slot 0, then all B together
         if (batch > Qwen35::BMAX) { fprintf(stderr, "g9-gen: --batch 1..%d\n", Qwen35::BMAX); return 1; }
         const int B = batch, V = m.n_vocab();

@@ -721,7 +721,7 @@ struct RopeP { float theta_scale; int n_dims; int sec[4]; };
 __global__ void k_attn_prep(const float * __restrict__ qg, const float * __restrict__ kin, const float * __restrict__ vin,
                             const float * __restrict__ qn, const float * __restrict__ kn, float * __restrict__ qout, float * __restrict__ gate,
                             uint8_t * __restrict__ kc, uint8_t * __restrict__ vc, int n_head, int n_head_kv, int hd, float eps,
-                            RopeP rp, int p0, int p1, int p2, int p3, int q8) {
+                            RopeP rp, int p0, int p1, int p2, int p3, int q8, const int * __restrict__ pp = nullptr) {
     const int64_t rb = q8 ? 16 + hd : 2 * hd;   // bytes a (position, kv head) cache row
     extern __shared__ float sh[];   // hd + 8
     const int b = blockIdx.x, t = threadIdx.x;
@@ -730,7 +730,8 @@ __global__ void k_attn_prep(const float * __restrict__ qg, const float * __restr
         qg += (int64_t) tk * 2 * n_head * hd; kin += (int64_t) tk * n_head_kv * hd; vin += (int64_t) tk * n_head_kv * hd;
         qout += (int64_t) tk * n_head * hd; gate += (int64_t) tk * n_head * hd;
         kc += (int64_t) tk * n_head_kv * rb; vc += (int64_t) tk * n_head_kv * rb;
-        p0 += tk; p1 += tk; p2 += tk; p3 += tk;
+        if (pp) { p0 = pp[4 * tk]; p1 = pp[4 * tk + 1]; p2 = pp[4 * tk + 2]; p3 = pp[4 * tk + 3]; }   // image rows
+        else { p0 += tk; p1 += tk; p2 += tk; p3 += tk; }
     }
     const bool isq = b < n_head;
     const int h = isq ? b : b - n_head;
@@ -1344,7 +1345,7 @@ void Qwen35::use_slot(int s) {
     if (last_n_) throw std::runtime_error("qwen35: use_slot between forward_n and commit");
     auto swap_in = [&](SlotState & S) {
         std::swap(kv_k_, S.kv_k); std::swap(kv_v_, S.kv_v); std::swap(ssm_, S.ssm); std::swap(conv_, S.conv);
-        std::swap(hpend_, S.hpend); std::swap(cl_, S.cl); std::swap(n_past_, S.n_past);
+        std::swap(hpend_, S.hpend); std::swap(cl_, S.cl); std::swap(n_past_, S.n_past); std::swap(pos_off_, S.pos_off);
     };
     swap_in(park_[slot_]);   // park the current slot
     swap_in(park_[s]);       // bring s in
@@ -1368,7 +1369,7 @@ void Qwen35::reset() {
     for (auto & b : ssm_) if (b.p) G9_CK(hipMemsetAsync(b.p, 0, b.n, st_));
     for (auto & b : conv_) if (b.p) G9_CK(hipMemsetAsync(b.p, 0, b.n, st_));
     if (hpend_.p) G9_CK(hipMemsetAsync(hpend_.p, 0, hpend_.n, st_));
-    n_past_ = 0;
+    n_past_ = 0; pos_off_ = 0;
     G9_CK(hipStreamSynchronize(st_));
 }
 
@@ -1475,7 +1476,7 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     RopeP rp{powf(c.rope_base, -2.0f / c.rope_dims), c.rope_dims, {c.rope_sections[0], c.rope_sections[1], c.rope_sections[2], c.rope_sections[3]}};
     k_attn_prep<<<dim3(c.n_head + c.n_head_kv, nt), hd, (hd + 8) * 4, st_>>>(qg_.as<float>(), kk_.as<float>(), vv_.as<float>(),
         Vv(L(il, "attn_q_norm.weight")), Vv(L(il, "attn_k_norm.weight")), q_.as<float>(), gate_.as<float>(), kc, vc,
-        c.n_head, c.n_head_kv, hd, c.eps, rp, pos4[0], pos4[1], pos4[2], pos4[3], kvq8_ ? 1 : 0);
+        c.n_head, c.n_head_kv, hd, c.eps, rp, pos4[0], pos4[1], pos4[2], pos4[3], kvq8_ ? 1 : 0, img_pos_);
     auto chf = [](int n) { return 32 * (((n + 31) / 32 + 255) / 256); };   // decode()'s chunk size for n keys
     static const bool pertok = getenv("G9_ATTN_PERTOK") != nullptr;
     static const bool aq8 = getenv("G9_ATTNQ_Q8") != nullptr;   // q8_0 multi-query: compute-bound, +3 % at 32K, -4 % at 258K: opt-in
@@ -1644,7 +1645,8 @@ const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float
         gemm_->begin();   // weights of the next matmul dequantise while this one runs
         for (int i = 0; i < P; ++i) embed_row(f_, *emb_, toks[s + i], hrow_.data() + (size_t) i * E);
         G9_CK(hipMemcpyAsync(xres_[cur_].p, hrow_.data(), (size_t) P * E * 4, hipMemcpyHostToDevice, st_));
-        int pos4[4] = {n_past_, n_past_, n_past_, n_past_};
+        const int pp0 = n_past_ + pos_off_;
+        int pos4[4] = {pp0, pp0, pp0, pp0};
         const float * pend = nullptr;
         for (int il = 0; il < c.n_layer; ++il) {
             norm_q8(pend, Vv(L(il, "attn_norm.weight")), P);
@@ -1681,12 +1683,78 @@ const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float
     return logits_.as<float>();
 }
 
+const float * Qwen35::prefill_embd(const float * embd, int nx, int ny, bool mtp_pairs) {
+    const QwenConfig & c = c_;
+    const int E = c.n_embd, n = nx * ny;
+    if (n < 1) throw std::runtime_error("qwen35: image of no rows");
+    if (n_past_ + n > o_.n_ctx) throw std::runtime_error("qwen35: context full");
+    const int p = n_past_ + pos_off_;
+    std::vector<int> pos((size_t) 4 * n);
+    for (int i = 0; i < n; ++i) { pos[4 * i] = p; pos[4 * i + 1] = p + i / nx; pos[4 * i + 2] = p + i % nx; pos[4 * i + 3] = 0; }
+    if (pm_ <= 0) {   // no GEMM prefill: one row at a time (decode()'s path with the row's positions)
+        for (int i = 0; i < n; ++i) {
+            decode(-1, embd + (size_t) i * E, &pos[4 * i]);
+            if (mtp_on_ && mtp_pairs) {
+                G9_CK(hipMemcpyAsync(hcat_.p, hpend_.p, (size_t) E * 4, hipMemcpyDeviceToDevice, st_));
+                G9_CK(hipMemcpyAsync(hpend_.p, xn_.p, (size_t) E * 4, hipMemcpyDeviceToDevice, st_));
+                const int po = pos_off_; pos_off_ = 0;   // the MTP row's positions are the image row's (img_pos_)
+                if (!posb_.p) posb_.alloc((size_t) 4 * std::max(NMAX, pm_) * 4);
+                G9_CK(hipMemcpyAsync(posb_.p, &pos[4 * i], 16, hipMemcpyHostToDevice, st_));
+                img_pos_ = (const int *) posb_.p;
+                mtp(hcat_.as<float>(), nullptr, 1, n_past_ - 1, false, embd + (size_t) i * E);
+                img_pos_ = nullptr; pos_off_ = po;
+                G9_CK(hipStreamSynchronize(st_));   // pos[] / embd rows are read by async copies
+            }
+        }
+        pos_off_ += std::max(nx, ny) - n;
+        return logits_.as<float>();
+    }
+    if (!posb_.p) posb_.alloc((size_t) 4 * std::max(NMAX, pm_) * 4);
+    const bool tied = f_.find("output.weight") == nullptr;
+    const std::string lm = tied ? "token_embd.weight" : "output.weight";
+    int P = 0;
+    const int nch = (n + pm_ - 1) / pm_;
+    for (int s = 0, ci = 0; s < n; s += P, ++ci) {
+        P = (n - s + nch - ci - 1) / (nch - ci);
+        gemm_->begin();
+        G9_CK(hipMemcpyAsync(xres_[cur_].p, embd + (size_t) s * E, (size_t) P * E * 4, hipMemcpyHostToDevice, st_));
+        G9_CK(hipMemcpyAsync(posb_.p, &pos[(size_t) 4 * s], (size_t) P * 16, hipMemcpyHostToDevice, st_));
+        img_pos_ = (const int *) posb_.p;
+        int pos4[4] = {0, 0, 0, 0};   // unused: img_pos_ gives every row's positions
+        const float * pend = nullptr;
+        for (int il = 0; il < c.n_layer; ++il) {
+            norm_q8(pend, Vv(L(il, "attn_norm.weight")), P);
+            if (c.is_recr[il]) layer_gdn_pf(il, P); else layer_attn(il, pos4, P, n_past_);
+            norm_q8(t_.as<float>(), Vv(L(il, "post_attention_norm.weight")), P);
+            layer_ffn(il, P);
+            pend = t_.as<float>();
+        }
+        norm_q8(pend, Vv("output_norm.weight"), P);
+        G9_CK(hipMemcpyAsync(hbuf_.p, xn_.p, (size_t) P * E * 4, hipMemcpyDeviceToDevice, st_));
+        if (mtp_on_ && mtp_pairs) {   // pairs (h_{j-1}, image row j) at the image rows' positions
+            G9_CK(hipMemcpyAsync(hcat_.p, hpend_.p, (size_t) E * 4, hipMemcpyDeviceToDevice, st_));
+            if (P > 1) G9_CK(hipMemcpyAsync(hcat_.as<float>() + E, hbuf_.p, (size_t) (P - 1) * E * 4, hipMemcpyDeviceToDevice, st_));
+            G9_CK(hipMemcpyAsync(hpend_.p, hbuf_.as<float>() + (size_t) (P - 1) * E, (size_t) E * 4, hipMemcpyDeviceToDevice, st_));
+            const int po = pos_off_; pos_off_ = 0;
+            mtp(hcat_.as<float>(), nullptr, P, n_past_, false, embd + (size_t) s * E);
+            pos_off_ = po;
+        }
+        img_pos_ = nullptr;
+        n_past_ += P;
+        G9_CK(hipStreamSynchronize(st_));   // pos[] is a local the async copy reads
+    }
+    mv(lm, hbuf_.as<float>() + (size_t) (P - 1) * E, E, logits_.as<float>(), 1);
+    last_n_ = 0;
+    pos_off_ += std::max(nx, ny) - n;
+    return logits_.as<float>();
+}
+
 const float * Qwen35::decode(int token, const float * embd, const int * pos4in) {
     const QwenConfig & c = c_;
     const int E = c.n_embd;
     if (token >= 0) { embed_row(f_, *emb_, token, hrow_.data()); embd = hrow_.data(); }
     G9_CK(hipMemcpyAsync(xres_[cur_].p, embd, E * 4, hipMemcpyHostToDevice, st_));
-    int pos4[4] = {n_past_, n_past_, n_past_, n_past_};
+    int pos4[4] = {n_past_ + pos_off_, n_past_ + pos_off_, n_past_ + pos_off_, n_past_ + pos_off_};
     if (pos4in) for (int i = 0; i < 4; ++i) pos4[i] = pos4in[i];
     auto body = [&]() {
     const float * pend = nullptr;   // residual not yet added (the last FFN output): fused into the next norm
@@ -1771,7 +1839,7 @@ void Qwen35::layer_attn_b(int il, const int * slots, int B) {
         const size_t qo = (size_t) b * nh * hd;
         k_attn_prep<<<dim3(nh + nkv, 1), hd, (hd + 8) * 4, st_>>>(qg_.as<float>() + (size_t) b * 2 * nh * hd, kk_.as<float>() + (size_t) b * nkv * hd,
             vv_.as<float>() + (size_t) b * nkv * hd, Vv(L(il, "attn_q_norm.weight")), Vv(L(il, "attn_k_norm.weight")), q_.as<float>() + qo,
-            gate_.as<float>() + qo, K + (size_t) pb * nkv * kv_rb_, V + (size_t) pb * nkv * kv_rb_, nh, nkv, hd, c.eps, rp, pb, pb, pb, pb,
+            gate_.as<float>() + qo, K + (size_t) pb * nkv * kv_rb_, V + (size_t) pb * nkv * kv_rb_, nh, nkv, hd, c.eps, rp, pb + st_po(s), pb + st_po(s), pb + st_po(s), pb + st_po(s),
             kvq8_ ? 1 : 0);
         const int CH = 32 * (((n_kv + 31) / 32 + 255) / 256), nch = (n_kv + CH - 1) / CH;
         const dim3 gr(nkv, nch);
@@ -1794,7 +1862,8 @@ void Qwen35::forward_n(const int32_t * toks, int n) {
     if (n_past_ + n > o_.n_ctx) throw std::runtime_error("qwen35: context full");
     for (int i = 0; i < n; ++i) embed_row(f_, *emb_, toks[i], hrow_.data() + (size_t) i * E);
     G9_CK(hipMemcpyAsync(xres_[cur_].p, hrow_.data(), (size_t) n * E * 4, hipMemcpyHostToDevice, st_));
-    int pos4[4] = {n_past_, n_past_, n_past_, n_past_};
+    const int pp0 = n_past_ + pos_off_;
+    int pos4[4] = {pp0, pp0, pp0, pp0};
     const float * pend = nullptr;
     for (int il = 0; il < c.n_layer; ++il) {
         norm_q8(pend, Vv(L(il, "attn_norm.weight")), n);
@@ -1837,19 +1906,19 @@ void Qwen35::commit(int a) {
     last_n_ = 0;
 }
 
-const float * Qwen35::mtp(const float * h, const int32_t * toks, int n, int pos0, bool want_logits) {
+const float * Qwen35::mtp(const float * h, const int32_t * toks, int n, int pos0, bool want_logits, const float * embd) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, il = c.n_layer;
     if (!mtp_on_) throw std::runtime_error("qwen35: no MTP head loaded");
     if (n < 1 || n > std::max(NMAX, pm_)) throw std::runtime_error("qwen35: mtp 1..NMAX (prefill: chunk) pairs");
-    for (int i = 0; i < n; ++i) embed_row(f_, *emb_, toks[i], hrow_.data() + (size_t) i * E);
-    G9_CK(hipMemcpyAsync(mtpe_.p, hrow_.data(), (size_t) n * E * 4, hipMemcpyHostToDevice, st_));
+    if (!embd) { for (int i = 0; i < n; ++i) embed_row(f_, *emb_, toks[i], hrow_.data() + (size_t) i * E); embd = hrow_.data(); }
+    G9_CK(hipMemcpyAsync(mtpe_.p, embd, (size_t) n * E * 4, hipMemcpyHostToDevice, st_));
     const std::string nx = "blk." + std::to_string(il) + ".nextn.";
     // concat [rms(e) * enorm, rms(h) * hnorm] (llama.cpp graph_mtp order)
     k_rmsnorm<256><<<n, 256, 0, st_>>>(mtpe_.as<float>(), Vv(nx + "enorm.weight"), cat_.as<float>(), E, c.eps, E, 2 * E);
     k_rmsnorm<256><<<n, 256, 0, st_>>>(h, Vv(nx + "hnorm.weight"), cat_.as<float>() + E, E, c.eps, E, 2 * E);
     mv(nx + "eh_proj.weight", cat_.as<float>(), 2 * E, xres_[cur_].as<float>(), n);
-    int pos4[4] = {pos0, pos0, pos0, pos0};
+    int pos4[4] = {pos0 + pos_off_, pos0 + pos_off_, pos0 + pos_off_, pos0 + pos_off_};
     norm_q8(nullptr, Vv(L(il, "attn_norm.weight")), n);
     layer_attn(il, pos4, n, pos0);
     norm_q8(t_.as<float>(), Vv(L(il, "post_attention_norm.weight")), n);

@@ -32,6 +32,12 @@ bool Text::is_eog(int32_t tok) const { return llama_vocab_is_eog(vocab_, tok); }
 int Text::n_vocab() const { return llama_vocab_n_tokens(vocab_); }
 
 std::vector<int32_t> Text::chat_tokens(const std::vector<ChatMsg> & msgs, bool add_gen, bool thinking, std::string * rendered) const {
+    const common_chat_params p = chat_params(msgs, add_gen, thinking);
+    if (rendered) *rendered = p.prompt.str();
+    return prompt_tokens(p);
+}
+
+common_chat_params Text::chat_params(const std::vector<ChatMsg> & msgs, bool add_gen, bool thinking) const {
     common_chat_templates_inputs in;
     for (auto & m : msgs) {
         common_chat_msg cm;
@@ -42,9 +48,7 @@ std::vector<int32_t> Text::chat_tokens(const std::vector<ChatMsg> & msgs, bool a
     in.add_generation_prompt = add_gen;
     in.use_jinja = true;
     in.enable_thinking = thinking;
-    const common_chat_params p = common_chat_templates_apply(tmpl_, in);
-    if (rendered) *rendered = p.prompt.str();
-    return prompt_tokens(p);
+    return common_chat_templates_apply(tmpl_, in);
 }
 
 std::vector<int32_t> Text::prompt_tokens(const common_chat_params & p) const {

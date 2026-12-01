@@ -1,5 +1,5 @@
 // g9-server MODEL.gguf [--host H] [--port P] [--ctx N] [--mtp D] [--mtp-file F] [--alias NAME] [--no-think]
-//                 [--kv q8_0] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B]
+//                 [--kv q8_0] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]
 // Listens on 127.0.0.1 unless --host says otherwise; with an API key every route but /health needs "Authorization: Bearer KEY".
 // OpenAI-compatible HTTP server on ruby: GET /health, GET /v1/models, POST /v1/chat/completions (streaming SSE and
 // not). Chat template, tool calls and the reasoning split come from llama.cpp common/chat (Jinja + its output parser
@@ -8,7 +8,11 @@
 // --batch-max (default 4) columns; more wait. Throughput is best at up to 4 slots. A slot keeps its tokens; a request
 // sharing a prefix continues from it, else the longest saved checkpoint of the slot's recurrent state (taken after
 // each prompt) is restored. --mtp D: a request running alone decodes with MTP (greedy at temperature 0, sampled MTP
-// above); one that shares the GPU with other slots decodes plainly.
+// above); one that shares the GPU with other slots decodes plainly. --mmproj F: image input (OpenAI image_url
+// content parts, data: URLs): the vision encoder runs on the CPU in the request's thread (a repeated image comes from
+// Vision's encoder cache, keyed by the file's SHA-256), the image rows go through
+// our prefill (Qwen35::prefill_embd); an image's rows take hash-derived negative ids in the slot's tokens, so a
+// later request with the same image reuses them like text.
 #include "httplib.h"
 #include <nlohmann/json.hpp>
 #include "chat.h"
@@ -18,6 +22,7 @@
 #include "qwen35.h"
 #include "text.h"
 #include "ckpt.h"
+#include "vision.h"
 #include <hip/hip_runtime.h>
 #include <algorithm>
 #include <cctype>
@@ -41,11 +46,33 @@ using namespace g9;
 using json = nlohmann::ordered_json;
 using clk = std::chrono::steady_clock;
 
+// an image in a prompt: its rows are T[at .. at + nx * ny) (negative ids), embd holds them (n_embd floats each)
+struct ImgSpan {
+    int at = 0, nx = 0, ny = 0;
+    std::shared_ptr<const std::vector<float>> embd;
+};
 struct GenReq {
     SamplerParams sp;
     int max_tokens = 4096;
     std::vector<std::string> stop;
+    std::vector<ImgSpan> imgs;   // in order
 };
+
+// RFC 4648 base64 (padding optional, whitespace skipped); throws on other characters
+static std::string b64_decode(const std::string & s) {
+    std::string out;
+    out.reserve(s.size() * 3 / 4);
+    uint32_t acc = 0; int nb = 0;
+    for (unsigned char c : s) {
+        int v;
+        if (c >= 'A' && c <= 'Z') v = c - 'A'; else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
+        else if (c >= '0' && c <= '9') v = c - '0' + 52; else if (c == '+' || c == '-') v = 62; else if (c == '/' || c == '_') v = 63;
+        else if (c == '=') break; else if (isspace(c)) continue; else throw std::runtime_error("bad base64 in an image data URL");
+        acc = (acc << 6) | (uint32_t) v; nb += 6;
+        if (nb >= 8) { nb -= 8; out.push_back((char) ((acc >> nb) & 0xFF)); }
+    }
+    return out;
+}
 struct GenOut {
     std::string text, finish = "stop";
     int n_prompt = 0, n_gen = 0, n_reused = 0, cycles = 0, accepted = 0;
@@ -139,6 +166,7 @@ public:
     }
     std::unique_ptr<Text> tx;
     int n_slots() const { return (int) S_.size(); }
+    int n_embd() const { return mc_.qwen.n_embd; }
 
     // run one request: on_text(text so far, final) as text arrives (in the calling thread); it returns false to cancel
     GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) {
@@ -277,13 +305,16 @@ private:
             const size_t rr = S.ck->restore_longest(pre, st);
             if (rr == 0) m.reset();
             m.set_n_past((int) rr);
+            int po = 0;   // RoPE position offset of T[0 .. rr): each image before rr advances max(nx, ny), not nx * ny
+            for (auto & im : j.r.imgs) if (im.at + im.nx * im.ny <= (int) rr) po += std::max(im.nx, im.ny) - im.nx * im.ny;
+            m.set_pos_off(po);
             S.cur.assign(T.begin(), T.begin() + rr);
             L = rr;
         }
         out.n_reused = (int) L;
         // ---- prefill T[L..N): forward_n chunks (+ MTP pairs); checkpoint after N - 1 tokens
         int nl = 0;
-        auto feed = [&](int a, int e) {
+        auto feed_text = [&](int a, int e) {
             if (m.pchunk() > 0 && e - a > NM && !getenv("G9_PREFILL_N")) { m.prefill(&T[a], e - a, mtp_d_ > 0); return; }   // GEMM prefill
             while (a < e) {
                 const int n = std::min(NM, e - a);
@@ -297,6 +328,17 @@ private:
                 }
                 nl = n; a += n;
             }
+        };
+        auto feed = [&](int a, int e) {   // T[a, e): text runs and whole images
+            for (auto & im : j.r.imgs) {
+                const int b = im.at, z = im.at + im.nx * im.ny;
+                if (z <= a || b >= e) continue;
+                if (b < a || z > e) throw std::runtime_error("internal: a prefill range cuts an image");
+                if (a < b) feed_text(a, b);
+                m.prefill_embd(im.embd->data(), im.nx, im.ny, mtp_d_ > 0);
+                a = z;
+            }
+            if (a < e) feed_text(a, e);
         };
         if ((int) L < N - 1) { feed((int) L, N - 1); S.ck->save(std::vector<int32_t>(T.begin(), T.end() - 1), st); }
         feed(N - 1, N);
@@ -494,10 +536,10 @@ static std::string rand_id(const char * pre) {
 int main(int argc, char ** argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: g9-server MODEL.gguf [--host H] [--port P] [--ctx N] [--mtp D] [--mtp-file F] [--alias NAME] [--no-think]\n"
-                        "                 [--kv q8_0] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B]\n");
+                        "                 [--kv q8_0] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]\n");
         return 1;
     }
-    std::string host = "127.0.0.1", alias, mtp_file, api_key;
+    std::string host = "127.0.0.1", alias, mtp_file, api_key, mmproj;
     int port = 8080, n_ctx = 32768, mtp_d = 0, n_slots = 1, bmax = 4;
     bool think_default = true, kv_q8 = false;
     for (int i = 2; i < argc; ++i) {
@@ -526,11 +568,15 @@ int main(int argc, char ** argv) {
         else if (a == "--kv") kv_q8 = next() == "q8_0";
         else if (a == "--slots") n_slots = std::max(1, std::stoi(next()));
         else if (a == "--batch-max") bmax = std::max(1, std::stoi(next()));
+        else if (a == "--mmproj") mmproj = next();
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
     }
     if (alias.empty()) { alias = argv[1]; alias = alias.substr(alias.find_last_of('/') + 1); }
     Engine eng(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax);
     Text & tx = *eng.tx;
+    std::unique_ptr<Vision> vis;   // --mmproj: image input; encoding is serialised (one mtmd context)
+    std::mutex vis_mu;
+    if (!mmproj.empty()) vis = std::make_unique<Vision>(mmproj, tx);
 
     httplib::Server svr;
     if (!api_key.empty())   // every route but /health needs "Authorization: Bearer KEY" (compared in constant time)
@@ -565,7 +611,23 @@ int main(int argc, char ** argv) {
         bool stream = false;
         try {
             common_chat_templates_inputs in;
-            in.messages = common_chat_msgs_parse_oaicompat(common_json::parse(body.at("messages").dump()));
+            std::vector<std::string> images;   // file bytes, in prompt order
+            json msgs = body.at("messages");
+            for (auto & msg : msgs) {
+                if (!msg.contains("content") || !msg["content"].is_array()) continue;
+                for (auto & part : msg["content"]) {
+                    if (!part.is_object() || part.value("type", "") != "image_url") continue;
+                    if (!vis) throw std::runtime_error("image input needs the server started with --mmproj");
+                    const json & iu = part["image_url"];
+                    const std::string url = iu.is_string() ? iu.get<std::string>() : iu.value("url", "");
+                    const size_t comma = url.find(',');
+                    if (url.rfind("data:", 0) != 0 || comma == std::string::npos || url.substr(0, comma).find(";base64") == std::string::npos)
+                        throw std::runtime_error("image_url: only base64 data: URLs are supported");
+                    images.push_back(b64_decode(url.substr(comma + 1)));
+                    part = json{{"type", "media_marker"}, {"text", vis->marker()}};
+                }
+            }
+            in.messages = common_chat_msgs_parse_oaicompat(common_json::parse(msgs.dump()));
             if (body.contains("tools") && !body["tools"].is_null()) in.tools = common_chat_tools_parse_oaicompat(common_json::parse(body["tools"].dump()));
             if (body.contains("tool_choice") && body["tool_choice"].is_string()) in.tool_choice = common_chat_tool_choice_parse_oaicompat(body["tool_choice"].get<std::string>());
             in.parallel_tool_calls = body.value("parallel_tool_calls", false);
@@ -579,7 +641,27 @@ int main(int argc, char ** argv) {
             *cp = common_chat_templates_apply(tx.templates(), in);
             *pp = common_chat_parser_params(*cp);
             pp->parser = cp->parser;
-            toks = tx.prompt_tokens(*cp);
+            if (images.empty()) toks = tx.prompt_tokens(*cp);
+            else {   // text tokens + image rows (encoded here, on the CPU, outside the engine thread)
+                std::vector<VisionSeg> segs;
+                const auto te = clk::now();
+                int hits = 0;
+                { std::lock_guard<std::mutex> lk(vis_mu); segs = vis->segments(*cp, images, eng.n_embd()); hits = vis->cache_hits; }
+                const double ems = std::chrono::duration<double, std::milli>(clk::now() - te).count();
+                for (auto & s : segs) {
+                    if (!s.image) { toks.insert(toks.end(), s.toks.begin(), s.toks.end()); continue; }
+                    ImgSpan im;
+                    im.at = (int) toks.size(); im.nx = s.nx; im.ny = s.ny;
+                    uint64_t h = 1469598103934665603ull;   // FNV-1a of the image id (SHA-256 hex), then one id a row
+                    for (unsigned char c : s.id) { h ^= c; h *= 1099511628211ull; }
+                    for (int k = 0; k < s.nx * s.ny; ++k)
+                        toks.push_back(-1 - (int32_t) (((h + (uint64_t) k * 0x9E3779B97F4A7C15ull) >> 33) & 0x3FFFFFFF));
+                    im.embd = std::make_shared<const std::vector<float>>(std::move(s.embd));
+                    g.imgs.push_back(im);
+                }
+                fprintf(stderr, "g9-server: %zu image%s (%d from the encoder cache) in %.0f ms (CPU encoder), %zu prompt tokens\n", images.size(),
+                        images.size() == 1 ? "" : "s", hits, ems, toks.size());
+            }
             stream = body.value("stream", false);
             g.sp.temp = body.value("temperature", 0.6f);
             g.sp.top_p = body.value("top_p", 0.95f);
@@ -671,6 +753,9 @@ int main(int argc, char ** argv) {
         });
     });
     fprintf(stderr, "g9-server: %s on http://%s:%d (ctx %d a slot, %d slots, mtp %d)\n", alias.c_str(), host.c_str(), port, n_ctx, eng.n_slots(), mtp_d);
+    // httplib sets SO_REUSEPORT only (Linux): a restart could not bind over the last server's TIME_WAIT connections,
+    // and two servers could share one port. SO_REUSEADDR: rebind after a restart, a live listener still blocks it.
+    svr.set_socket_options([](auto s) { int one = 1; setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *) &one, sizeof one); });
     if (!svr.listen(host, port)) { fprintf(stderr, "g9-server: cannot listen on %s:%d\n", host.c_str(), port); return 1; }
     return 0;
 }

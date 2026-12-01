@@ -1,0 +1,195 @@
+// g9-vkld MODEL.gguf MMPROJ.gguf CASES.txt REF.vref [--ref] [-n N] [--ctx N] [--threads N]
+// The image-input quality gate against llama.cpp. CASES.txt: one case a line, "IMG[,IMG...]<TAB>PROMPT" (the images
+// go before the prompt in one user turn; thinking off).
+// --ref: llama.cpp (vendored, CPU) runs every case with its own mtmd evaluation (encoder, positions, chunking),
+//        greedy-generates N tokens and writes their logits to REF.vref.
+// else:  Ruby (our prefill_embd / decode, the same CPU encoder) runs every case, teacher-forced on the reference's
+//        tokens, and reports KLD(llama.cpp || Ruby) and same-top over those positions, per case and overall.
+#include "gguf_file.h"
+#include "config.h"
+#include "qwen35.h"
+#include "text.h"
+#include "vision.h"
+#include "chat.h"
+#include "llama.h"
+#include "mtmd.h"
+#include "mtmd-helper.h"
+#include <hip/hip_runtime.h>
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace g9;
+using clk = std::chrono::steady_clock;
+
+struct Case { std::vector<std::string> images, files; std::string prompt; };
+
+static std::string slurp(const std::string & f) {
+    std::ifstream in(f, std::ios::binary);
+    if (!in) throw std::runtime_error("cannot read " + f);
+    std::stringstream ss; ss << in.rdbuf(); return ss.str();
+}
+
+static std::vector<Case> load_cases(const std::string & path) {
+    std::vector<Case> cs;
+    std::ifstream in(path);
+    std::string line;
+    const std::string dir = path.find('/') == std::string::npos ? "" : path.substr(0, path.rfind('/') + 1);
+    while (std::getline(in, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        const size_t tab = line.find('\t');
+        if (tab == std::string::npos) throw std::runtime_error("case line without a tab: " + line);
+        Case c;
+        std::stringstream ss(line.substr(0, tab));
+        std::string f;
+        while (std::getline(ss, f, ',')) { c.files.push_back(f); c.images.push_back(slurp(f[0] == '/' ? f : dir + f)); }
+        c.prompt = line.substr(tab + 1);
+        cs.push_back(c);
+    }
+    return cs;
+}
+
+static common_chat_params case_params(const Text & tx, const Vision & vis, const Case & c) {
+    std::string content;
+    for (size_t i = 0; i < c.images.size(); ++i) content += vis.marker();
+    content += c.prompt;
+    return tx.chat_params({{"user", content}}, true, false);
+}
+
+int main(int argc, char ** argv) {
+    if (argc < 5) { fprintf(stderr, "usage: g9-vkld MODEL.gguf MMPROJ.gguf CASES.txt REF.vref [--ref] [-n N] [--ctx N] [--threads N]\n"); return 1; }
+    bool ref = false;
+    int n_gen = 64, n_ctx = 8192, nth = (int) std::thread::hardware_concurrency();
+    for (int i = 5; i < argc; ++i) {
+        if (!strcmp(argv[i], "--ref")) ref = true;
+        else if (!strcmp(argv[i], "-n")) n_gen = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--ctx")) n_ctx = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--threads")) nth = atoi(argv[++i]);
+        else { fprintf(stderr, "unknown arg %s\n", argv[i]); return 1; }
+    }
+    const std::vector<Case> cases = load_cases(argv[3]);
+    Text tx(argv[1]);
+    const int V = tx.n_vocab();
+
+    if (ref) {   // ---- llama.cpp reference (CPU)
+        llama_model_params mp = llama_model_default_params();
+        mp.n_gpu_layers = 0;
+        llama_model * model = llama_model_load_from_file(argv[1], mp);
+        if (!model) { fprintf(stderr, "g9-vkld: llama.cpp could not load %s\n", argv[1]); return 1; }
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx = n_ctx; cp.n_batch = 2048; cp.n_ubatch = 2048; cp.n_threads = nth; cp.n_threads_batch = nth;
+        Vision vis(argv[2], model, nth);
+        std::ofstream out(argv[4], std::ios::binary);
+        out.write("g9vref01", 8);
+        const int32_t nc = (int32_t) cases.size();
+        out.write((const char *) &nc, 4); out.write((const char *) &V, 4);
+        for (size_t ci = 0; ci < cases.size(); ++ci) {
+            llama_context * lctx = llama_init_from_model(model, cp);
+            if (!lctx) { fprintf(stderr, "g9-vkld: no llama context\n"); return 1; }
+            const auto p = case_params(tx, vis, cases[ci]);
+            mtmd_input_chunks * ch = vis.chunks(p, cases[ci].images);
+            const size_t n_prompt = mtmd_helper_get_n_tokens(ch);
+            const auto t0 = clk::now();
+            llama_pos np = 0;
+            if (mtmd_helper_eval_chunks(vis.ctx(), lctx, ch, 0, 0, cp.n_batch, true, &np) != 0) { fprintf(stderr, "g9-vkld: eval failed\n"); return 1; }
+            mtmd_input_chunks_free(ch);
+            const double tp = std::chrono::duration<double>(clk::now() - t0).count();
+            std::vector<int32_t> toks;
+            std::vector<float> rows;
+            for (int i = 0; i < n_gen; ++i) {
+                const float * lg = llama_get_logits_ith(lctx, -1);
+                rows.insert(rows.end(), lg, lg + V);
+                int32_t t = (int32_t) (std::max_element(lg, lg + V) - lg);
+                toks.push_back(t);
+                if (tx.is_eog(t)) break;
+                llama_batch b = llama_batch_get_one(&toks.back(), 1);
+                if (llama_decode(lctx, b) != 0) { fprintf(stderr, "g9-vkld: decode failed\n"); return 1; }
+            }
+            const int32_t n = (int32_t) toks.size(), npr = (int32_t) n_prompt;
+            out.write((const char *) &npr, 4); out.write((const char *) &n, 4);
+            out.write((const char *) toks.data(), (size_t) n * 4);
+            out.write((const char *) rows.data(), rows.size() * 4);
+            std::string txt;
+            for (int32_t t : toks) txt += tx.piece(t);
+            fprintf(stderr, "ref case %zu: %zu prompt tokens (positions %d), prefill %.1f s, %d tokens: %.80s\n", ci, n_prompt, (int) np, tp, n,
+                    txt.c_str());
+            llama_free(lctx);
+        }
+        llama_model_free(model);
+        return 0;
+    }
+
+    // ---- Ruby vs the reference
+    std::ifstream in(argv[4], std::ios::binary);
+    char magic[9] = {0};
+    in.read(magic, 8);
+    int32_t nc = 0, rv = 0;
+    in.read((char *) &nc, 4); in.read((char *) &rv, 4);
+    if (!in || strcmp(magic, "g9vref01") || nc != (int32_t) cases.size() || rv != V) { fprintf(stderr, "g9-vkld: %s does not match the cases / vocab\n", argv[4]); return 1; }
+    GGUFFile f;
+    f.open(argv[1]);
+    ModelConfig mc = load_config(f);
+    if (mc.arch != Arch::QWEN35) { fprintf(stderr, "g9-vkld: only qwen35 so far\n"); return 1; }
+    QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = false;
+    Qwen35 m(f, mc.qwen, o);
+    Vision vis(argv[2], tx, nth);
+    std::vector<float> row(V);
+    double sk = 0, sk2 = 0; long nk = 0, same = 0;
+    std::vector<double> all;
+    for (int ci = 0; ci < nc; ++ci) {
+        int32_t npr = 0, n = 0;
+        in.read((char *) &npr, 4); in.read((char *) &n, 4);
+        std::vector<int32_t> toks(n);
+        std::vector<float> rows((size_t) n * V);
+        in.read((char *) toks.data(), (size_t) n * 4);
+        in.read((char *) rows.data(), rows.size() * 4);
+        m.reset();
+        const auto p = case_params(tx, vis, cases[ci]);
+        const auto segs = vis.segments(p, cases[ci].images, mc.qwen.n_embd);
+        int ntok = 0;
+        const float * lg = nullptr;
+        for (auto & s : segs) {
+            if (s.image) { lg = m.prefill_embd(s.embd.data(), s.nx, s.ny, false); ntok += s.nx * s.ny; }
+            else if (!s.toks.empty()) { lg = m.prefill(s.toks.data(), (int) s.toks.size(), false); ntok += (int) s.toks.size(); }
+        }
+        if (ntok != npr) { fprintf(stderr, "g9-vkld: case %d: %d prompt tokens, the reference had %d\n", ci, ntok, npr); return 1; }
+        double ck = 0; int cs = 0;
+        for (int i = 0; i < n; ++i) {
+            G9_CK(hipStreamSynchronize(m.stream()));   // the engine's stream is non-blocking: wait before reading
+            G9_CK(hipMemcpy(row.data(), lg, (size_t) V * 4, hipMemcpyDeviceToHost));
+            const float * r = rows.data() + (size_t) i * V;
+            const float mr = *std::max_element(r, r + V), mo = *std::max_element(row.begin(), row.end());
+            double zr = 0, zo = 0;
+            for (int k = 0; k < V; ++k) { zr += std::exp((double) r[k] - mr); zo += std::exp((double) row[k] - mo); }
+            const double lzr = std::log(zr), lzo = std::log(zo);
+            double kl = 0;
+            for (int k = 0; k < V; ++k) {
+                const double lp = r[k] - mr - lzr, lq = row[k] - mo - lzo;
+                kl += std::exp(lp) * (lp - lq);
+            }
+            kl = std::max(0.0, kl);
+            const int tr = (int) (std::max_element(r, r + V) - r), to = (int) (std::max_element(row.begin(), row.end()) - row.begin());
+            ck += kl; cs += tr == to;
+            sk += kl; sk2 += kl * kl; ++nk; same += tr == to; all.push_back(kl);
+            if (i + 1 < n) lg = m.decode(toks[i]);
+        }
+        std::string fl;
+        for (auto & x : cases[ci].files) fl += (fl.empty() ? "" : ",") + x;
+        printf("case %d (%s): %d prompt tokens, %d positions, mean KLD %.6f, same top %.1f %%\n", ci, fl.c_str(), npr, n, ck / std::max(1, n),
+               100.0 * cs / std::max(1, n));
+    }
+    std::sort(all.begin(), all.end());
+    const double mean = sk / std::max(1L, nk), sd = nk > 1 ? std::sqrt(std::max(0.0, sk2 / nk - mean * mean) / (nk - 1)) : 0;
+    const double st = 100.0 * same / std::max(1L, nk);
+    printf("Mean KLD: %.6f +- %.6f   median %.6f   p99 %.6f   max %.6f   Same top p: %.3f %% (%ld positions)   IMAGE KLD GATE %s (mean <= 0.01, same top >= 95%%)\n",
+           mean, sd, all.empty() ? 0 : all[all.size() / 2], all.empty() ? 0 : all[std::min(all.size() - 1, all.size() * 99 / 100)],
+           all.empty() ? 0 : all.back(), st, nk, mean <= 0.01 && st >= 95.0 ? "PASS" : "FAIL");
+    return 0;
+}

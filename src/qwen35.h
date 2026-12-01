@@ -33,6 +33,10 @@ public:
     int n_vocab() const { return c_.n_vocab; }
     int n_ctx() const { return o_.n_ctx; }
     int n_past() const { return n_past_; }
+    // RoPE position of KV row i is i + pos_off() for text. An image of n embedding rows on an nx x ny grid advances
+    // the position by max(nx, ny), not n (llama.cpp mtmd M-RoPE), so pos_off() <= 0 after images. Per slot.
+    int pos_off() const { return pos_off_; }
+    void set_pos_off(int o) { pos_off_ = o; }
 
     void reset();                                   // empty sequence: zero GDN/conv state, KV length 0 (the current slot)
     // slots (QwenOptions::n_slots): every call below works on the current slot's sequence. Switching is O(1) (the
@@ -69,7 +73,7 @@ public:
     // the MTP head on n (1..NMAX) pairs (h rows on the device, n_embd apart; tokens) at MTP positions pos0 ..
     // pos0 + n - 1 (its own KV cache). Leaves the last pair's shared-head-normed hidden in mtp_h(); returns the
     // last pair's device logits (nullptr unless want_logits).
-    const float * mtp(const float * h, const int32_t * toks, int n, int pos0, bool want_logits);
+    const float * mtp(const float * h, const int32_t * toks, int n, int pos0, bool want_logits, const float * embd = nullptr);   // embd (host): input rows instead of toks
     const float * mtp_h() const { return mtph_.as<float>(); }
     hipEvent_t prof_lm = nullptr;                   // G9_MTP_PROF (g9-gen): recorded before the lm_head of forward_n / mtp
     int mtp_vocab = 0;                              // > 0: the draft lm_head scores only ids 0 .. mtp_vocab - 1 (BPE merge order)
@@ -85,6 +89,11 @@ public:
     // token's device logits.
     int pchunk() const { return pm_; }
     const float * prefill(const int32_t * toks, int n, bool mtp_pairs, float * all_logits = nullptr);
+    // an image: n = nx * ny embedding rows (host, n_embd floats each, row-major over the grid) at KV rows n_past ..
+    // n_past + n - 1, M-RoPE positions (p, p + row, p + col, 0) with p = n_past + pos_off; then pos_off += max(nx, ny)
+    // - n. mtp_pairs: the MTP head gets the image rows as its embedding input. Committed. Returns the last row's
+    // device logits.
+    const float * prefill_embd(const float * embd, int nx, int ny, bool mtp_pairs);
 
 private:
     void layer_gdn(int il);
@@ -98,6 +107,7 @@ private:
     std::vector<DevBuf> & st_ssm(int s) { return s == slot_ ? ssm_ : park_[s].ssm; }
     std::vector<DevBuf> & st_conv(int s) { return s == slot_ ? conv_ : park_[s].conv; }
     int & st_np(int s) { return s == slot_ ? n_past_ : park_[s].n_past; }
+    int & st_po(int s) { return s == slot_ ? pos_off_ : park_[s].pos_off; }
     int mv_cols_ = NMAX;                   // matvec (not GEMM) up to this many columns (decode_batch: BMAX)
     void mv(const std::string & name, const float * x, int64_t K, float * out, int nt = 1);   // quantise x (if needed) + matvec
     // several matrices on the same x; a prefill chunk runs them as one GEMM (G9_GEMM_NOFUSE=1: separately)
@@ -118,6 +128,9 @@ private:
     const TensorInfo * emb_ = nullptr;
     hipStream_t st_ = nullptr;
     int n_past_ = 0;
+    int pos_off_ = 0;                      // RoPE position - KV row (images)
+    const int * img_pos_ = nullptr;        // device, 4 ints a token: per-token M-RoPE positions of the current chunk (prefill_embd)
+    DevBuf posb_;                          // img_pos_ storage
 
     // per layer state
     std::vector<DevBuf> kv_k_, kv_v_;      // f16 [n_ctx][n_head_kv][head_dim], attention layers
@@ -148,7 +161,7 @@ private:
     struct SlotState {                     // a parked slot's sequence state (the current slot's lives in the members)
         std::vector<DevBuf> kv_k, kv_v, ssm, conv;
         DevBuf hpend, cl;
-        int n_past = 0;
+        int n_past = 0, pos_off = 0;
     };
     std::vector<SlotState> park_;          // n_slots entries; park_[slot_] is empty while slot_ is current
     int slot_ = 0;

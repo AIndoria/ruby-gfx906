@@ -43,6 +43,8 @@ public:
                                      std::string * rendered = nullptr) const;
 
     common_chat_templates * templates() const { return tmpl_; }
+    llama_model * model() const { return model_; }   // vocab only (the vision encoder needs it for the vocab / n_embd)
+    common_chat_params chat_params(const std::vector<ChatMsg> & msgs, bool add_generation_prompt, bool enable_thinking) const;
     std::vector<int32_t> prompt_tokens(const common_chat_params & p) const;   // a rendered template's tokens
 
 private:
