@@ -281,3 +281,5 @@ date,commit,model,metric,value,fork_value,kld_mean,ctx,power_w,notes
 2026-12-01,9eed694,Inkling-UD-Q4_K_XL,prefill,151.7,,0.005823,397,190,single run; 397-token prompt in chunks of 128 incl. first-call cost; token by token 54.5
 2026-12-01,9eed694,Inkling-GSQ-IQ3_S,kld,0.004844,,0.004844,0,,--prefill (chunks of 128) identical to decode; same top 97.353 %; gate PASS
 2026-12-01,9eed694,Inkling-UD-Q4_K_XL,kld,0.005823,,0.005823,0,,--prefill (chunks of 128) identical to decode; same top 97.353 %; gate PASS
+2026-12-01,f9d5097,Inkling-GSQ-IQ3_S,prefill,161.9,,0.004844,397,190,single run; 397-token prompt in chunks of 128 incl. first-call cost; experts one launch a matrix
+2026-12-01,f9d5097,Inkling-UD-Q4_K_XL,prefill,200.3,,0.005823,397,190,single run; 397-token prompt in chunks of 128 incl. first-call cost; experts one launch a matrix

@@ -388,12 +388,13 @@ At long context:
 
 | | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
 |---|--:|--:|--:|--:|---|
-| prefill at 0K | **127.2** |  |  | 0.00484 | 2026-12-01 · `9eed694` |
+| prefill at 0K | **161.9** |  |  | 0.00484 | 2026-12-01 · `f9d5097` |
 
-<details><summary>All 17 runs</summary>
+<details><summary>All 18 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-01 | `f9d5097` | prefill | 0K | 161.9 |  | 0.00484 | single run; 397-token prompt in chunks of 128 incl. first-call cost; experts one launch a matrix |
 | 2026-12-01 | `9eed694` | kld | empty | 0.004844 |  | 0.00484 | --prefill (chunks of 128) identical to decode; same top 97.353 %; gate PASS |
 | 2026-12-01 | `9eed694` | prefill | 0K | 127.2 |  | 0.00484 | single run; 397-token prompt in chunks of 128 incl. first-call cost; token by token 61.5 |
 | 2026-12-01 | `8365f51` | kld | empty | 0.004844 |  | 0.00484 | depth-mix dots in 9 chunks; 4 x 512 vs llama.cpp -ub 1; same top 97.353 %; gate PASS |
@@ -425,12 +426,13 @@ At long context:
 
 | | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
 |---|--:|--:|--:|--:|---|
-| prefill at 0K | **151.7** |  |  | 0.00582 | 2026-12-01 · `9eed694` |
+| prefill at 0K | **200.3** |  |  | 0.00582 | 2026-12-01 · `f9d5097` |
 
-<details><summary>All 17 runs</summary>
+<details><summary>All 18 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-01 | `f9d5097` | prefill | 0K | 200.3 |  | 0.00582 | single run; 397-token prompt in chunks of 128 incl. first-call cost; experts one launch a matrix |
 | 2026-12-01 | `9eed694` | kld | empty | 0.005823 |  | 0.00582 | --prefill (chunks of 128) identical to decode; same top 97.353 %; gate PASS |
 | 2026-12-01 | `9eed694` | prefill | 0K | 151.7 |  | 0.00582 | single run; 397-token prompt in chunks of 128 incl. first-call cost; token by token 54.5 |
 | 2026-12-01 | `8365f51` | kld | empty | 0.005823 |  | 0.00582 | depth-mix dots in 9 chunks; 4 x 512 vs llama.cpp -ub 1; same top 97.353 %; gate PASS |
