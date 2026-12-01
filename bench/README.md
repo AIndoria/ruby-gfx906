@@ -31,6 +31,7 @@ the mean KL divergence of Ruby's output against a llama.cpp reference (lower is 
 | MTP depth 1 verify a cycle, ms (lower is better) | **32.42** |  |  | 0.00055 | 2026-11-30 · `3bb62bf` |
 | pp24 | **61.1** |  |  |  | 2026-11-30 · `ab8ae71` |
 | pp8 | **62.5** |  |  |  | 2026-11-30 · `ab8ae71` |
+| Server, 4 requests at once (total) | **58.3** |  |  | 0.00055 | 2026-12-01 · `cfadc29` |
 
 At long context:
 
@@ -43,10 +44,13 @@ At long context:
 | Decode at 128K | **17.3** |  |  |  | 2026-11-30 · `2577fe6` |
 | Decode at 258K | **11.9** |  |  |  | 2026-11-30 · `2577fe6` |
 
-<details><summary>All 77 runs</summary>
+<details><summary>All 80 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-01 | `cfadc29` | Server, requests at once (total) | empty | 54.3 |  | 0.00055 | 6 requests on 4 slots (2 wait); g9-server --ctx 8192 --slots 4 --mtp 2; 128 tokens a request; greedy; total tok/s; all identical to alone |
+| 2026-12-01 | `cfadc29` | Server, requests at once (total) | empty | 58.3 |  | 0.00055 | 4 requests; g9-server --ctx 8192 --slots 4 --mtp 2; 128 tokens a request; greedy; total tok/s incl. prefill and HTTP; all identical to alone |
+| 2026-12-01 | `cfadc29` | Server, requests at once (total) | empty | 46.9 |  | 0.00055 | 2 requests; g9-server --ctx 8192 --slots 4 --mtp 2; 128 tokens a request; greedy; total tok/s incl. prefill and HTTP; all identical to alone |
 | 2026-11-30 | `5c63bb7` | Decode, parallel requests (total) | empty | 57.9 |  | 0.00055 | 8 slots; g9-gen --batch 8; 64 tokens a slot; 7.2 tok/s a slot; 1.51x one slot alone (38.3); 8 of 8 slots token-identical to alone |
 | 2026-11-30 | `5c63bb7` | Decode, parallel requests (total) | empty | 74.2 |  | 0.00055 | 4 slots; g9-gen --batch 4; 64 tokens a slot; 18.6 tok/s a slot; 1.93x one slot alone (38.4); 4 of 4 slots token-identical to alone |
 | 2026-11-30 | `5c63bb7` | Decode, parallel requests (total) | empty | 57.8 |  | 0.00055 | 2 slots; g9-gen --batch 2; 64 tokens a slot; 28.9 tok/s a slot; 1.51x one slot alone (38.4); 2 of 2 slots token-identical to alone |
