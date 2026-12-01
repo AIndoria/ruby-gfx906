@@ -265,3 +265,15 @@ date,commit,model,metric,value,fork_value,kld_mean,ctx,power_w,notes
 2026-12-01,a2fcc13,Inkling-UD-Q4_K_XL,decode,52.4,,0.005379,0,190,run 2 of 2; upstream llama.cpp a866b4a tg128 same session 28.02
 2026-12-01,a2fcc13,Inkling-GSQ-IQ3_S,kld,0.005101,,0.005101,0,,fused attention path; 4 x 512 vs llama.cpp -ub 1; same top 96.569 %; gate PASS
 2026-12-01,a2fcc13,Inkling-UD-Q4_K_XL,kld,0.005379,,0.005379,0,,fused attention path; 4 x 512 vs llama.cpp -ub 1; same top 97.353 %; gate PASS
+2026-12-01,5038d6f,Inkling-GSQ-IQ3_S,decode,65.4,,0.005101,0,190,run 1 of 2; norms write q8_1 + SiTU q8_1 + rank router (bit-exact); upstream llama.cpp a866b4a tg128 same session 28.83
+2026-12-01,5038d6f,Inkling-GSQ-IQ3_S,decode,65.7,,0.005101,0,190,run 2 of 2; upstream llama.cpp a866b4a tg128 same session 29.00
+2026-12-01,5038d6f,Inkling-UD-Q4_K_XL,decode,57.1,,0.005379,0,190,run 1 of 2; upstream llama.cpp a866b4a tg128 same session 28.19
+2026-12-01,5038d6f,Inkling-UD-Q4_K_XL,decode,57.0,,0.005379,0,190,run 2 of 2; upstream llama.cpp a866b4a tg128 same session 27.96
+2026-12-01,5038d6f,Inkling-GSQ-IQ3_S,kld,0.005101,,0.005101,0,,bit-exact vs 38d6b2d; 4 x 512 vs llama.cpp -ub 1; same top 96.569 %; gate PASS
+2026-12-01,5038d6f,Inkling-UD-Q4_K_XL,kld,0.005379,,0.005379,0,,bit-exact vs 38d6b2d; 4 x 512 vs llama.cpp -ub 1; same top 97.353 %; gate PASS
+2026-12-01,8365f51,Inkling-GSQ-IQ3_S,decode,67.5,,0.004844,0,190,run 1 of 2; depth-mix dots in 9 chunks; same session as the 5038d6f rows; upstream 28.83
+2026-12-01,8365f51,Inkling-GSQ-IQ3_S,decode,67.6,,0.004844,0,190,run 2 of 2; upstream 29.00
+2026-12-01,8365f51,Inkling-UD-Q4_K_XL,decode,58.8,,0.005823,0,190,run 1 of 2; same session as the 5038d6f rows; upstream 28.19
+2026-12-01,8365f51,Inkling-UD-Q4_K_XL,decode,58.9,,0.005823,0,190,run 2 of 2; upstream 27.96
+2026-12-01,8365f51,Inkling-GSQ-IQ3_S,kld,0.004844,,0.004844,0,,depth-mix dots in 9 chunks; 4 x 512 vs llama.cpp -ub 1; same top 97.353 %; gate PASS
+2026-12-01,8365f51,Inkling-UD-Q4_K_XL,kld,0.005823,,0.005823,0,,depth-mix dots in 9 chunks; 4 x 512 vs llama.cpp -ub 1; same top 97.353 %; gate PASS

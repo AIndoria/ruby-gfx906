@@ -381,13 +381,19 @@ At long context:
 
 | | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
 |---|--:|--:|--:|--:|---|
-| Decode | **58.8** |  |  | 0.0051 | 2026-12-01 · `a2fcc13` |
-| kld | **0.005101** |  |  | 0.0051 | 2026-12-01 · `a2fcc13` |
+| Decode | **67.6** |  |  | 0.00484 | 2026-12-01 · `8365f51` |
+| kld | **0.004844** |  |  | 0.00484 | 2026-12-01 · `8365f51` |
 
-<details><summary>All 9 runs</summary>
+<details><summary>All 15 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-01 | `8365f51` | kld | empty | 0.004844 |  | 0.00484 | depth-mix dots in 9 chunks; 4 x 512 vs llama.cpp -ub 1; same top 97.353 %; gate PASS |
+| 2026-12-01 | `8365f51` | Decode | empty | 67.6 |  | 0.00484 | run 2 of 2; upstream 29.00 |
+| 2026-12-01 | `8365f51` | Decode | empty | 67.5 |  | 0.00484 | run 1 of 2; depth-mix dots in 9 chunks; same session as the 5038d6f rows; upstream 28.83 |
+| 2026-12-01 | `5038d6f` | kld | empty | 0.005101 |  | 0.0051 | bit-exact vs 38d6b2d; 4 x 512 vs llama.cpp -ub 1; same top 96.569 %; gate PASS |
+| 2026-12-01 | `5038d6f` | Decode | empty | 65.7 |  | 0.0051 | run 2 of 2; upstream llama.cpp a866b4a tg128 same session 29.00 |
+| 2026-12-01 | `5038d6f` | Decode | empty | 65.4 |  | 0.0051 | run 1 of 2; norms write q8_1 + SiTU q8_1 + rank router (bit-exact); upstream llama.cpp a866b4a tg128 same session 28.83 |
 | 2026-12-01 | `a2fcc13` | kld | empty | 0.005101 |  | 0.0051 | fused attention path; 4 x 512 vs llama.cpp -ub 1; same top 96.569 %; gate PASS |
 | 2026-12-01 | `a2fcc13` | Decode | empty | 58.8 |  | 0.0051 | run 2 of 5; upstream llama.cpp a866b4a tg128 same session 28.77 |
 | 2026-12-01 | `a2fcc13` | Decode | empty | 51.9 |  | 0.0051 | run 1 of 5 (outlier unexplained; runs 2-5 58.7-58.8); fused attention path; upstream llama.cpp a866b4a tg128 same session 28.90 |
@@ -404,13 +410,19 @@ At long context:
 
 | | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
 |---|--:|--:|--:|--:|---|
-| Decode | **52.4** |  |  | 0.00538 | 2026-12-01 · `a2fcc13` |
-| kld | **0.005379** |  |  | 0.00538 | 2026-12-01 · `a2fcc13` |
+| Decode | **58.9** |  |  | 0.00582 | 2026-12-01 · `8365f51` |
+| kld | **0.005823** |  |  | 0.00582 | 2026-12-01 · `8365f51` |
 
-<details><summary>All 9 runs</summary>
+<details><summary>All 15 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-01 | `8365f51` | kld | empty | 0.005823 |  | 0.00582 | depth-mix dots in 9 chunks; 4 x 512 vs llama.cpp -ub 1; same top 97.353 %; gate PASS |
+| 2026-12-01 | `8365f51` | Decode | empty | 58.9 |  | 0.00582 | run 2 of 2; upstream 27.96 |
+| 2026-12-01 | `8365f51` | Decode | empty | 58.8 |  | 0.00582 | run 1 of 2; same session as the 5038d6f rows; upstream 28.19 |
+| 2026-12-01 | `5038d6f` | kld | empty | 0.005379 |  | 0.00538 | bit-exact vs 38d6b2d; 4 x 512 vs llama.cpp -ub 1; same top 97.353 %; gate PASS |
+| 2026-12-01 | `5038d6f` | Decode | empty | 57 |  | 0.00538 | run 2 of 2; upstream llama.cpp a866b4a tg128 same session 27.96 |
+| 2026-12-01 | `5038d6f` | Decode | empty | 57.1 |  | 0.00538 | run 1 of 2; upstream llama.cpp a866b4a tg128 same session 28.19 |
 | 2026-12-01 | `a2fcc13` | kld | empty | 0.005379 |  | 0.00538 | fused attention path; 4 x 512 vs llama.cpp -ub 1; same top 97.353 %; gate PASS |
 | 2026-12-01 | `a2fcc13` | Decode | empty | 52.4 |  | 0.00538 | run 2 of 2; upstream llama.cpp a866b4a tg128 same session 28.02 |
 | 2026-12-01 | `a2fcc13` | Decode | empty | 52.3 |  | 0.00538 | run 1 of 2; fused attention path; upstream llama.cpp a866b4a tg128 same session 28.12 |
