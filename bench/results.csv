@@ -259,3 +259,9 @@ date,commit,model,metric,value,fork_value,kld_mean,ctx,power_w,notes
 2026-12-01,7bf562d,Inkling-GSQ-IQ3_S,decode,54.4,,0.004467,0,190,run 2 of 2; upstream llama.cpp a866b4a tg128 same session 28.82
 2026-12-01,7bf562d,Inkling-UD-Q4_K_XL,decode,48.9,,0.006026,0,190,run 1 of 2; fused loop controls; upstream llama.cpp a866b4a tg128 same session 28.07
 2026-12-01,7bf562d,Inkling-UD-Q4_K_XL,decode,48.9,,0.006026,0,190,run 2 of 2; upstream llama.cpp a866b4a tg128 same session 28.10
+2026-12-01,a2fcc13,Inkling-GSQ-IQ3_S,decode,51.9,,0.005101,0,190,run 1 of 5 (outlier unexplained; runs 2-5 58.7-58.8); fused attention path; upstream llama.cpp a866b4a tg128 same session 28.90
+2026-12-01,a2fcc13,Inkling-GSQ-IQ3_S,decode,58.8,,0.005101,0,190,run 2 of 5; upstream llama.cpp a866b4a tg128 same session 28.77
+2026-12-01,a2fcc13,Inkling-UD-Q4_K_XL,decode,52.3,,0.005379,0,190,run 1 of 2; fused attention path; upstream llama.cpp a866b4a tg128 same session 28.12
+2026-12-01,a2fcc13,Inkling-UD-Q4_K_XL,decode,52.4,,0.005379,0,190,run 2 of 2; upstream llama.cpp a866b4a tg128 same session 28.02
+2026-12-01,a2fcc13,Inkling-GSQ-IQ3_S,kld,0.005101,,0.005101,0,,fused attention path; 4 x 512 vs llama.cpp -ub 1; same top 96.569 %; gate PASS
+2026-12-01,a2fcc13,Inkling-UD-Q4_K_XL,kld,0.005379,,0.005379,0,,fused attention path; 4 x 512 vs llama.cpp -ub 1; same top 97.353 %; gate PASS

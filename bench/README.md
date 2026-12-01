@@ -381,13 +381,16 @@ At long context:
 
 | | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
 |---|--:|--:|--:|--:|---|
-| Decode | **54.4** |  |  | 0.00447 | 2026-12-01 · `7bf562d` |
-| kld | **0.005684** |  |  | 0.00568 | 2026-12-01 · `3fb32bc` |
+| Decode | **58.8** |  |  | 0.0051 | 2026-12-01 · `a2fcc13` |
+| kld | **0.005101** |  |  | 0.0051 | 2026-12-01 · `a2fcc13` |
 
-<details><summary>All 6 runs</summary>
+<details><summary>All 9 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-01 | `a2fcc13` | kld | empty | 0.005101 |  | 0.0051 | fused attention path; 4 x 512 vs llama.cpp -ub 1; same top 96.569 %; gate PASS |
+| 2026-12-01 | `a2fcc13` | Decode | empty | 58.8 |  | 0.0051 | run 2 of 5; upstream llama.cpp a866b4a tg128 same session 28.77 |
+| 2026-12-01 | `a2fcc13` | Decode | empty | 51.9 |  | 0.0051 | run 1 of 5 (outlier unexplained; runs 2-5 58.7-58.8); fused attention path; upstream llama.cpp a866b4a tg128 same session 28.90 |
 | 2026-12-01 | `7bf562d` | Decode | empty | 54.4 |  | 0.00447 | run 2 of 2; upstream llama.cpp a866b4a tg128 same session 28.82 |
 | 2026-12-01 | `7bf562d` | Decode | empty | 54.5 |  | 0.00447 | run 1 of 2; fused loop controls; upstream llama.cpp a866b4a tg128 same session 28.77 |
 | 2026-12-01 | `3fb32bc` | kld | empty | 0.005684 |  | 0.00568 | grouped experts build; 4 x 512 vs llama.cpp -ub 1; same top 96.667 %; gate PASS |
@@ -401,13 +404,16 @@ At long context:
 
 | | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
 |---|--:|--:|--:|--:|---|
-| Decode | **48.9** |  |  | 0.00603 | 2026-12-01 · `7bf562d` |
-| kld | **0.005673** |  |  | 0.00567 | 2026-12-01 · `3fb32bc` |
+| Decode | **52.4** |  |  | 0.00538 | 2026-12-01 · `a2fcc13` |
+| kld | **0.005379** |  |  | 0.00538 | 2026-12-01 · `a2fcc13` |
 
-<details><summary>All 6 runs</summary>
+<details><summary>All 9 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-01 | `a2fcc13` | kld | empty | 0.005379 |  | 0.00538 | fused attention path; 4 x 512 vs llama.cpp -ub 1; same top 97.353 %; gate PASS |
+| 2026-12-01 | `a2fcc13` | Decode | empty | 52.4 |  | 0.00538 | run 2 of 2; upstream llama.cpp a866b4a tg128 same session 28.02 |
+| 2026-12-01 | `a2fcc13` | Decode | empty | 52.3 |  | 0.00538 | run 1 of 2; fused attention path; upstream llama.cpp a866b4a tg128 same session 28.12 |
 | 2026-12-01 | `7bf562d` | Decode | empty | 48.9 |  | 0.00603 | run 2 of 2; upstream llama.cpp a866b4a tg128 same session 28.10 |
 | 2026-12-01 | `7bf562d` | Decode | empty | 48.9 |  | 0.00603 | run 1 of 2; fused loop controls; upstream llama.cpp a866b4a tg128 same session 28.07 |
 | 2026-12-01 | `3fb32bc` | kld | empty | 0.005673 |  | 0.00567 | grouped experts build; 4 x 512 vs llama.cpp -ub 1; same top 97.157 %; gate PASS |
