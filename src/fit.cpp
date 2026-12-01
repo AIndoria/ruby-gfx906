@@ -10,7 +10,7 @@ namespace g9 {
 
 static constexpr size_t MB = 1u << 20;
 static constexpr int CHUNK = 1024;               // QwenOptions::prefill_chunk default
-static constexpr size_t SPARE = 1536 * MB;       // what the engine keeps free next to the prefill chunk (qwen35.hip)
+static constexpr size_t SPARE = 512 * MB;        // safety margin (measured peak: weights + KV + ~2.1 GB at chunk 1024)
 static constexpr size_t MISC = 384 * MB;         // logits, split-K partials, top-k, rocBLAS workspace
 
 static double gb(size_t b) { return b / 1e9; }
@@ -73,14 +73,20 @@ int fit_ctx(const FitPlan & p, int n_ctx, bool ctx_given, int n_slots, const std
     if (mx < 4096) {
         char b[1024];
         snprintf(b, sizeof b,
-                 "%s does not fit on this card: the weights need %.1f GB and %.1f GB is free (of %.1f GB).\n"
+                 "%s does not fit on this card: it needs %.1f GB with a minimal context (weights %.1f GB) and %.1f GB is free (of %.1f GB).\n"
                  "  Try a smaller quant (on a 16 GB card: an IQ3_XXS or IQ2_S file of Qwen3.8-27B), --mtp 0 to leave the\n"
                  "  MTP head off, or close other programs using the GPU.",
-                 name.c_str(), gb(p.weights + p.fixed + (size_t) n_slots * p.per_slot), gb(p.free), gb(p.total));
+                 name.c_str(), gb(p.need(4096, n_slots)), gb(p.weights), gb(p.free), gb(p.total));
         throw std::runtime_error(b);
     }
-    if (p.need(n_ctx, n_slots) <= p.free) return n_ctx;
+    auto summary = [&](int ctx) {
+        fprintf(stderr, "fit: weights %.1f GB + buffers %.1f GB + KV %.0f KiB a token x %d tokens%s: %.1f of %.1f GB free (most that fits: --ctx %d)\n",
+                gb(p.weights), gb(p.fixed + (size_t) n_slots * p.per_slot), (p.per_token + p.per_token_all) / 1024.0, ctx,
+                n_slots > 1 ? " x slots" : "", gb(p.need(ctx, n_slots)), gb(p.free), mx);
+    };
+    if (p.need(n_ctx, n_slots) <= p.free) { summary(n_ctx); return n_ctx; }
     if (!ctx_given) {
+        summary(mx);
         fprintf(stderr, "fit: --ctx %d does not fit in %.1f GB free; using --ctx %d (the most that fits%s)\n", n_ctx, gb(p.free), mx,
                 n_slots > 1 ? ", per slot" : "");
         return mx;
@@ -96,7 +102,7 @@ int fit_ctx(const FitPlan & p, int n_ctx, bool ctx_given, int n_slots, const std
 void vram_limit_from_env() {
     const char * e = getenv("G9_VRAM_LIMIT_GB");
     if (!e || !*e) return;
-    const size_t lim = (size_t) (atof(e) * 1e9), tot = device_total_bytes(), fr = device_free_bytes();
+    const size_t lim = (size_t) (atof(e) * 1073741824.0), tot = device_total_bytes(), fr = device_free_bytes();   // a "16 GB" card is 16 GiB
     if (lim >= tot) return;
     const size_t ballast = std::min(tot - lim, fr);
     void * p = nullptr;
@@ -107,7 +113,7 @@ void vram_limit_from_env() {
 void print_vram_use(const char * tool) {
     const size_t fr = device_free_bytes(), tot = device_total_bytes();
     const char * e = getenv("G9_VRAM_LIMIT_GB");
-    const size_t lim = e && *e ? std::min<size_t>((size_t) (atof(e) * 1e9), tot) : tot;
+    const size_t lim = e && *e ? std::min<size_t>((size_t) (atof(e) * 1073741824.0), tot) : tot;
     fprintf(stderr, "%s: VRAM %.1f of %.1f GB in use\n", tool, gb(lim > fr ? lim - fr : 0), gb(lim));
 }
 
