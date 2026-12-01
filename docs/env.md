@@ -67,6 +67,7 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | Variable | Default | What it does | When to use it | Status |
 |---|---|---|---|---|
 | `G9_INK_CHECK` | unset | On the first token of a sequence, runs each selected expert alone (`mv_q8`, one launch each) next to the grouped launch (`mv_q8_ids`) and prints the max difference of the gate_up and down outputs for every layer and slot. Syncs the host. | Checking the grouped expert kernels on a new file or type (expected: 0). | debug |
+| `G9_INK_UB` | 128 | Inkling: the most tokens a forward takes (the prompt chunk in g9-gen, g9-kld --prefill); 1 = the prompt token by token (decode path) |
 
 ## Generation tools (g9-gen, g9-server)
 

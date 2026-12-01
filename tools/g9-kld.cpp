@@ -44,8 +44,8 @@ int main(int argc, char ** argv) {
         QwenOptions o; o.n_ctx = (int) n_ctx; o.load_mtp = false; o.prefill_chunk = pf ? 512 : 0;
         qm.reset(new Qwen35(f, mc.qwen, o));
     } else {
-        if (pf) { fprintf(stderr, "g9-kld: --prefill is qwen35 only\n"); return 1; }
-        InkOptions o; o.n_ctx = (int) n_ctx;
+        InkOptions o; o.n_ctx = (int) n_ctx;   // --prefill: chunks of G9_INK_UB (128) tokens through Inkling::forward
+        if (getenv("G9_INK_UB")) o.n_ubatch = atoi(getenv("G9_INK_UB"));
         im.reset(new Inkling(f, mc.ink, o));
     }
     const int m_vocab = qm ? qm->n_vocab() : im->n_vocab();
@@ -68,7 +68,13 @@ int main(int argc, char ** argv) {
         if (pf) {
             std::vector<int32_t> in(n_ctx - 1);
             for (int j = 0; j < (int) n_ctx - 1; ++j) in[j] = (j == 0 && add_bos) ? bos : tk[j];
-            qm->prefill(in.data(), (int) n_ctx - 1, false, all.data());
+            if (qm) qm->prefill(in.data(), (int) n_ctx - 1, false, all.data());
+            else
+                for (int j0 = 0; j0 < (int) n_ctx - 1; j0 += im->n_ubatch()) {
+                    const int n = std::min(im->n_ubatch(), (int) n_ctx - 1 - j0);
+                    im->forward(in.data() + j0, n, true);
+                    for (int t = 0; t < n; ++t) im->logits_to_host(all.data() + (size_t) (j0 + t) * n_vocab, t);
+                }
         }
         for (int j = 0; j < (int) n_ctx - 1; ++j) {
             const int tok = (j == 0 && add_bos) ? bos : tk[j];

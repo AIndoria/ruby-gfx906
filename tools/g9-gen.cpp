@@ -75,14 +75,19 @@ int main(int argc, char ** argv) {
             return 1;
         }
         if ((int) toks.size() + n_gen > n_ctx) { fprintf(stderr, "prompt + n exceeds ctx %d\n", n_ctx); return 1; }
-        InkOptions io; io.n_ctx = n_ctx;
+        InkOptions io; io.n_ctx = n_ctx;   // the prompt in chunks of G9_INK_UB (128) tokens; 1: token by token
+        if (getenv("G9_INK_UB")) io.n_ubatch = atoi(getenv("G9_INK_UB"));
         try {
         Inkling m(f, mc.ink, io);
         print_vram_use("g9-gen");
         Sampler smp(sp, m.n_vocab());
         std::vector<float> lg(m.n_vocab());
         auto t0 = clk::now();
-        for (int32_t t : toks) { m.decode(t); smp.accept(t); }
+        for (size_t j0 = 0; j0 < toks.size(); j0 += m.n_ubatch()) {
+            const int n = (int) std::min(toks.size() - j0, (size_t) m.n_ubatch());
+            m.forward(toks.data() + j0, n, false);
+        }
+        for (int32_t t : toks) smp.accept(t);
         m.logits_to_host(lg.data());
         auto t1 = clk::now();
         if (!chat) printf("%s", prompt.c_str());
