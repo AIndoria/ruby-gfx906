@@ -67,16 +67,53 @@ FitPlan fit_qwen(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool k
     return p;
 }
 
+FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int ckpt) {
+    FitPlan p;
+    // weights as Inkling's constructor loads them: the dense attention / expert matrices and output repacked, the
+    // rest fp32 arrays, the embedding on the host
+    for (auto & t : f.tensors()) {
+        if (t.name == "token_embd.weight") continue;
+        const std::string & n = t.name;
+        bool mat = n == "output.weight" || n.find("_exps.weight") != std::string::npos;
+        for (const char * s : {".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".attn_output.weight", ".attn_gate.weight"})
+            mat = mat || n.find(s) != std::string::npos;
+        if (mat) p.weights += mat_bytes(t);
+        else p.weights += (((size_t) t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3] * 4 + 255) & ~(size_t) 255) + 256;
+    }
+    // the visits (blocks before the loop once, the loop loop_count times, the rest once): full ones keep n_ctx rows,
+    // SWA ones a ring of n_swa + n_ubatch rows
+    const int T = std::max(1, n_ubatch), HK = c.n_head_kv[0], D = c.head_dim, E = c.n_embd;
+    int n_full = 0, n_swa = 0;
+    for (int b = 0; b < c.n_block; ++b) {
+        const int k = (b >= c.loop_start && b < c.loop_end) ? c.loop_count : 1;
+        (c.is_swa[b] ? n_swa : n_full) += k;
+    }
+    const size_t row = (size_t) 2 * HK * D * 2;   // f16 K and V
+    p.per_token = (size_t) n_full * row;
+    const size_t ring = (size_t) n_swa * (c.n_swa + T) * row, conv = (size_t) (n_full + n_swa) * 3 * (2 * HK * D + 2 * E) * 4;
+    p.per_slot = ring + conv + (size_t) std::max(0, ckpt) * (ring + conv);
+    // chunk buffers, as sized in the constructor (the largest ones; the rest is in MISC)
+    const size_t F = c.expert_ff, KU = c.n_expert_used, rows = (size_t) T * KU + 7 * c.n_expert;
+    const size_t mx = std::max({(size_t) c.n_head[0] * D, (size_t) 2 * E, 2 * F});
+    p.fixed = (size_t) T * c.n_vocab * 4 + (size_t) (2 * c.n_eval + 8) * T * E * 4 + rows * (2 * F + E) * 4 +
+              (size_t) 8 * T * mx * 4 + (size_t) 11 * T * E * 4 + (size_t) T * std::max(c.rel_extent, c.n_swa) * c.n_head[0] * 4 + SPARE + MISC;
+    p.free = device_free_bytes();
+    p.total = device_total_bytes();
+    p.ink = true;
+    return p;
+}
+
 int fit_ctx(const FitPlan & p, int n_ctx, bool ctx_given, int n_slots, const std::string & model_path) {
     const int mx = p.max_ctx(n_slots);
     const std::string name = model_path.substr(model_path.find_last_of('/') + 1);
     if (mx < 4096) {
         char b[1024];
         snprintf(b, sizeof b,
-                 "%s does not fit on this card: it needs %.1f GB with a minimal context (weights %.1f GB) and %.1f GB is free (of %.1f GB).\n"
-                 "  Try a smaller quant (on a 16 GB card: an IQ3_XXS or IQ2_S file of Qwen3.8-27B), --mtp 0 to leave the\n"
-                 "  MTP head off, or close other programs using the GPU.",
-                 name.c_str(), gb(p.need(4096, n_slots)), gb(p.weights), gb(p.free), gb(p.total));
+                 "%s does not fit on this card: it needs %.1f GB with a minimal context (weights %.1f GB) and %.1f GB is free (of %.1f GB).\n%s",
+                 name.c_str(), gb(p.need(4096, n_slots)), gb(p.weights), gb(p.free), gb(p.total),
+                 p.ink ? "  Try a smaller quant (an IQ3_S file of Inkling 2 Mini needs about 13 GB), or close other programs using the GPU."
+                       : "  Try a smaller quant (on a 16 GB card: an IQ3_XXS or IQ2_S file of Qwen3.8-27B), --mtp 0 to leave the\n"
+                         "  MTP head off, or close other programs using the GPU.");
         throw std::runtime_error(b);
     }
     auto summary = [&](int ctx) {
@@ -93,9 +130,9 @@ int fit_ctx(const FitPlan & p, int n_ctx, bool ctx_given, int n_slots, const std
     }
     char b[1024];
     snprintf(b, sizeof b,
-             "--ctx %d does not fit: it needs %.1f GB and %.1f GB is free (of %.1f GB). The most that fits is --ctx %d%s.\n"
-             "  --kv q8_0 halves the KV cache, and fewer --slots need less.",
-             n_ctx, gb(p.need(n_ctx, n_slots)), gb(p.free), gb(p.total), mx, n_slots > 1 ? " per slot" : "");
+             "--ctx %d does not fit: it needs %.1f GB and %.1f GB is free (of %.1f GB). The most that fits is --ctx %d%s.%s",
+             n_ctx, gb(p.need(n_ctx, n_slots)), gb(p.free), gb(p.total), mx, n_slots > 1 ? " per slot" : "",
+             p.ink ? "" : "\n  --kv q8_0 halves the KV cache, and fewer --slots need less.");
     throw std::runtime_error(b);
 }
 

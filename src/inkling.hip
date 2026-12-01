@@ -662,6 +662,15 @@ void Inkling::reset() {
     n_past_ = 0;
 }
 
+std::vector<StateRegion> Inkling::state_regions() {
+    std::vector<StateRegion> r;
+    for (Visit & v : vis_) {
+        r.push_back({v.conv.p, v.conv.n});
+        if (v.swa) { r.push_back({v.k.p, v.k.n}); r.push_back({v.v.p, v.v.n}); }
+    }
+    return r;
+}
+
 float * Inkling::pool_new() {
     if (pool_n_ >= pool_rows_) throw std::runtime_error("inkling: block state pool full");
     return pool_.as<float>() + (size_t) pool_n_++ * T_ * c_.n_embd;

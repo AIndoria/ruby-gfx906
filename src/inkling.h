@@ -6,6 +6,7 @@
 #pragma once
 #include <memory>
 #include <string>
+#include "ckpt.h"
 #include <vector>
 #include "config.h"
 #include "gguf_file.h"
@@ -29,6 +30,8 @@ public:
     int n_ubatch() const { return T_; }
     int n_past() const { return n_past_; }
     void reset();                                          // empty sequence: conv state zero, KV length 0
+    std::vector<StateRegion> state_regions();              // what a rewind needs (CheckpointStore): conv states, SWA rings
+    void set_n_past(int n) { n_past_ = n; }                // after a restore: full-attention rows past n are overwritten
     const float * decode(int token) { return forward(&token, 1, false); }
     // nt <= n_ubatch tokens at n_past ..: device logits, softcapped, of the last token, or (all) of each token
     // ([nt] rows of n_vocab_padded floats)

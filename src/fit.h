@@ -15,12 +15,16 @@ struct FitPlan {
     size_t per_slot = 0;       // recurrent state per slot (+ VRAM checkpoints in the server)
     size_t fixed = 0;          // prefill and decode buffers at the full prefill chunk, plus the engine spare
     size_t free = 0, total = 0;
+    bool ink = false;          // Inkling: no MTP head, no q8_0 KV, one sequence (the hints change)
     size_t need(int n_ctx, int n_slots) const;
     int max_ctx(int n_slots) const;   // largest context (a multiple of 1024) that fits; 0: not even the weights fit
 };
 
 // ckpt_per_slot: recurrent-state checkpoints a slot keeps in VRAM (g9-server); mtp_path: a separate MTP GGUF (--mtp-file)
 FitPlan fit_qwen(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path = "");
+
+// Inkling: n_ubatch the prefill chunk (InkOptions), ckpt the checkpoints kept in VRAM (g9-server)
+FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int ckpt);
 
 // The context to run with. ctx_given: the user passed --ctx (then too big is an error; the default is lowered to
 // what fits, with a note). Throws std::runtime_error with a readable message when nothing fits.

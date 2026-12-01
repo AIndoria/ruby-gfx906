@@ -13,6 +13,9 @@
 // Vision's encoder cache, keyed by the file's SHA-256), the image rows go through
 // our prefill (Qwen35::prefill_embd); an image's rows take hash-derived negative ids in the slot's tokens, so a
 // later request with the same image reuses them like text.
+// Inkling 2 Mini files (arch inkling2_loop) run on InkEngine: one sequence at a time (requests queue), the prompt in
+// chunks (Inkling::forward), plain sampling; prefix reuse and checkpoints (conv states + SWA rings, ~0.2 GB each)
+// as a Qwen slot. --mtp, --slots > 1 and --mmproj are refused.
 #include "httplib.h"
 #include <nlohmann/json.hpp>
 #include "chat.h"
@@ -20,6 +23,7 @@
 #include "gguf_file.h"
 #include "config.h"
 #include "qwen35.h"
+#include "inkling.h"
 #include "text.h"
 #include "ckpt.h"
 #include "vision.h"
@@ -130,6 +134,16 @@ struct Job {
     std::string err;
 };
 
+// What the HTTP handlers use: the Qwen engine (slots, MTP, images) or the Inkling one.
+struct GenEngine {
+    virtual ~GenEngine() = default;
+    std::unique_ptr<Text> tx;
+    virtual int n_slots() const = 0;
+    virtual int n_embd() const = 0;
+    // run one request: on_text(text so far, final) as text arrives (in the calling thread); it returns false to cancel
+    virtual GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) = 0;
+};
+
 // The model and its slots. One engine thread owns the GPU and runs a scheduler loop:
 // - a new request takes the idle slot whose tokens share the longest prefix with its prompt (else the least recently
 //   used one), restores that slot's longest checkpoint if the state went past the shared prefix, and prefills the rest
@@ -139,7 +153,7 @@ struct Job {
 // - a request that has run alone since its prompt uses MTP (greedy, or sampled MTP when temperature > 0). Once it
 //   shares a step with another slot it decodes plainly to the end (its MTP state is no longer current). MTP is lossless,
 //   so greedy output is the same either way.
-class Engine {
+class Engine : public GenEngine {
 public:
     Engine(const std::string & path, int n_ctx, int mtp_d, const std::string & mtp_file, bool kv_q8, int n_slots, int bmax)
         : mtp_d_(mtp_d), n_ctx_(n_ctx), bmax_(std::max(1, std::min(bmax, (int) Qwen35::BMAX))) {
@@ -165,12 +179,10 @@ public:
         qcv_.notify_all();
         if (th_.joinable()) th_.join();
     }
-    std::unique_ptr<Text> tx;
-    int n_slots() const { return (int) S_.size(); }
-    int n_embd() const { return mc_.qwen.n_embd; }
+    int n_slots() const override { return (int) S_.size(); }
+    int n_embd() const override { return mc_.qwen.n_embd; }
 
-    // run one request: on_text(text so far, final) as text arrives (in the calling thread); it returns false to cancel
-    GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) {
+    GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) override {
         if (T.empty()) throw std::runtime_error("empty prompt");
         if ((int) T.size() + 8 > n_ctx_) throw std::runtime_error("prompt longer than the context (" + std::to_string(n_ctx_) + ")");
         auto j = std::make_shared<Job>();
@@ -529,6 +541,104 @@ private:
     std::thread th_;
 };
 
+// Inkling 2 Mini: one sequence, requests in turn (the HTTP thread runs its request under the lock)
+class InkEngine : public GenEngine {
+public:
+    InkEngine(const std::string & path, int n_ctx) : n_ctx_(n_ctx) {
+        tx = std::make_unique<Text>(path);
+        f_.open(path);
+        mc_ = load_config(f_);
+        InkOptions o; o.n_ctx = n_ctx;
+        if (getenv("G9_INK_UB")) o.n_ubatch = atoi(getenv("G9_INK_UB"));
+        m_ = std::make_unique<Inkling>(f_, mc_.ink, o);
+        ck_ = std::make_unique<CheckpointStore>(m_->state_regions(), 4, (size_t) 4 << 30);
+    }
+    int n_slots() const override { return 1; }
+    int n_embd() const override { return mc_.ink.n_embd; }
+    GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) override {
+        if (T.empty()) throw std::runtime_error("empty prompt");
+        if ((int) T.size() + 8 > n_ctx_) throw std::runtime_error("prompt longer than the context (" + std::to_string(n_ctx_) + ")");
+        if (!r.imgs.empty()) throw std::runtime_error("this model takes no images");
+        std::lock_guard<std::mutex> lk(mu_);
+        Inkling & m = *m_;
+        GenOut out;
+        const int N = (int) T.size();
+        out.n_prompt = N;
+        auto t0 = clk::now();
+        // prefix reuse; else the longest checkpoint within the prefix T shares with the state (a checkpoint holds no
+        // full-attention rows: those past the shared prefix may belong to another prompt now)
+        size_t L = 0;
+        while (L < cur_.size() && L < T.size() && cur_[L] == T[L]) ++L;
+        if (L < cur_.size() || L >= (size_t) N || m.n_past() != (int) cur_.size()) {
+            const std::vector<int32_t> pre(T.begin(), T.begin() + std::min<size_t>(L, N - 1));
+            const size_t rr = ck_->restore_longest(pre, m.stream());
+            if (rr == 0) m.reset();
+            m.set_n_past((int) rr);
+            cur_.assign(T.begin(), T.begin() + rr);
+            L = rr;
+        }
+        out.n_reused = (int) L;
+        try {
+            auto feed = [&](int a, int e) {
+                while (a < e) {
+                    const int n = std::min(m.n_ubatch(), e - a);
+                    m.forward(&T[a], n, false);
+                    cur_.insert(cur_.end(), T.begin() + a, T.begin() + a + n);
+                    a += n;
+                }
+            };
+            // checkpoint after N - 1 tokens (the next turn shares the prompt, rarely the reply's rendering)
+            if ((int) L < N - 1) { feed((int) L, N - 1); ck_->save(std::vector<int32_t>(T.begin(), T.end() - 1), m.stream()); }
+            feed(std::max((int) L, N - 1), N);
+            Sampler smp(r.sp, m.n_vocab());
+            std::vector<float> lg(m.n_vocab());
+            m.logits_to_host(lg.data());
+            auto t1 = clk::now();
+            out.t_prompt = std::chrono::duration<double>(t1 - t0).count();
+            const int max_new = std::min(r.max_tokens, n_ctx_ - N - 8);
+            size_t maxstop = 0;
+            for (auto & x : r.stop) maxstop = std::max(maxstop, x.size());
+            out.finish = "length";
+            while (out.n_gen < max_new) {
+                const int32_t y = smp.sample(lg.data());
+                smp.accept(y);
+                if (tx->is_eog(y)) { out.finish = "stop"; break; }
+                out.text += tx->piece(y);
+                ++out.n_gen;
+                bool stopped = false;
+                for (auto & s : r.stop) {
+                    const size_t from = out.text.size() > s.size() + 64 ? out.text.size() - s.size() - 64 : 0;
+                    const size_t p = s.empty() ? std::string::npos : out.text.find(s, from);
+                    if (p != std::string::npos) { out.text.resize(p); stopped = true; break; }
+                }
+                if (stopped) { out.finish = "stop"; break; }
+                if (out.n_gen >= max_new) break;
+                const size_t safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), maxstop ? maxstop - 1 : 0)));
+                if (!on_text(out.text.substr(0, safe), false)) { out.finish = "cancelled"; break; }
+                m.decode(y);
+                cur_.push_back(y);
+                m.logits_to_host(lg.data());
+            }
+            out.t_gen = std::chrono::duration<double>(clk::now() - t1).count();
+        } catch (...) {
+            m.reset(); cur_.clear();   // the state is unknown after an error: the next request restores or starts over
+            throw;
+        }
+        fprintf(stderr, "g9-server: prompt %d (%d reused) %.2f s, %d generated (%s), %.1f tok/s\n", out.n_prompt, out.n_reused, out.t_prompt,
+                out.n_gen, out.finish.c_str(), out.t_gen > 0 ? out.n_gen / out.t_gen : 0.0);
+        on_text(out.text, true);
+        return out;
+    }
+private:
+    GGUFFile f_;
+    ModelConfig mc_;
+    std::unique_ptr<Inkling> m_;
+    std::unique_ptr<CheckpointStore> ck_;
+    std::vector<int32_t> cur_;   // the tokens the state holds
+    int n_ctx_;
+    std::mutex mu_;
+};
+
 static std::string rand_id(const char * pre) {
     static std::atomic<uint64_t> n{0};
     char b[64]; snprintf(b, sizeof b, "%s%llx%llx", pre, (unsigned long long) time(nullptr), (unsigned long long) ++n);
@@ -574,15 +684,30 @@ int main(int argc, char ** argv) {
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
     }
     if (alias.empty()) { alias = argv[1]; alias = alias.substr(alias.find_last_of('/') + 1); }
+    Arch arch = Arch::QWEN35;
     try {   // check the model fits before loading it; the default context shrinks to what fits
         vram_limit_from_env();
         GGUFFile ff;
         ff.open(argv[1]);
         const ModelConfig mc = load_config(ff);
+        arch = mc.arch;
+        if (arch != Arch::QWEN35 && arch != Arch::INKLING) throw std::runtime_error("unsupported architecture");
+        if (arch == Arch::INKLING) {
+            if (n_slots > 1 || !mmproj.empty()) throw std::runtime_error("Inkling: no --slots > 1 or --mmproj");
+            if (mtp_d > 0) { fprintf(stderr, "g9-server: no MTP head: --mtp off\n"); mtp_d = 0; }
+            if (kv_q8) { fprintf(stderr, "g9-server: Inkling keeps an f16 KV cache: --kv q8_0 ignored\n"); kv_q8 = false; }
+            n_ctx = fit_ctx(fit_ink(ff, mc.ink, getenv("G9_INK_UB") ? atoi(getenv("G9_INK_UB")) : InkOptions().n_ubatch, 4),
+                            n_ctx, ctx_given, 1, argv[1]);
+        }
         if (mc.arch == Arch::QWEN35)
             n_ctx = fit_ctx(fit_qwen(ff, mc.qwen, mtp_d > 0, kv_q8, std::max(1, 4 / n_slots), mtp_file), n_ctx, ctx_given, n_slots, argv[1]);
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
-    Engine eng(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax);
+    std::unique_ptr<GenEngine> engp;
+    try {
+        if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx);
+        else engp = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax);
+    } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
+    GenEngine & eng = *engp;
     print_vram_use("g9-server");
     Text & tx = *eng.tx;
     std::unique_ptr<Vision> vis;   // --mmproj: image input; encoding is serialised (one mtmd context)
