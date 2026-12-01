@@ -41,21 +41,29 @@ At long context:
 | | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
 |---|--:|--:|--:|--:|---|
 | Decode with MTP at 32K | **35.4** |  |  |  | 2026-11-30 · `2577fe6` |
-| Decode with MTP at 128K | **27.5** |  |  | 0.0005 | 2026-12-01 · `52330b5` |
+| Decode with MTP at 128K | **27.9** |  |  | 0.00052 | 2026-12-01 · `d6b9440` |
 | Decode with MTP at 258K | **19.7** |  |  | 0.0005 | 2026-12-01 · `31ee774` |
-| Decode at 32K | **32.9** |  |  | 0.0005 | 2026-12-01 · `52330b5` |
-| Decode at 128K | **24.9** |  |  | 0.0005 | 2026-12-01 · `52330b5` |
-| Decode at 258K | **19.4** |  |  | 0.0005 | 2026-12-01 · `52330b5` |
-| Decode, q8_0 KV at 32K | **33.3** |  |  | 0.00054 | 2026-12-01 · `52330b5` |
-| Decode, q8_0 KV at 128K | **26.3** |  |  | 0.00054 | 2026-12-01 · `52330b5` |
+| Decode at 32K | **34.1** |  |  | 0.00052 | 2026-12-01 · `d6b9440` |
+| Decode at 128K | **25.8** |  |  | 0.00052 | 2026-12-01 · `d6b9440` |
+| Decode at 258K | **19.9** |  |  | 0.00052 | 2026-12-01 · `d6b9440` |
+| Decode, q8_0 KV at 32K | **34.5** |  |  | 0.00057 | 2026-12-01 · `d6b9440` |
+| Decode, q8_0 KV at 128K | **27.2** |  |  | 0.00057 | 2026-12-01 · `d6b9440` |
 | Decode with MTP, q8_0 KV at 128K | **28.4** |  |  | 0.00054 | 2026-12-01 · `31ee774` |
-| Decode, q8_0 KV at 258K | **21.2** |  |  | 0.00054 | 2026-12-01 · `52330b5` |
+| Decode, q8_0 KV at 258K | **21.7** |  |  | 0.00057 | 2026-12-01 · `d6b9440` |
 | Decode with MTP, q8_0 KV at 258K | **21.8** |  |  | 0.00054 | 2026-12-01 · `31ee774` |
 
-<details><summary>All 126 runs</summary>
+<details><summary>All 134 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-01 | `d6b9440` | prefill | 6K | 244.3 |  | 0.00057 | q8_0 KV (opt-in) prefill groups; cold chat prompt; ABBA 2 cycles vs 52330b5 244.6 (same); combine kernel 967 -> 932 ms |
+| 2026-12-01 | `d6b9440` | Decode, q8_0 KV | 258K | 21.7 |  | 0.00057 | combine over chunk groups; q8_0 KV; interleaved with the 52330b5 binary; 2 rounds + 1 on this binary; tg128 at zero-row depth; 52330b5 21.2 |
+| 2026-12-01 | `d6b9440` | Decode | 258K | 19.9 |  | 0.00052 | combine over chunk groups; f16 KV; interleaved with the 52330b5 binary; 2 rounds + 1 on this binary; tg128 at zero-row depth; 19.8 19.9 19.9; 52330b5 19.3 |
+| 2026-12-01 | `d6b9440` | Decode with MTP | 128K | 27.9 |  | 0.00052 | combine over chunk groups; MTP depth 1 (84.3 % accepted); f16 KV; interleaved with the 52330b5 binary; 2 rounds + 1 on this binary; tg128 at zero-row depth; 52330b5 27.5 |
+| 2026-12-01 | `d6b9440` | Decode, q8_0 KV | 128K | 27.2 |  | 0.00057 | combine over chunk groups; q8_0 KV; interleaved with the 52330b5 binary; 2 rounds + 1 on this binary; tg128 at zero-row depth; 27.2 27.2 27.1; 52330b5 26.3 |
+| 2026-12-01 | `d6b9440` | Decode | 128K | 25.8 |  | 0.00052 | combine over chunk groups; f16 KV; interleaved with the 52330b5 binary; 2 rounds + 1 on this binary; tg128 at zero-row depth; 25.7 25.8 25.8; 52330b5 24.9 |
+| 2026-12-01 | `d6b9440` | Decode, q8_0 KV | 32K | 34.5 |  | 0.00057 | combine over chunk groups; q8_0 KV; interleaved with the 52330b5 binary; 2 rounds + 1 on this binary; tg128 at zero-row depth; 52330b5 33.3 |
+| 2026-12-01 | `d6b9440` | Decode | 32K | 34.1 |  | 0.00052 | combine over chunk groups; f16 KV; interleaved with the 52330b5 binary; 2 rounds + 1 on this binary; tg128 at zero-row depth; 34.0 34.1 34.0; 52330b5 32.9 |
 | 2026-12-01 | `31ee774` | Decode with MTP, q8_0 KV | 258K | 20.5 |  |  | G9_ATTNQ_Q8=1 batched verify (opt-in); MTP depth 1; q8_0 KV; 2 rounds; per-token verify 21.8; same text |
 | 2026-12-01 | `31ee774` | Decode with MTP, q8_0 KV | 128K | 27.6 |  |  | G9_ATTNQ_Q8=1 batched verify (opt-in); MTP depth 1; q8_0 KV; 2 rounds; per-token verify 28.4 and 28.5; same text |
 | 2026-12-01 | `31ee774` | Decode, q8_0 KV | 258K | 16.4 |  |  | G9_ATTN_NCH=1024; q8_0 KV; 31ee774; G9_ATTN_NCH sweep at 258048 tg64; 2 rounds; before the combine rework (opt-in) |
