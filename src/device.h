@@ -13,6 +13,8 @@
 
 namespace g9 {
 
+[[noreturn]] void out_of_vram(size_t bytes);   // a readable message (sizes, what to try) and exit(2)
+
 // one device allocation; move-only
 struct DevBuf {
     void * p = nullptr;
@@ -24,7 +26,11 @@ struct DevBuf {
     DevBuf & operator=(const DevBuf &) = delete;
     DevBuf(DevBuf && o) noexcept : p(o.p), n(o.n) { o.p = nullptr; o.n = 0; }
     DevBuf & operator=(DevBuf && o) noexcept { release(); p = o.p; n = o.n; o.p = nullptr; o.n = 0; return *this; }
-    void alloc(size_t bytes) { release(); if (bytes) G9_CK(hipMalloc(&p, bytes)); n = bytes; }
+    void alloc(size_t bytes) {
+        release();
+        if (bytes) { hipError_t e = hipMalloc(&p, bytes); if (e == hipErrorOutOfMemory) out_of_vram(bytes); G9_CK(e); }
+        n = bytes;
+    }
     void release() { if (p) (void) hipFree(p); p = nullptr; n = 0; }
     template <class T> T * as() const { return (T *) p; }
 };

@@ -5,6 +5,7 @@
 #include "config.h"
 #include "qwen35.h"
 #include "text.h"
+#include "fit.h"
 #include "vision.h"
 #include "chat.h"
 #include <fstream>
@@ -68,9 +69,14 @@ int main(int argc, char ** argv) {
     f.open(argv[1]);
     ModelConfig mc = load_config(f);
     if (mc.arch != Arch::QWEN35) { fprintf(stderr, "g9-gen: only qwen35 so far\n"); return 1; }
+    try {
+        vram_limit_from_env();
+        fit_ctx(fit_qwen(f, mc.qwen, mtp_d > 0, kv_q8, 0, mtp_file), n_ctx, true, batch > 0 ? batch : 1, argv[1]);
+    } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
     QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_q8;
     if (batch > 0) o.n_slots = batch;
     Qwen35 m(f, mc.qwen, o);
+    print_vram_use("g9-gen");
     if (!image.empty()) {   // image + text prompt: vision encoder (mtmd, CPU), our prefill_embd, plain decode
         if (mmproj.empty()) { fprintf(stderr, "g9-gen: --image needs --mmproj\n"); return 1; }
         Vision vis(mmproj, tx);

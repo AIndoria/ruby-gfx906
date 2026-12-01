@@ -1,0 +1,35 @@
+// VRAM fit check, run before a model is loaded: the exact repacked weight size, the per-token KV cache, per-slot
+// state and the prefill buffers, against the free memory on the card. Picks a context that fits (or says why not)
+// instead of failing half-way through loading.
+#pragma once
+#include <string>
+#include "config.h"
+#include "gguf_file.h"
+
+namespace g9 {
+
+struct FitPlan {
+    size_t weights = 0;        // repacked weights (and the MTP head when loaded)
+    size_t per_token = 0;      // KV cache bytes per context token, one slot
+    size_t per_token_all = 0;  // per context token, independent of slots (attention scores)
+    size_t per_slot = 0;       // recurrent state per slot (+ VRAM checkpoints in the server)
+    size_t fixed = 0;          // prefill and decode buffers at the full prefill chunk, plus the engine spare
+    size_t free = 0, total = 0;
+    size_t need(int n_ctx, int n_slots) const;
+    int max_ctx(int n_slots) const;   // largest context (a multiple of 1024) that fits; 0: not even the weights fit
+};
+
+// ckpt_per_slot: recurrent-state checkpoints a slot keeps in VRAM (g9-server); mtp_path: a separate MTP GGUF (--mtp-file)
+FitPlan fit_qwen(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path = "");
+
+// The context to run with. ctx_given: the user passed --ctx (then too big is an error; the default is lowered to
+// what fits, with a note). Throws std::runtime_error with a readable message when nothing fits.
+int fit_ctx(const FitPlan & p, int n_ctx, bool ctx_given, int n_slots, const std::string & model_path);
+
+// G9_VRAM_LIMIT_GB=16: allocate the rest of the card first, so a bigger card behaves like a 16 GB one (testing).
+void vram_limit_from_env();
+
+// "VRAM: 14.1 of 16.0 GB in use" after loading
+void print_vram_use(const char * tool);
+
+} // namespace g9

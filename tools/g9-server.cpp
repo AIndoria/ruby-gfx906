@@ -23,6 +23,7 @@
 #include "text.h"
 #include "ckpt.h"
 #include "vision.h"
+#include "fit.h"
 #include <hip/hip_runtime.h>
 #include <algorithm>
 #include <cctype>
@@ -542,7 +543,7 @@ int main(int argc, char ** argv) {
     }
     std::string host = "127.0.0.1", alias, mtp_file, api_key, mmproj;
     int port = 8080, n_ctx = 32768, mtp_d = 0, n_slots = 1, bmax = 4;
-    bool think_default = true, kv_q8 = false;
+    bool think_default = true, kv_q8 = false, ctx_given = false;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() {
@@ -561,7 +562,7 @@ int main(int argc, char ** argv) {
             if (api_key.empty()) { fprintf(stderr, "g9-server: %s is empty\n", p.c_str()); return 1; }
         }
         else if (a == "--port") port = std::stoi(next());
-        else if (a == "--ctx") n_ctx = std::stoi(next());
+        else if (a == "--ctx") { n_ctx = std::stoi(next()); ctx_given = true; }
         else if (a == "--mtp") mtp_d = std::stoi(next());
         else if (a == "--mtp-file") mtp_file = next();
         else if (a == "--alias") alias = next();
@@ -573,7 +574,16 @@ int main(int argc, char ** argv) {
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
     }
     if (alias.empty()) { alias = argv[1]; alias = alias.substr(alias.find_last_of('/') + 1); }
+    try {   // check the model fits before loading it; the default context shrinks to what fits
+        vram_limit_from_env();
+        GGUFFile ff;
+        ff.open(argv[1]);
+        const ModelConfig mc = load_config(ff);
+        if (mc.arch == Arch::QWEN35)
+            n_ctx = fit_ctx(fit_qwen(ff, mc.qwen, mtp_d > 0, kv_q8, std::max(1, 4 / n_slots), mtp_file), n_ctx, ctx_given, n_slots, argv[1]);
+    } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     Engine eng(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax);
+    print_vram_use("g9-server");
     Text & tx = *eng.tx;
     std::unique_ptr<Vision> vis;   // --mmproj: image input; encoding is serialised (one mtmd context)
     std::mutex vis_mu;

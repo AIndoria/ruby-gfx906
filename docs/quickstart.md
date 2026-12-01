@@ -1,0 +1,94 @@
+# Quickstart: your first model in about 5 minutes
+
+This gets Qwen3.8-27B answering on an OpenAI-compatible API, using Docker. Building takes about 5 minutes and the
+model download is 11 GB.
+
+## 1. What you need
+
+- A gfx906 card: Instinct MI50 or MI60, Radeon VII, or Radeon Pro VII. 16 GB or 32 GB.
+- Linux with the `amdgpu` driver (any recent kernel has it) and Docker. No ROCm install is needed on the host:
+  the container brings its own.
+
+Check that the card is visible:
+
+```bash
+ls /dev/kfd && cat /sys/class/drm/card*/device/vendor   # /dev/kfd exists, 0x1002 = AMD
+```
+
+## 2. Build the image
+
+```bash
+git clone https://github.com/G0ldd1/ruby-gfx906.git
+cd ruby-gfx906
+docker build -t ruby .
+```
+
+## 3. Download a model
+
+Any Qwen3.8-27B GGUF works. Unsloth's UD-IQ3_XXS (11 GB) is the one most numbers in this repo use, it fits a
+16 GB card, and it has the MTP head that makes decoding faster:
+
+```bash
+mkdir -p ~/models
+curl -L -o ~/models/Qwen3.8-27B-UD-IQ3_XXS.gguf \
+  https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/main/Qwen3.8-27B-UD-IQ3_XXS.gguf
+```
+
+| Card | Good starting file | Context that fits |
+|---|---|---|
+| 16 GB | UD-IQ3_XXS (11 GB) or UD-IQ2_S (8.4 GB) | CTX16 |
+| 32 GB | UD-IQ3_XXS, or Q4_K_M (16.6 GB) for a little more quality | the full 262K |
+
+## 4. Run it
+
+```bash
+docker run --rm -it --name ruby \
+  --device=/dev/kfd --device=/dev/dri --group-add video \
+  --group-add $(getent group render | cut -d: -f3) --security-opt seccomp=unconfined \
+  -p 127.0.0.1:8080:8080 -v ~/models:/models \
+  -e MODEL=Qwen3.8-27B-UD-IQ3_XXS.gguf \
+  ruby
+```
+
+Loading takes about a minute. It's ready when it prints `g9-server: ... on http://0.0.0.0:8080`.
+
+Ruby checks the model fits before loading it. With no `CTX` set it uses a 32K context, or the most that fits if
+32K doesn't. If the model can't fit at all, it says so and suggests a smaller file.
+
+## 5. Talk to it
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Write a haiku about old GPUs."}]}'
+```
+
+Point any OpenAI-compatible app at `http://127.0.0.1:8080/v1` (any API key works unless you set one).
+[docs/clients.md](clients.md) has tested settings for Open WebUI, SillyTavern and others.
+
+## Settings
+
+Set these with `-e NAME=value` on `docker run`:
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MODEL` | (required) | GGUF file name in the mounted `/models` folder |
+| `CTX` | 32768, lowered to fit | Context length per slot |
+| `MTP` | 1 | MTP draft depth (0 = off). 1 is fastest for chat, 2 for code. Files without an MTP head turn it off. |
+| `KV` | f16 | `q8_0` halves the KV cache, for longer context on 16 GB cards |
+| `SLOTS` | 1 | Requests served at the same time (best at up to 4) |
+| `PORT` | 8080 | Port inside the container |
+| `API_KEY` | none | Require `Authorization: Bearer <key>`. Set one if the port is reachable from other machines. |
+| `ALIAS` | file name | Model name shown on `/v1/models` |
+| `ARGS` | none | Extra `g9-server` arguments |
+
+To make it reachable from other machines on your network, publish `-p 8080:8080` instead of
+`-p 127.0.0.1:8080:8080`, and set `API_KEY`.
+
+## Troubleshooting
+
+- **`no /dev/kfd`**: the `--device` flags are missing, or the host has no `amdgpu` driver loaded.
+- **`hipErrorNoBinaryForGpu` or no device found**: the card isn't gfx906, or the `--group-add` flags are missing
+  (the container user needs the `video` and `render` groups).
+- **`out of GPU memory` or `does not fit`**: lower `CTX`, set `KV=q8_0`, use fewer `SLOTS`, or a smaller file.
+- Anything else: open a thread in [Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions) with the
+  full log.

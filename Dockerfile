@@ -1,0 +1,41 @@
+# syntax=docker/dockerfile:1
+#
+# Ruby: LLM inference for gfx906 (Instinct MI50 / MI60, Radeon VII, Radeon Pro VII).
+#
+# The base image is a community ROCm 7.14 build that still ships gfx906 kernels (official ROCm has dropped
+# gfx906). The host only needs the amdgpu kernel driver, which every recent Linux kernel has; no ROCm install.
+#
+# Build (on the machine that will run it; the CPU side is compiled for this CPU):
+#   docker build -t ruby .
+#
+# Run (see docs/quickstart.md):
+#   docker run --rm -it --device=/dev/kfd --device=/dev/dri --group-add video \
+#     --group-add $(getent group render | cut -d: -f3) --security-opt seccomp=unconfined \
+#     -p 127.0.0.1:8080:8080 -v ~/models:/models -e MODEL=Qwen3.8-27B-UD-IQ3_XXS.gguf ruby
+#
+# Settings are env vars, read by docker/entrypoint.sh: MODEL, CTX, MTP, KV, SLOTS, PORT, API_KEY, ALIAS, ARGS.
+
+FROM mixa3607/rocm-gfx906:7.14-complete@sha256:2dfc7673bc16a68ad1b3b72d4e9ec9304f335f8a41c037143e58f1541538b3ae
+
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake ninja-build \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt/ruby
+COPY CMakeLists.txt ./
+COPY third_party third_party
+COPY src src
+COPY tools tools
+RUN cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_C_COMPILER=/opt/rocm/llvm/bin/clang -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \
+      -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_PREFIX_PATH=/opt/rocm \
+    && ninja -C build g9-server g9-gen g9-info \
+    && cp build/bin/g9-server build/bin/g9-gen build/bin/g9-info /usr/local/bin/ \
+    && rm -rf build
+
+COPY docker/entrypoint.sh /usr/local/bin/ruby-entrypoint
+RUN chmod +x /usr/local/bin/ruby-entrypoint
+
+ENV HOME=/tmp
+EXPOSE 8080
+VOLUME /models
+ENTRYPOINT ["ruby-entrypoint"]
