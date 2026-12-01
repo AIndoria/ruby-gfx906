@@ -38,13 +38,13 @@ private:
         DevBuf k, v;          // f16 [kv_rows][n_head_kv][head_dim]
         DevBuf conv;          // fp32 [3 taps][k | v | attn out | ffn out channels]
     };
-    void layer(int vi, const float * const * msgs);        // cur_ <- visit vi on cur_ (msgs: 4 messages or null)
-    const float * pool_copy(const float * x);              // a per-token copy of an n_embd row (block states)
+    void layer(int vi, const float * const * msgs);        // curp_ <- visit vi on curp_ (msgs: 4 messages or null)
+    float * pool_new();                                    // a fresh n_embd row for this token (stream / block states)
     void attn_res(const std::vector<const float *> & states, const float * q, int nq, float * out);
     void control(int nc, const float * const * x, const float * const * msg, const std::string * pre, float * const * out);   // nc <= 4 at once
     void mvx(const DevMat & W, int64_t e, const float * x, float * out);
     void mvd(const float * W, int K, int N, const float * x, float * out);   // fp32 dense [N][K]
-    void conv(const float * x, const float * w, float * st, int C, const float * dyn, int heads, float * out);
+    void conv(const float * x, const float * w, float * st, int C, const float * dyn, int heads, float * out, const float * res);   // out = res + conv
     void moe(int blk, const float * x, float * out);
     const DevMat & M(const std::string & n) const { return w_.mat(n); }
     const float * V(const std::string & n) const { return w_.vec(n); }
@@ -59,10 +59,11 @@ private:
     int n_past_ = 0;
     std::vector<Visit> vis_;
     // scratch (device)
-    DevBuf cur_, inp_, r_, in3_, xn3_, q_, k_, v_, rr_, gate_, sink_, dk_, dv_, kc_, vc_, tbl_, att_, ao_, mres_, xm_;
+    DevBuf inp_, in3_, xn3_, q_, rr_, gate_, sink_, dk_, dv_, kc_, vc_, tbl_, att_, ao_, xm_;
     DevBuf logit_, route_, sel_, gu_, hh_, dn_, moe_, cg_, ctl_, msg_, pool_, q8_, ares_, q8h_;
     int pool_n_ = 0, pool_rows_ = 0;
     const float * q8_src_ = nullptr;
+    const float * curp_ = nullptr;   // the stream (a pool row)
     std::vector<float> hrow_;
 };
 

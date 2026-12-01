@@ -153,48 +153,71 @@ __global__ void k_mv_f32_blk(const float * __restrict__ W, const float * __restr
 }
 
 // the short conv, one token: taps [C][4] (tap 3 the current token), state [3][C] the last 3 inputs (oldest first);
-// dyn [heads][4] by lag (lag 0 current) shared by a head's channels; out = scale (x + conv + dyn); state shifts
-__global__ void k_conv(const float * __restrict__ x, const float * __restrict__ w, float * __restrict__ st, int C,
-                       const float * __restrict__ dyn, int heads, float scale, float * __restrict__ out) {
-    const int c = blockIdx.x * 256 + threadIdx.x;
-    if (c >= C) return;
+// dyn [heads][4] by lag (lag 0 current) shared by a head's channels; state shifts.
+__device__ __forceinline__ float conv1(const float * __restrict__ x, const float * __restrict__ w, float * __restrict__ st, int C, int c,
+                                       const float * __restrict__ d, float scale) {
     const float x0 = st[c], x1 = st[C + c], x2 = st[2 * C + c], x3 = x[c];
     float y = w[c * 4 + 0] * x0 + w[c * 4 + 1] * x1 + w[c * 4 + 2] * x2 + w[c * 4 + 3] * x3;
-    if (dyn) {
-        const float * d = dyn + (c / (C / heads)) * 4;
-        y += d[0] * x3 + d[1] * x2 + d[2] * x1 + d[3] * x0;
-    }
-    out[c] = scale * (x3 + y);
+    if (d) y += d[0] * x3 + d[1] * x2 + d[2] * x1 + d[3] * x0;
     st[c] = x1; st[C + c] = x2; st[2 * C + c] = x3;
+    return scale * (x3 + y);
 }
 
-// a row of dim floats per block: x = x * s (s per row, optional) -> x * thr / max(|x|, thr) * mul (ggml l2_norm + scale)
-__global__ void k_clip(float * __restrict__ x, const float * __restrict__ s, int dim, float thr, float mul) {
-    __shared__ float sh[2];
-    float * r = x + (int64_t) blockIdx.x * dim;
-    const float * sr = s ? s + (int64_t) blockIdx.x * dim : nullptr;
-    float a = 0.0f;
-    for (int i = threadIdx.x; i < dim; i += 128) { const float v = sr ? r[i] * sr[i] : r[i]; a += v * v; }
-    a = wave_sum(a);
-    if ((threadIdx.x & 63) == 0) sh[threadIdx.x >> 6] = a;
+// out = res + scale (x + conv + dyn) (res optional: the residual add fused)
+__global__ void k_conv(const float * __restrict__ x, const float * __restrict__ w, float * __restrict__ st, int C,
+                       const float * __restrict__ dyn, int heads, float scale, float * __restrict__ out, const float * __restrict__ res) {
+    const int c = blockIdx.x * 256 + threadIdx.x;
+    if (c >= C) return;
+    const float y = conv1(x, w, st, C, c, dyn ? dyn + (c / (C / heads)) * 4 : nullptr, scale);
+    out[c] = res ? res[c] + y : y;
+}
+
+// 128 floats a block (2 waves): the sum of squares
+__device__ __forceinline__ float sum128(float v, float * sh) {
+    v = wave_sum(v);
+    if ((threadIdx.x & 63) == 0) sh[threadIdx.x >> 6] = v;
     __syncthreads();
-    const float f = thr / fmaxf(sqrtf(sh[0] + sh[1]), thr) * mul;
-    for (int i = threadIdx.x; i < dim; i += 128) r[i] = (sr ? r[i] * sr[i] : r[i]) * f;
+    return sh[0] + sh[1];
 }
 
-// tbl[h][d] = sum_r bias[d][r] R[h][r], d < ext
-__global__ void k_reltab(const float * __restrict__ bias, const float * __restrict__ R, int nr, int ext, int nd, float * __restrict__ tbl) {
-    const int h = blockIdx.x;
-    for (int d = threadIdx.x; d < nd; d += 256) {   // nd: the distances in use (<= ext)
+// K and V of one token, a block a (kv head, K or V), D = 128 threads: conv (+ dynamic taps), then K clip
+// x thr / max(|x|, thr) or V rms norm, stored f16 into the cache row
+__global__ void __launch_bounds__(128) k_kv(const float * __restrict__ kp, const float * __restrict__ vp, const float * __restrict__ wk,
+        const float * __restrict__ wv, float * __restrict__ sk, float * __restrict__ sv, int HK, const float * __restrict__ dk,
+        const float * __restrict__ dv, float scale, float thr, float eps, __half * __restrict__ kc, __half * __restrict__ vc) {
+    __shared__ float sh[2];
+    const bool isv = blockIdx.x >= HK;
+    const int hk = isv ? blockIdx.x - HK : blockIdx.x, C = HK * 128, c = hk * 128 + threadIdx.x;
+    const float * dyn = isv ? dv : dk;
+    const float y = conv1(isv ? vp : kp, isv ? wv : wk, isv ? sv : sk, C, c, dyn ? dyn + hk * 4 : nullptr, scale);
+    const float ss = sum128(y * y, sh);
+    if (isv) vc[c] = __float2half(y * rsqrtf(ss / 128 + eps));
+    else kc[c] = __float2half(y * (thr / fmaxf(sqrtf(ss), thr)));
+}
+
+// blocks < H: q head h (D = 128 threads): x q_clip -> x thr / max(|x|, thr) x tau, in place.
+// blocks >= H: r of head h (nr <= 64 values) x rel_clip -> clip (rthr) x tau, then tbl[h][d] = sum_r bias[d][r] r_r, d < nd
+__global__ void __launch_bounds__(128) k_qr(float * __restrict__ q, const float * __restrict__ qs, float thr, const float * __restrict__ rr,
+        const float * __restrict__ rs, int nr, float rthr, float tau, const float * __restrict__ bias, int ext, int nd, float * __restrict__ tbl, int H) {
+    __shared__ float sh[2], rv[64];
+    const int t = threadIdx.x;
+    if (blockIdx.x < H) {
+        const int i = blockIdx.x * 128 + t;
+        const float v = q[i] * qs[i];
+        const float ss = sum128(v * v, sh);
+        q[i] = v * (thr / fmaxf(sqrtf(ss), thr) * tau);
+        return;
+    }
+    const int h = blockIdx.x - H;
+    const float v = t < nr ? rr[h * nr + t] * rs[h * nr + t] : 0.0f;
+    const float ss = sum128(v * v, sh);
+    if (t < nr) rv[t] = v * (rthr / fmaxf(sqrtf(ss), rthr) * tau);
+    __syncthreads();
+    for (int d = t; d < nd; d += 128) {
         float a = 0.0f;
-        for (int r = 0; r < nr; ++r) a += bias[(int64_t) d * nr + r] * R[h * nr + r];
+        for (int r = 0; r < nr; ++r) a += bias[(int64_t) d * nr + r] * rv[r];
         tbl[(int64_t) h * ext + d] = a;
     }
-}
-
-__global__ void k_store_kv(const float * __restrict__ k, const float * __restrict__ v, __half * __restrict__ kc, __half * __restrict__ vc, int n) {
-    const int i = blockIdx.x * 256 + threadIdx.x;
-    if (i < n) { kc[i] = __float2half(k[i]); vc[i] = __float2half(v[i]); }
 }
 
 // decode attention, a block a q head, D = 128: 4 waves, a wave 16 keys at a time, 4 lanes a key (32 dims each);
@@ -202,7 +225,7 @@ __global__ void k_store_kv(const float * __restrict__ k, const float * __restric
 // (value zero). Each 4-lane group keeps its own online softmax; groups, then waves, merge at the end.
 __global__ void __launch_bounds__(256) k_attn(const float * __restrict__ q, const __half * __restrict__ kc, const __half * __restrict__ vc,
         int HK, int gqa, int pos, int kp0, int ring, const float * __restrict__ tbl, int ext, const float * __restrict__ sink,
-        float scale, float * __restrict__ o) {
+        float scale, const float * __restrict__ gate, float * __restrict__ o) {
     constexpr int D = 128, DL = 32;
     __shared__ float sm[4], sl[4], sa[4][D];
     const int h = blockIdx.x, hk = h / gqa, w = threadIdx.x >> 6, l = threadIdx.x & 63, g = l >> 2, part = l & 3;
@@ -271,7 +294,7 @@ __global__ void __launch_bounds__(256) k_attn(const float * __restrict__ q, cons
             const float c = expf(sm[i] - Mx);
             Z += sl[i] * c; b += sa[i][d] * c;
         }
-        o[h * D + d] = b / Z;
+        o[h * D + d] = b / Z * (1.0f / (1.0f + expf(-gate[h * D + d])));   // the output gate, sigmoid
     }
 }
 
@@ -394,13 +417,13 @@ Inkling::Inkling(const GGUFFile & f, const InklingConfig & c, const InkOptions &
     }
     const int H = c.n_head[0], CQ = H * D, F = c.expert_ff;
     const size_t mx = (size_t) std::max({CQ, 2 * E, 2 * F, E});
-    for (DevBuf * b : {&cur_, &inp_, &r_, &mres_, &xm_, &moe_, &att_, &ao_, &gate_, &q_, &ctl_})
+    for (DevBuf * b : {&inp_, &xm_, &moe_, &att_, &ao_, &gate_, &q_, &ctl_})
         b->alloc(mx * 4);
     const int KU = c.n_expert_used;   // the expert slots: gate_up out [KU][2F], SiTU [KU][F] (+ q8_1), down out [KU][E]
     if (F % QK8) throw std::runtime_error("inkling: expert_ff % 32");
     hh_.alloc((size_t) KU * F * 4); dn_.alloc((size_t) KU * E * 4); q8h_.alloc(q8_bytes((int64_t) KU * F) + 64);
     in3_.alloc(3 * mx * 4); xn3_.alloc(3 * mx * 4); msg_.alloc(4 * (size_t) E * 4);
-    k_.alloc((size_t) CK * 4); v_.alloc((size_t) CK * 4); kc_.alloc((size_t) CK * 4); vc_.alloc((size_t) CK * 4);
+    kc_.alloc((size_t) CK * 4); vc_.alloc((size_t) CK * 4);
     rr_.alloc((size_t) H * c.rel_length * 4); sink_.alloc((size_t) H * 4);
     dk_.alloc((size_t) 4 * HK * 4); dv_.alloc((size_t) 4 * HK * 4);
     tbl_.alloc((size_t) H * std::max(c.rel_extent, c.n_swa) * 4);
@@ -423,11 +446,9 @@ void Inkling::reset() {
     n_past_ = 0;
 }
 
-const float * Inkling::pool_copy(const float * x) {
+float * Inkling::pool_new() {
     if (pool_n_ >= pool_rows_) throw std::runtime_error("inkling: block state pool full");
-    float * p = pool_.as<float>() + (size_t) pool_n_++ * c_.n_embd;
-    G9_CK(hipMemcpyAsync(p, x, (size_t) c_.n_embd * 4, hipMemcpyDeviceToDevice, st_));
-    return p;
+    return pool_.as<float>() + (size_t) pool_n_++ * c_.n_embd;
 }
 
 void Inkling::attn_res(const std::vector<const float *> & states, const float * q, int nq, float * out) {
@@ -463,9 +484,9 @@ void Inkling::mvx(const DevMat & W, int64_t e, const float * x, float * out) {
     mv_q8(W, e, q8_.p, K / QK8, out, W.L.N, 1, st_);
 }
 
-void Inkling::conv(const float * x, const float * w, float * st, int C, const float * dyn, int heads, float * out) {
+void Inkling::conv(const float * x, const float * w, float * st, int C, const float * dyn, int heads, float * out, const float * res) {
     const float scale = 1.0f / sqrtf((dyn ? 2.0f : 1.0f) * c_.l_cache + 1.0f);
-    k_conv<<<nb(C), 256, 0, st_>>>(x, w, st, C, dyn, heads, scale, out);
+    k_conv<<<nb(C), 256, 0, st_>>>(x, w, st, C, dyn, heads, scale, out, res);
 }
 
 void Inkling::moe(int blk, const float * x, float * out) {
@@ -525,7 +546,7 @@ void Inkling::moe(int blk, const float * x, float * out) {
     q8_src_ = nullptr;   // the q8_1 cache is keyed by pointer: x's buffer is rewritten later (the output norm writes inp_)
 }
 
-// one visit; cur_ in and out. blocks_ / pool are managed by decode().
+// one visit: the stream curp_ in and out (pool rows). blocks / pool are managed by decode().
 static std::vector<const float *> * g_blocks = nullptr;
 
 void Inkling::layer(int vi, const float * const * msgs) {
@@ -535,7 +556,7 @@ void Inkling::layer(int vi, const float * const * msgs) {
     const std::string p = "blk." + std::to_string(b) + ".";
     std::vector<const float *> & blocks = *g_blocks;
     q8_src_ = nullptr;   // the input buffers below are rewritten each visit
-    const float * inp = pool_copy(cur_.as<float>());   // inpSA (kept: it may become a block state)
+    const float * inp = curp_;   // inpSA: a pool row, never rewritten this token (it may become a block state)
     // attention inputs
     const float * in[3] = {inp, inp, inp};
     float * in3 = in3_.as<float>();
@@ -567,7 +588,8 @@ void Inkling::layer(int vi, const float * const * msgs) {
         xq = xn; xk = xn + E; xv = xn + 2 * E;
     }
     // projections
-    float * q = q_.as<float>(), * k = k_.as<float>(), * v = v_.as<float>(), * rr = rr_.as<float>();
+    float * q = q_.as<float>(), * rr = rr_.as<float>();
+    if (c.rel_length > 64 || D != 128) throw std::runtime_error("inkling: k_qr / k_kv sizes");
     mvx(M(p + "attn_q.weight"), 0, xq, q);
     mvd(V(p + "attn_rel.weight"), E, H * c.rel_length, xq, rr);
     mvx(M(p + "attn_gate.weight"), 0, xq, gate_.as<float>());
@@ -579,40 +601,30 @@ void Inkling::layer(int vi, const float * const * msgs) {
         mvd(V(p + "attn_k_conv_proj.weight"), E, c.l_cache * HK, xk, dk_.as<float>()); dk = dk_.as<float>();
         mvd(V(p + "attn_v_conv_proj.weight"), E, c.l_cache * HK, xv, dv_.as<float>()); dv = dv_.as<float>();
     }
-    float * cs = vs.conv.as<float>();   // [3][k | v | attn | ffn]
-    const int CC = 2 * CK + 2 * E;
-    // the state is [3 taps][CC]: each conv gets its column range; k_conv indexes st[t * C + c] with its own C, so the
-    // states live in separate [3][C] slabs instead
+    // the conv states live in separate [3][C] slabs: k | v | attn out | ffn out
+    float * cs = vs.conv.as<float>();
     float * sk = cs, * sv = cs + 3 * CK, * sa = cs + 6 * CK, * sf = cs + 6 * CK + 3 * E;
-    (void) CC;
-    conv(kc_.as<float>(), V(p + "attn_k_conv.weight"), sk, CK, dk, HK, k);
-    conv(vc_.as<float>(), V(p + "attn_v_conv.weight"), sv, CK, dv, HK, v);
-    // clips, norms, tau
     const int pos = n_past_;
     const float tau = vs.swa ? 1.0f : 1.0f + c.log_scale_alpha * logf(fmaxf(1.0f, (float) (pos + 1) / (float) c.log_scale_floor));
-    k_clip<<<H, 128, 0, st_>>>(q, V(p + "attn_q_clip.weight"), D, c.qk_clip, tau);
-    k_clip<<<HK, 128, 0, st_>>>(k, nullptr, D, c.qk_clip, 1.0f);
-    k_rms<<<HK, 256, 0, st_>>>(v, nullptr, v, D, c.eps);
-    k_clip<<<H, 128, 0, st_>>>(rr, V(p + "attn_rel_clip.weight"), c.rel_length, c.rel_clip, tau);
     const int ext = vs.swa ? c.n_swa : c.rel_extent;
-    k_reltab<<<H, 256, 0, st_>>>(V(p + "attn_rel_bias.weight"), rr, c.rel_length, ext, std::min(ext, pos + 1), tbl_.as<float>());
-    // KV
     const int row = vs.swa ? pos % vs.kv_rows : pos;
     if (!vs.swa && pos >= vs.kv_rows) throw std::runtime_error("inkling: context full");
-    k_store_kv<<<nb(CK), 256, 0, st_>>>(k, v, vs.k.as<__half>() + (size_t) row * CK, vs.v.as<__half>() + (size_t) row * CK, CK);
+    // K / V: conv (+ dynamic taps), K clip / V rms norm, into the f16 cache; q clip (x tau); r clip (x tau) + the table
+    const float cscale = 1.0f / sqrtf((dk ? 2.0f : 1.0f) * c.l_cache + 1.0f);
+    k_kv<<<2 * HK, 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK, dk, dv,
+                                  cscale, c.qk_clip, c.eps, vs.k.as<__half>() + (size_t) row * CK, vs.v.as<__half>() + (size_t) row * CK);
+    k_qr<<<2 * H, 128, 0, st_>>>(q, V(p + "attn_q_clip.weight"), c.qk_clip, rr, V(p + "attn_rel_clip.weight"), c.rel_length, c.rel_clip, tau,
+                                 V(p + "attn_rel_bias.weight"), ext, std::min(ext, pos + 1), tbl_.as<float>(), H);
     const int kp0 = vs.swa ? std::max(0, pos - c.n_swa + 1) : 0;
     k_attn<<<H, 256, 0, st_>>>(q, vs.k.as<__half>(), vs.v.as<__half>(), HK, H / HK, pos, kp0, vs.swa ? vs.kv_rows : 0,
-                               tbl_.as<float>(), ext, sink_.as<float>(), 1.0f / sqrtf((float) D), att_.as<float>());
-    k_mul_sigmoid<<<nb(CQ), 256, 0, st_>>>(att_.as<float>(), gate_.as<float>(), CQ);
+                               tbl_.as<float>(), ext, sink_.as<float>(), 1.0f / sqrtf((float) D), gate_.as<float>(), att_.as<float>());
     mvx(M(p + "attn_output.weight"), 0, att_.as<float>(), ao_.as<float>());
-    float * a = mres_.as<float>();
-    conv(ao_.as<float>(), V(p + "attn_post_conv.weight"), sa, E, nullptr, 1, a);
-    // residual: a block's first layer restarts the stream (its input joins the blocks)
-    float * r = r_.as<float>();
-    if (b % c.attn_res_block == 0) { blocks.push_back(inp); G9_CK(hipMemcpyAsync(r, a, (size_t) E * 4, hipMemcpyDeviceToDevice, st_)); }
-    else k_add<<<nb(E), 256, 0, st_>>>(inp, a, r, E);
+    // post conv + residual: a block's first layer restarts the stream (its input joins the blocks)
+    const bool restart = b % c.attn_res_block == 0;
+    if (restart) blocks.push_back(inp);
+    float * rk = pool_new();
+    conv(ao_.as<float>(), V(p + "attn_post_conv.weight"), sa, E, nullptr, 1, rk, restart ? nullptr : inp);
     // MoE
-    const float * rk = pool_copy(r);
     std::vector<const float *> st = blocks; st.push_back(rk);
     float * mi = xm_.as<float>();
     attn_res(st, V(p + "ffn_res_query.weight"), 1, mi);
@@ -626,8 +638,9 @@ void Inkling::layer(int vi, const float * const * msgs) {
     float * xf = inp_.as<float>();
     k_rms<<<1, 256, 0, st_>>>(mi, V(p + "ffn_norm.weight"), xf, E, c.eps);
     moe(b, xf, moe_.as<float>());
-    conv(moe_.as<float>(), V(p + "ffn_post_conv.weight"), sf, E, nullptr, 1, dn_.as<float>());
-    k_add<<<nb(E), 256, 0, st_>>>(rk, dn_.as<float>(), cur_.as<float>(), E);
+    float * out = pool_new();
+    conv(moe_.as<float>(), V(p + "ffn_post_conv.weight"), sf, E, nullptr, 1, out, rk);
+    curp_ = out;
 }
 
 const float * Inkling::decode(int token) {
@@ -636,21 +649,23 @@ const float * Inkling::decode(int token) {
     if (n_past_ >= o_.n_ctx) throw std::runtime_error("inkling: context full");
     embed_row(f_, *emb_, token, hrow_.data());
     G9_CK(hipMemcpyAsync(inp_.p, hrow_.data(), (size_t) E * 4, hipMemcpyHostToDevice, st_));
-    k_rms<<<1, 256, 0, st_>>>(inp_.as<float>(), V("token_embd_norm.weight"), cur_.as<float>(), E, c.eps);
     pool_n_ = 0;
+    float * h0 = pool_new();
+    k_rms<<<1, 256, 0, st_>>>(inp_.as<float>(), V("token_embd_norm.weight"), h0, E, c.eps);
+    curp_ = h0;
     std::vector<const float *> blocks;
     g_blocks = &blocks;
     int vi = 0;
     for (int b = 0; b < c.loop_start; ++b) layer(vi++, nullptr);
     if (c.loop_count > 1 || c.loop_start < c.loop_end) {
-        const float * pre_h = pool_copy(cur_.as<float>());
+        const float * pre_h = curp_;   // pool rows are written once a token: pointers, no copies
         const std::vector<const float *> pre_blocks = blocks;
         std::vector<const float *> bank; const float * last = nullptr;
         for (int pass = 0; pass < c.loop_count; ++pass) {
             if (pass > 0) {
                 bank.assign(blocks.begin() + pre_blocks.size() + 1, blocks.end());
-                last = pool_copy(cur_.as<float>());
-                G9_CK(hipMemcpyAsync(cur_.p, pre_h, (size_t) E * 4, hipMemcpyDeviceToDevice, st_));
+                last = curp_;
+                curp_ = pre_h;
                 blocks = pre_blocks;
             }
             for (int b = c.loop_start; b < c.loop_end; ++b) {
@@ -665,7 +680,7 @@ const float * Inkling::decode(int token) {
     }
     for (int b = c.loop_end; b < c.n_block; ++b) layer(vi++, nullptr);
     // output
-    std::vector<const float *> st = blocks; st.push_back(pool_copy(cur_.as<float>()));
+    std::vector<const float *> st = blocks; st.push_back(curp_);
     attn_res(st, V("output_res_query.weight"), 1, xm_.as<float>());
     k_rms<<<1, 256, 0, st_>>>(xm_.as<float>(), V("output_norm.weight"), inp_.as<float>(), E, c.eps);
     q8_src_ = nullptr;
