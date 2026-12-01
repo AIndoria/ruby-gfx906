@@ -39,8 +39,9 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | Variable | Default | What it does | When to use it | Status |
 |---|---|---|---|---|
 | `G9_KV` | f16 | `q8_0` stores the KV cache as q8_0 (half the memory; needs head_dim 256 and GQA ≤ 8). Same as the `kv_q8` option. | Very long contexts (262K fits either way on 32 GB, but q8_0 leaves room). | opt-in |
-| `G9_ATTNQ_Q8` | unset | With a q8_0 KV cache: the multi-query attention kernel for MTP verify (+3 % at 32K, -4 % at 258K). | q8_0 KV at medium depth. | opt-in |
+| `G9_ATTNQ_Q8` | unset | With a q8_0 KV cache: MTP verify runs the query tokens through one multi-query attention launch instead of one launch a token. With k_attn_split2 it is slower: UD MTP 1 at 131K 28.5 -> 27.6, at 258K 21.8 -> 20.5 tok/s (same output). | Comparing the two verify paths. | debug |
 | `G9_ATTN2` | 2 | Qwen attention (gqa 6): `2` k_attn_split2: V read 4 dims a lane, K . q by dot2 (f16 KV) / dot4 with int8 q (q8_0 KV); decode, MTP verify, --check-n, prefill groups and parallel slots share its per-row math (bit-identical). `0`: the old kernels. UD at 258K: f16 15.0 -> 18.8, q8_0 11.9 -> 20.6 tok/s; MTP 1 on q8_0 11.6 -> 21.8. | Comparing against the old kernels. | debug |
+| `G9_ATTN_NCH` | 256 | Qwen attention: the most KV chunks one head is split into (1..1024; chunk length is a multiple of 32). UD at 258K tg64 (before the combine rework): 128 chunks 19.0 / 20.8, 256 18.9 / 20.6, 512 17.6 / 19.1, 1024 15.4 / 16.4 tok/s (f16 / q8_0 KV); other values change the summation order, so the text can differ from the default. | Tuning the split. | debug |
 | `G9_ATTN_OLD` | unset | The old one-block-a-head decode attention kernel (forced automatically for other head shapes). | A/B. | debug |
 | `G9_ATTN_PERTOK` | unset | MTP verify: attention one token at a time instead of the multi-query kernel. | A/B. | debug |
 | `G9_ATTN_PF_OLD` | unset | Prefill: the old attention path instead of the f16 GEMM attention. | A/B. | debug |

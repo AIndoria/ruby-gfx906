@@ -1010,6 +1010,12 @@ __global__ void __launch_bounds__(256) k_attn_split_q8(const float * __restrict_
 // launch's and masked keys add exact zeros (an empty chunk: m = -inf, skipped by the combine), so each token's result
 // equals its own decode launch bit for bit when the chunk size CH is the same (the caller checks). The output layout
 // (part, m / l; [token][head] rows) is k_attn_split's / k_attn_splitq's: k_attn_combine is unchanged.
+// G9_ATTN_NCH: the most key chunks a split-attention launch uses (default 256; the partials buffer is sized by it)
+static int attn_nch() {
+    static const int n = getenv("G9_ATTN_NCH") ? std::min(1024, std::max(1, atoi(getenv("G9_ATTN_NCH")))) : 256;   // <= ATTN_NCH_MAX
+    return n;
+}
+
 typedef _Float16 g9h2 __attribute__((ext_vector_type(2)));
 template <int G, bool Q8, int KD, int NQ>
 __global__ void __launch_bounds__(256) k_attn_split2(const float * __restrict__ q, const uint8_t * __restrict__ K,
@@ -1384,20 +1390,41 @@ __global__ void __launch_bounds__(256) k_attn_splitq_q8(const float * __restrict
     if (t < GR) { const int gh = (t / G) * n_head + kvh * G + t % G; pm[gh * 2] = ml[t][0]; pm[gh * 2 + 1] = ml[t][1]; }
 }
 
-__global__ void k_attn_combine(const float * __restrict__ part, const float * __restrict__ gate, float * __restrict__ out,
-                               int nch, int n_head) {
+// The chunks' partials merged in chunk order (the sums are the serial loop's, bit for bit): the max by a block
+// reduction (exact in any order), each chunk's weight expf(m - M) once into LDS, then every thread's dim over the
+// chunks with the partial loads unrolled (the old loop issued one dependent load and expf a chunk: ~27 GB/s at 256
+// chunks, 3.6 ms a token at 258K). nch <= ATTN_NCH_MAX.
+#define ATTN_NCH_MAX 1024
+__global__ void __launch_bounds__(256) k_attn_combine(const float * __restrict__ part, const float * __restrict__ gate,
+                               float * __restrict__ out, int nch, int n_head) {
     constexpr int HD = 256;
+    __shared__ float wsh[ATTN_NCH_MAX], lsh[ATTN_NCH_MAX], red[256];
+    __shared__ int skip[ATTN_NCH_MAX];
     const int h = blockIdx.x, d = threadIdx.x;
     const float * pm = part + (int64_t) nch * n_head * HD;
-    float M = -INFINITY;
-    for (int c = 0; c < nch; ++c) M = fmaxf(M, pm[(c * n_head + h) * 2]);
-    float num = 0.0f, den = 0.0f;
-    for (int c = 0; c < nch; ++c) {
+    float m = -INFINITY;
+    for (int c = d; c < nch; c += 256) m = fmaxf(m, pm[(c * n_head + h) * 2]);
+    red[d] = m;
+    __syncthreads();
+    for (int o = 128; o > 0; o >>= 1) { if (d < o) red[d] = fmaxf(red[d], red[d + o]); __syncthreads(); }
+    const float M = red[0];
+    for (int c = d; c < nch; c += 256) {
         const float mc = pm[(c * n_head + h) * 2];
-        if (mc == -INFINITY) continue;
-        const float w = expf(mc - M);
-        num += w * part[((int64_t) c * n_head + h) * HD + d];
-        den += w * pm[(c * n_head + h) * 2 + 1];
+        skip[c] = mc == -INFINITY;
+        wsh[c] = mc == -INFINITY ? 0.0f : expf(mc - M);
+        lsh[c] = pm[(c * n_head + h) * 2 + 1];
+    }
+    __syncthreads();
+    float num = 0.0f, den = 0.0f;
+    const float * pp = part + (int64_t) h * HD + d;
+    const int64_t cs = (int64_t) n_head * HD;
+#pragma unroll 8
+    for (int c = 0; c < nch; ++c) {
+        const float x = pp[c * cs];
+        if (skip[c]) continue;
+        const float w = wsh[c];
+        num += w * x;
+        den += w * lsh[c];
     }
     const float gg = gate[h * HD + d];
     out[h * HD + d] = (num / den) * (1.0f / (1.0f + expf(-gg)));
@@ -1507,7 +1534,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) 
     tkv_.alloc(((size_t) ((c.n_vocab + 4095) / 4096) + 1) * 64 * 4); tki_.alloc(((size_t) ((c.n_vocab + 4095) / 4096) + 1) * 64 * 4);
     G9_CK(hipHostMalloc((void **) &tk_host_, 1024 * 4));
     scores_.alloc((size_t) c.n_head * o.n_ctx * 4);
-    attn_part_.alloc((size_t) 256 * NM * c.n_head * (c.head_dim + 2) * 4);   // k_attn_split(q): <= 256 chunks, NMAX tokens
+    attn_part_.alloc((size_t) attn_nch() * NM * c.n_head * (c.head_dim + 2) * 4);   // k_attn_split(q): <= attn_nch() chunks, NMAX tokens
     attn_old_ = !kvq8_ && (getenv("G9_ATTN_OLD") != nullptr || c.head_dim != 256 || c.n_head / c.n_head_kv > 8);
     hrow_.resize(NB * E);
     park_.resize(std::max(1, o.n_slots));
@@ -1683,7 +1710,7 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     k_attn_prep<<<dim3(c.n_head + c.n_head_kv, nt), hd, (hd + 8) * 4, st_>>>(qg_.as<float>(), kk_.as<float>(), vv_.as<float>(),
         Vv(L(il, "attn_q_norm.weight")), Vv(L(il, "attn_k_norm.weight")), q_.as<float>(), gate_.as<float>(), kc, vc,
         c.n_head, c.n_head_kv, hd, c.eps, rp, pos4[0], pos4[1], pos4[2], pos4[3], kvq8_ ? 1 : 0, img_pos_);
-    auto chf = [](int n) { return 32 * (((n + 31) / 32 + 255) / 256); };   // decode()'s chunk size for n keys
+    auto chf = [](int n) { return 32 * (((n + 31) / 32 + attn_nch() - 1) / attn_nch()); };   // decode()'s chunk size for n keys
     const bool a2 = attn2_on() && c.n_head / c.n_head_kv == 6;   // k_attn_split2 (decode, multi-query, prefill groups)
     const uint8_t * Kp = (const uint8_t *) kv_k_[il].p, * Vp = (const uint8_t *) kv_v_[il].p;
     static const bool pertok = getenv("G9_ATTN_PERTOK") != nullptr;
@@ -1733,7 +1760,7 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
         k_attn_decode<<<c.n_head, hd, 0, st_>>>(q_.as<float>() + qo, kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), gate_.as<float>() + qo,
             ao_.as<float>() + qo, scores_.as<float>(), n_kv, c.n_head_kv, hd, c.n_head / c.n_head_kv, c.attn_scale, o_.n_ctx);
     } else {   // chunks of a multiple of 32 keys, at most 256 of them
-        const int CH = 32 * (((n_kv + 31) / 32 + 255) / 256), nch = (n_kv + CH - 1) / CH;
+        const int CH = 32 * (((n_kv + 31) / 32 + attn_nch() - 1) / attn_nch()), nch = (n_kv + CH - 1) / CH;
         const dim3 gr(c.n_head_kv, nch);
 #define G9_AS(G) if (kvq8_) k_attn_split_q8<G><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, (const uint8_t *) kv_k_[il].p, (const uint8_t *) kv_v_[il].p, attn_part_.as<float>(), n_kv, c.n_head_kv, CH, c.attn_scale, c.n_head); \
                  else k_attn_split<G><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), attn_part_.as<float>(), n_kv, c.n_head_kv, CH, c.attn_scale, c.n_head)
@@ -2057,7 +2084,7 @@ void Qwen35::layer_attn_b(int il, const int * slots, int B) {
             vv_.as<float>() + (size_t) b * nkv * hd, Vv(L(il, "attn_q_norm.weight")), Vv(L(il, "attn_k_norm.weight")), q_.as<float>() + qo,
             gate_.as<float>() + qo, K + (size_t) pb * nkv * kv_rb_, V + (size_t) pb * nkv * kv_rb_, nh, nkv, hd, c.eps, rp, pb + st_po(s), pb + st_po(s), pb + st_po(s), pb + st_po(s),
             kvq8_ ? 1 : 0);
-        const int CH = 32 * (((n_kv + 31) / 32 + 255) / 256), nch = (n_kv + CH - 1) / CH;
+        const int CH = 32 * (((n_kv + 31) / 32 + attn_nch() - 1) / attn_nch()), nch = (n_kv + CH - 1) / CH;
         const dim3 gr(nkv, nch);
 #define G9_AS(G) if (kvq8_) k_attn_split_q8<G><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, K, V, attn_part_.as<float>(), n_kv, nkv, CH, c.attn_scale, nh); \
                  else k_attn_split<G><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, (const __half *) K, (const __half *) V, attn_part_.as<float>(), n_kv, nkv, CH, c.attn_scale, nh)
