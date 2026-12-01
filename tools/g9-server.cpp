@@ -614,6 +614,8 @@ int main(int argc, char ** argv) {
         try { body = json::parse(rq.body); } catch (const std::exception & e) {
             res.status = 400; res.set_content(json{{"error", {{"message", std::string("bad json: ") + e.what()}, {"type", "invalid_request_error"}}}}.dump(), "application/json"); return;
         }
+        // clients that send every field, unset ones as null: treat null as "not given"
+        if (body.is_object()) for (auto it = body.begin(); it != body.end();) { if (it->is_null()) it = body.erase(it); else ++it; }
         // ---- template + parser (llama.cpp common/chat)
         auto cp = std::make_shared<common_chat_params>();
         auto pp = std::make_shared<common_chat_parser_params>();
