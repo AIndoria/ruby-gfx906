@@ -247,3 +247,5 @@ date,commit,model,metric,value,fork_value,kld_mean,ctx,power_w,notes
 2026-12-01,091773c,UD-IQ3_XXS,decode,37.8,,,0,,(rejected) lab g9row1 winner: 4 rows a block for the K 17408 down projections (stock 2); same binary interleaved 4 rounds; stock 38.5 every round; text identical
 2026-12-01,091773c,Huihui-Q4_K_M,decode,34.8,,,0,,(rejected) 3 rows a block for the K 17408 down projections (stock 2); same binary interleaved 4 rounds 34.8/34.8/34.8/35.0; stock 34.9 every round; text identical
 2026-12-01,091773c,Huihui-Q4_K_M,decode,34.4,,,0,,(rejected) 4 rows a block for the K 17408 down projections (stock 2); same binary interleaved 4 rounds; stock 34.9 every round; text identical
+2026-12-01,9fd62cc,Inkling-GSQ-IQ3_S,kld,0.005096,,0.005096,0,,plain decode graph; 4 x 512 vs llama.cpp -ub 1 (upstream a866b4a); same top 97.255 %; llama.cpp batched -ub 512 vs the same reference 0.004799 / 96.961 %; gate PASS
+2026-12-01,9fd62cc,Inkling-UD-Q4_K_XL,kld,0.005300,,0.005300,0,,plain decode graph; 4 x 512 vs llama.cpp -ub 1 (upstream a866b4a); same top 96.667 %; llama.cpp batched -ub 512 vs the same reference 0.005460 / 97.059 %; gate PASS

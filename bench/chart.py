@@ -21,9 +21,10 @@ METRICS = OrderedDict([("decode_mtp", "Decode with MTP depth 1, prose prompt"), 
 # tagged rows for that metric falls back to all of its rows.
 # decode_mtp: depth 1, the depth the fork's draft-mtp comparison (n-max 1) runs at
 PREFER = {"decode_batch": "4 slots", "server_parallel": "4 requests", "decode_mtp": "MTP depth 1 prose", "mtp_verify_ms": "MTP depth 1 prose", "pp8192": "run 2"}
-MODEL_ORDER = ["UD-IQ3_XXS", "GSQ-IQ2_S", "GSQ-IQ3_XXS", "Huihui-Q4_K_M"]
+MODEL_ORDER = ["UD-IQ3_XXS", "GSQ-IQ2_S", "GSQ-IQ3_XXS", "Huihui-Q4_K_M", "Inkling-GSQ-IQ3_S", "Inkling-UD-Q4_K_XL"]
 MODEL_NAMES = {"UD-IQ3_XXS": "Qwen3.8-27B UD-IQ3_XXS", "GSQ-IQ2_S": "Qwen3.8-27B GSQ IQ2_S",
-               "GSQ-IQ3_XXS": "Qwen3.8-27B GSQ IQ3_XXS", "Huihui-Q4_K_M": "Qwen3.8-27B Huihui Q4_K_M"}
+               "GSQ-IQ3_XXS": "Qwen3.8-27B GSQ IQ3_XXS", "Huihui-Q4_K_M": "Qwen3.8-27B Huihui Q4_K_M",
+               "Inkling-GSQ-IQ3_S": "Inkling 2 Mini GSQ-RCO IQ3_S", "Inkling-UD-Q4_K_XL": "Inkling 2 Mini UD-Q4_K_XL"}
 # Ruby red vs blue: validated (lightness, chroma, CVD, contrast all pass on each surface). Fork is also dashed.
 THEMES = {
     "light": dict(bg="#FCFCFB", ink="#0B0B0B", ink2="#52514E", muted="#898781", grid="#E1E0D9", axis="#C3C2B7",

@@ -377,6 +377,34 @@ At long context:
 
 </details>
 
+### Inkling 2 Mini GSQ-RCO IQ3_S
+
+| | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
+|---|--:|--:|--:|--:|---|
+| kld | **0.005096** |  |  | 0.0051 | 2026-12-01 · `9fd62cc` |
+
+<details><summary>All 1 runs</summary>
+
+| Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
+|---|---|---|---|--:|--:|--:|---|
+| 2026-12-01 | `9fd62cc` | kld | empty | 0.005096 |  | 0.0051 | plain decode graph; 4 x 512 vs llama.cpp -ub 1 (upstream a866b4a); same top 97.255 %; llama.cpp batched -ub 512 vs the same reference 0.004799 / 96.961 %; gate PASS |
+
+</details>
+
+### Inkling 2 Mini UD-Q4_K_XL
+
+| | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
+|---|--:|--:|--:|--:|---|
+| kld | **0.0053** |  |  | 0.0053 | 2026-12-01 · `9fd62cc` |
+
+<details><summary>All 1 runs</summary>
+
+| Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
+|---|---|---|---|--:|--:|--:|---|
+| 2026-12-01 | `9fd62cc` | kld | empty | 0.0053 |  | 0.0053 | plain decode graph; 4 x 512 vs llama.cpp -ub 1 (upstream a866b4a); same top 96.667 %; llama.cpp batched -ub 512 vs the same reference 0.005460 / 97.059 %; gate PASS |
+
+</details>
+
 ## Method
 
 - Idle GPU, 120 s cool-down, one warm-up run, then two measured runs (see [CONTRIBUTING.md](../CONTRIBUTING.md)).
