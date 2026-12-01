@@ -5,6 +5,8 @@
 #include "gguf_file.h"
 #include "config.h"
 #include "qwen35.h"
+#include "inkling.h"
+#include <memory>
 #include "device.h"
 #include <cstdio>
 #include <cstring>
@@ -34,12 +36,20 @@ int main(int argc, char ** argv) {
     GGUFFile f;
     f.open(argv[1]);
     ModelConfig mc = load_config(f);
-    if (mc.arch != Arch::QWEN35) { fprintf(stderr, "g9-kld: only qwen35 so far\n"); return 1; }
     const bool add_bos = f.get_int("tokenizer.ggml.add_bos_token", 0) != 0;
     const int bos = (int) f.get_int("tokenizer.ggml.bos_token_id", -1);
-    QwenOptions o; o.n_ctx = (int) n_ctx; o.load_mtp = false; o.prefill_chunk = pf ? 512 : 0;
-    Qwen35 m(f, mc.qwen, o);
-    if (m.n_vocab() != n_vocab) { fprintf(stderr, "vocab %d vs base %d\n", m.n_vocab(), n_vocab); return 1; }
+    std::unique_ptr<Qwen35> qm;
+    std::unique_ptr<Inkling> im;
+    if (mc.arch == Arch::QWEN35) {
+        QwenOptions o; o.n_ctx = (int) n_ctx; o.load_mtp = false; o.prefill_chunk = pf ? 512 : 0;
+        qm.reset(new Qwen35(f, mc.qwen, o));
+    } else {
+        if (pf) { fprintf(stderr, "g9-kld: --prefill is qwen35 only\n"); return 1; }
+        InkOptions o; o.n_ctx = (int) n_ctx;
+        im.reset(new Inkling(f, mc.ink, o));
+    }
+    const int m_vocab = qm ? qm->n_vocab() : im->n_vocab();
+    if (m_vocab != n_vocab) { fprintf(stderr, "vocab %d vs base %d\n", m_vocab, n_vocab); return 1; }
     printf("kld: %s vs %s\n  n_ctx %u, %d chunks (running %d), vocab %d, add_bos %d, scored %d per chunk\n", argv[1], argv[2], n_ctx, n_chunk,
            std::min(n_chunk, max_chunks), n_vocab, add_bos, nscore);
 
@@ -52,20 +62,20 @@ int main(int argc, char ** argv) {
     for (int ch = 0; ch < std::min(n_chunk, max_chunks); ++ch) {
         in.read((char *) base.data(), base.size() * 2);
         if (!in) { fprintf(stderr, "short read at chunk %d\n", ch); return 1; }
-        m.reset();
+        if (qm) qm->reset(); else im->reset();
         const int32_t * tk = tokens.data() + (size_t) ch * n_ctx;
         double c_kld = 0; long c_same = 0;
         if (pf) {
             std::vector<int32_t> in(n_ctx - 1);
             for (int j = 0; j < (int) n_ctx - 1; ++j) in[j] = (j == 0 && add_bos) ? bos : tk[j];
-            m.prefill(in.data(), (int) n_ctx - 1, false, all.data());
+            qm->prefill(in.data(), (int) n_ctx - 1, false, all.data());
         }
         for (int j = 0; j < (int) n_ctx - 1; ++j) {
             const int tok = (j == 0 && add_bos) ? bos : tk[j];
-            if (!pf) m.decode(tok);
+            if (!pf) { if (qm) qm->decode(tok); else im->decode(tok); }
             if (j < first) continue;
             if (pf) memcpy(lg.data(), all.data() + (size_t) j * n_vocab, (size_t) n_vocab * 4);
-            else m.logits_to_host(lg.data());
+            else if (qm) qm->logits_to_host(lg.data()); else im->logits_to_host(lg.data());
             const uint16_t * bp = base.data() + (size_t) (j - first) * nv;
             float scale, minlp;
             memcpy(&scale, bp, 4); memcpy(&minlp, bp + 2, 4);

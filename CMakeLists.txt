@@ -34,7 +34,7 @@ set(LCPP ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp)
 
 # ---- our library ----
 set(G9_SOURCES src/gguf_file.cpp src/config.cpp src/repack.cpp src/fit.cpp)
-foreach(f src/planner.cpp src/ckpt.cpp src/device.hip src/mv.hip src/gemm.hip src/ops.hip src/model.cpp src/qwen35.hip)
+foreach(f src/planner.cpp src/ckpt.cpp src/device.hip src/mv.hip src/gemm.hip src/ops.hip src/model.cpp src/qwen35.hip src/inkling.hip)
     if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${f})
         list(APPEND G9_SOURCES ${f})
     endif()
