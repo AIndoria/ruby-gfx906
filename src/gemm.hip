@@ -1119,7 +1119,8 @@ void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t 
             k_h2f_split<<<(unsigned) ((no + 255) / 256), 256, 0, st_>>>(oh_.as<__half>(), N, so, no);
         }
     }
-    if (slot >= 0) G9_CK(hipEventRecord(ev_mm_[slot], st_));
+    // slot 0 on the off path too: a later prefetch into it (the next chunk's begin) must wait for this read
+    G9_CK(hipEventRecord(ev_mm_[slot >= 0 ? slot : 0], st_));
     if (prof_) {
         G9_CK(hipEventRecord(e2, st_)); G9_CK(hipEventSynchronize(e2));
         float t1, t2; G9_CK(hipEventElapsedTime(&t1, e0, e1)); G9_CK(hipEventElapsedTime(&t2, e1, e2));
@@ -1177,7 +1178,8 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
                                 xs, K16, &one, out[j], Nj));
         }
     }
-    if (slot >= 0) G9_CK(hipEventRecord(ev_mm_[slot], st_));
+    // slot 0 on the off path too: a later prefetch into it (the next chunk's begin) must wait for this read
+    G9_CK(hipEventRecord(ev_mm_[slot >= 0 ? slot : 0], st_));
     if (prof_) {
         G9_CK(hipEventRecord(e2, st_)); G9_CK(hipEventSynchronize(e2));
         float t1, t2; G9_CK(hipEventElapsedTime(&t1, e0, e1)); G9_CK(hipEventElapsedTime(&t2, e1, e2));

@@ -345,6 +345,7 @@ private:
         S.cur = T;
         S.mtp_n = mtp_d_ > 0 ? T.size() : 0;
         const float * row = m.logits_n(nl - 1);
+        G9_CK(hipStreamSynchronize(st));   // the stream is non-blocking: the prefill is done here, not just queued (prompt ms / decode tok/s)
         S.t1 = clk::now();
         out.t_prompt = std::chrono::duration<double>(S.t1 - t0).count();
         // ---- the first token
