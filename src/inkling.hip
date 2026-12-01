@@ -84,16 +84,16 @@ struct Ptrs { const float * p[MAXS]; };
 
 // attention residual over the depth: states s (S of them, n floats) each RMS-normed (no weight), for each of nq
 // queries q_j: softmax_s(q_j . norm(s) / sqrt(n)), out_j = sum_s p * norm(s).
-// Pass 1, a block a state: part[s][0] = rms scale, part[s][1 + j] = q_j . norm(s) / sqrt(n).
-__global__ void k_ares_dot(Ptrs st, const float * __restrict__ q, int nq, int n, float eps, float * __restrict__ part) {
+// Pass 1, blocks (state s, chunk ch of 256): part[s][ch][0] = the chunk's sum of squares, [1 + j] = its q_j . s.
+__global__ void k_ares_dot(Ptrs st, const float * __restrict__ q, int nq, int n, float * __restrict__ part) {
     __shared__ float sh[5][4];
-    const float * x = st.p[blockIdx.x];
+    const int s = blockIdx.x, ch = blockIdx.y, CH = gridDim.y, i = ch * 256 + threadIdx.x;
     float a[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    for (int i = threadIdx.x; i < n; i += 256) {
-        const float v = x[i];
-        a[0] += v * v;
+    if (i < n) {
+        const float v = st.p[s][i];
+        a[0] = v * v;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) if (j < nq) a[1 + j] += q[(int64_t) j * n + i] * v;
+        for (int j = 0; j < 4; ++j) if (j < nq) a[1 + j] = q[(int64_t) j * n + i] * v;
     }
     const int w = threadIdx.x >> 6, l = threadIdx.x & 63;
 #pragma unroll
@@ -101,25 +101,34 @@ __global__ void k_ares_dot(Ptrs st, const float * __restrict__ q, int nq, int n,
     __syncthreads();
     if (threadIdx.x <= nq) {
         const int j = threadIdx.x;
-        const float t = sh[j][0] + sh[j][1] + sh[j][2] + sh[j][3];
-        const float sc = rsqrtf((sh[0][0] + sh[0][1] + sh[0][2] + sh[0][3]) / n + eps);
-        part[blockIdx.x * 5 + j] = j == 0 ? sc : t * sc * rsqrtf((float) n);
+        part[((int64_t) s * CH + ch) * 5 + j] = sh[j][0] + sh[j][1] + sh[j][2] + sh[j][3];
     }
 }
 
-// pass 2, blocks over n: the softmax over the states (each block redoes it, S <= 16), then the weighted sums
-__global__ void k_ares_out(Ptrs st, int S, const float * __restrict__ part, int nq, int n, float * __restrict__ out) {
-    __shared__ float wt[4][MAXS];
-    if (threadIdx.x < nq) {
-        const int j = threadIdx.x;
-        float m = -INFINITY;
-        for (int s = 0; s < S; ++s) m = fmaxf(m, part[s * 5 + 1 + j]);
-        float z = 0.0f;
-        for (int s = 0; s < S; ++s) { const float e = expf(part[s * 5 + 1 + j] - m); wt[j][s] = e; z += e; }
-        for (int s = 0; s < S; ++s) wt[j][s] = wt[j][s] / z * part[s * 5];
+// pass 2, blocks over n: each block sums the chunks (rms scale, logits q_j . norm(s) / sqrt(n)), redoes the softmax
+// over the states (S <= 16), then the weighted sums
+__global__ void k_ares_out(Ptrs st, int S, int CH, const float * __restrict__ part, int nq, int n, float eps, float * __restrict__ out) {
+    __shared__ float wt[4][MAXS], lg[4][MAXS], scs[MAXS];
+    const int t = threadIdx.x;
+    if (t < S) {
+        float a[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (int ch = 0; ch < CH; ++ch)
+            for (int j = 0; j <= nq; ++j) a[j] += part[((int64_t) t * CH + ch) * 5 + j];
+        const float sc = rsqrtf(a[0] / n + eps);
+        scs[t] = sc;
+        for (int j = 0; j < nq; ++j) lg[j][t] = a[1 + j] * sc * rsqrtf((float) n);
     }
     __syncthreads();
-    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (t < nq) {
+        const int j = t;
+        float m = -INFINITY;
+        for (int s = 0; s < S; ++s) m = fmaxf(m, lg[j][s]);
+        float z = 0.0f;
+        for (int s = 0; s < S; ++s) { const float e = expf(lg[j][s] - m); wt[j][s] = e; z += e; }
+        for (int s = 0; s < S; ++s) wt[j][s] = wt[j][s] / z * scs[s];
+    }
+    __syncthreads();
+    const int i = blockIdx.x * 256 + t;
     if (i >= n) return;
     for (int j = 0; j < nq; ++j) {
         float a = 0.0f;
@@ -456,7 +465,7 @@ Inkling::Inkling(const GGUFFile & f, const InklingConfig & c, const InkOptions &
     logit_.alloc((size_t) c.n_vocab * 4);
     pool_rows_ = 2 * c.n_eval + 8;   // per visit: its input and its post-attention stream; prelude h, bank outputs, output
     pool_.alloc((size_t) pool_rows_ * E * 4);
-    ares_.alloc((size_t) MAXS * 5 * 4);
+    ares_.alloc((size_t) MAXS * nb(E) * 5 * 4);
     q8_.alloc(q8_bytes(mx) + 64);
     q8n_.alloc(3 * q8_bytes(E) + 64); ctl3_.alloc((size_t) 3 * E * 4);
     hrow_.resize(E);
@@ -480,8 +489,9 @@ void Inkling::attn_res(const std::vector<const float *> & states, const float * 
     Ptrs ps{};
     for (size_t i = 0; i < states.size(); ++i) ps.p[i] = states[i];
     const int S = (int) states.size(), n = c_.n_embd;
-    k_ares_dot<<<S, 256, 0, st_>>>(ps, q, nq, n, 1e-6f, ares_.as<float>());
-    k_ares_out<<<nb(n), 256, 0, st_>>>(ps, S, ares_.as<float>(), nq, n, out);
+    const int CH = (int) nb(n);
+    k_ares_dot<<<dim3(S, CH), 256, 0, st_>>>(ps, q, nq, n, ares_.as<float>());
+    k_ares_out<<<CH, 256, 0, st_>>>(ps, S, CH, ares_.as<float>(), nq, n, 1e-6f, out);
 }
 
 void Inkling::mvd(const float * W, int K, int N, const float * x, float * out) {
