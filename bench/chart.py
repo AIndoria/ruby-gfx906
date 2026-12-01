@@ -53,7 +53,8 @@ def load():
     def kept(r):
         tag = PREFER.get(r["metric"])
         return not (tag and (r["metric"], r["model"]) in tagged and tag not in (r.get("notes") or ""))
-    rows = [r for r in rows if kept(r)]
+    # rejected A/B candidates stay in the all-runs table, never in the latest numbers or charts
+    rows = [r for r in rows if kept(r) and "(rejected)" not in (r.get("notes") or "")]
     # a row without a fork number borrows one measured the same day for the same model and metric (same kind of row)
     same_day_fork = {}
     for r in rows:

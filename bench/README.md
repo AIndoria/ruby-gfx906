@@ -51,10 +51,12 @@ At long context:
 | Decode, q8_0 KV at 128K | **17.4** | 8.93 | **1.95×** | 0.00053 | 2026-12-01 · `aa8aac5` |
 | Decode, q8_0 KV at 258K | **11.9** | 5.45 | **2.18×** | 0.00053 | 2026-12-01 · `aa8aac5` |
 
-<details><summary>All 93 runs</summary>
+<details><summary>All 95 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-01 | `091773c` | Decode | empty | 37.8 |  |  | (rejected) lab g9row1 winner: 4 rows a block for the K 17408 down projections (stock 2); same binary interleaved 4 rounds; stock 38.5 every round; text identical |
+| 2026-12-01 | `091773c` | Decode | empty | 38.2 |  |  | (rejected) lab g9row1 winner: 3 rows a block for the K 17408 down projections (stock 2); same binary interleaved 4 rounds; stock 38.5 every round; text identical |
 | 2026-12-01 | `aa8aac5` | Decode, q8_0 KV | 258K | 20.5 | 5.45 | 0.00054 | G9_ATTN2=2 (opt-in); q8_0 KV; plain tg128 at depth 258048; interleaved with stock; 2 rounds identical |
 | 2026-12-01 | `aa8aac5` | Decode, q8_0 KV | 258K | 11.9 | 5.45 | 0.00053 | stock attention; q8_0 KV; plain tg128 at depth 258048; fork llama-bench -ctk q8_0 -ctv q8_0 -fa 1 -d 258048 |
 | 2026-12-01 | `aa8aac5` | Decode | 258K | 18.8 | 9.27 | 0.0005 | G9_ATTN2=2 (opt-in); f16 KV; plain tg128 at depth 258048; interleaved with stock; 2 rounds identical |
@@ -315,10 +317,12 @@ At long context:
 | Decode with MTP at 32K | **31.8** |  |  |  | 2026-11-30 · `2577fe6` |
 | Decode at 32K | **27.6** | 17.2 | **1.60×** |  | 2026-11-30 · `2577fe6` |
 
-<details><summary>All 51 runs</summary>
+<details><summary>All 53 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-01 | `091773c` | Decode | empty | 34.4 |  |  | (rejected) 4 rows a block for the K 17408 down projections (stock 2); same binary interleaved 4 rounds; stock 34.9 every round; text identical |
+| 2026-12-01 | `091773c` | Decode | empty | 34.8 |  |  | (rejected) 3 rows a block for the K 17408 down projections (stock 2); same binary interleaved 4 rounds 34.8/34.8/34.8/35.0; stock 34.9 every round; text identical |
 | 2026-11-30 | `5c63bb7` | Decode, parallel requests (total) | empty | 59 |  | 0.0005 | 8 slots; g9-gen --batch 8; 64 tokens a slot; 7.4 tok/s a slot; 1.69x one slot alone (34.9); 8 of 8 slots token-identical to alone |
 | 2026-11-30 | `5c63bb7` | Decode, parallel requests (total) | empty | 61.1 |  | 0.0005 | 4 slots; g9-gen --batch 4; 64 tokens a slot; 15.3 tok/s a slot; 1.75x one slot alone (34.9); 4 of 4 slots token-identical to alone |
 | 2026-11-30 | `5c63bb7` | Decode, parallel requests (total) | empty | 50.6 |  | 0.0005 | 2 slots; g9-gen --batch 2; 64 tokens a slot; 25.3 tok/s a slot; 1.45x one slot alone (35.0); 2 of 2 slots token-identical to alone |
