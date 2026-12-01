@@ -255,3 +255,7 @@ date,commit,model,metric,value,fork_value,kld_mean,ctx,power_w,notes
 2026-12-01,3fb32bc,Inkling-UD-Q4_K_XL,decode,44.9,,0.005673,0,190,run 2 of 2; upstream llama.cpp a866b4a tg128 same session 28.15
 2026-12-01,3fb32bc,Inkling-GSQ-IQ3_S,kld,0.005684,,0.005684,0,,grouped experts build; 4 x 512 vs llama.cpp -ub 1; same top 96.667 %; gate PASS
 2026-12-01,3fb32bc,Inkling-UD-Q4_K_XL,kld,0.005673,,0.005673,0,,grouped experts build; 4 x 512 vs llama.cpp -ub 1; same top 97.157 %; gate PASS
+2026-12-01,7bf562d,Inkling-GSQ-IQ3_S,decode,54.5,,0.004467,0,190,run 1 of 2; fused loop controls; upstream llama.cpp a866b4a tg128 same session 28.77
+2026-12-01,7bf562d,Inkling-GSQ-IQ3_S,decode,54.4,,0.004467,0,190,run 2 of 2; upstream llama.cpp a866b4a tg128 same session 28.82
+2026-12-01,7bf562d,Inkling-UD-Q4_K_XL,decode,48.9,,0.006026,0,190,run 1 of 2; fused loop controls; upstream llama.cpp a866b4a tg128 same session 28.07
+2026-12-01,7bf562d,Inkling-UD-Q4_K_XL,decode,48.9,,0.006026,0,190,run 2 of 2; upstream llama.cpp a866b4a tg128 same session 28.10

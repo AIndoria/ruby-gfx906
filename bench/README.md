@@ -381,13 +381,15 @@ At long context:
 
 | | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
 |---|--:|--:|--:|--:|---|
-| Decode | **49.7** |  |  | 0.00568 | 2026-12-01 · `3fb32bc` |
+| Decode | **54.4** |  |  | 0.00447 | 2026-12-01 · `7bf562d` |
 | kld | **0.005684** |  |  | 0.00568 | 2026-12-01 · `3fb32bc` |
 
-<details><summary>All 4 runs</summary>
+<details><summary>All 6 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-01 | `7bf562d` | Decode | empty | 54.4 |  | 0.00447 | run 2 of 2; upstream llama.cpp a866b4a tg128 same session 28.82 |
+| 2026-12-01 | `7bf562d` | Decode | empty | 54.5 |  | 0.00447 | run 1 of 2; fused loop controls; upstream llama.cpp a866b4a tg128 same session 28.77 |
 | 2026-12-01 | `3fb32bc` | kld | empty | 0.005684 |  | 0.00568 | grouped experts build; 4 x 512 vs llama.cpp -ub 1; same top 96.667 %; gate PASS |
 | 2026-12-01 | `3fb32bc` | Decode | empty | 49.7 |  | 0.00568 | run 2 of 2; upstream llama.cpp a866b4a tg128 same session 28.86; maya-ik2 b14a9d5 83.6 earlier today |
 | 2026-12-01 | `3fb32bc` | Decode | empty | 48.7 |  | 0.00568 | run 1 of 2; g9-gen 7-token prompt greedy 128; fork cannot load this arch: upstream llama.cpp a866b4a tg128 same session 28.80 |
@@ -399,13 +401,15 @@ At long context:
 
 | | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
 |---|--:|--:|--:|--:|---|
-| Decode | **44.9** |  |  | 0.00567 | 2026-12-01 · `3fb32bc` |
+| Decode | **48.9** |  |  | 0.00603 | 2026-12-01 · `7bf562d` |
 | kld | **0.005673** |  |  | 0.00567 | 2026-12-01 · `3fb32bc` |
 
-<details><summary>All 4 runs</summary>
+<details><summary>All 6 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-01 | `7bf562d` | Decode | empty | 48.9 |  | 0.00603 | run 2 of 2; upstream llama.cpp a866b4a tg128 same session 28.10 |
+| 2026-12-01 | `7bf562d` | Decode | empty | 48.9 |  | 0.00603 | run 1 of 2; fused loop controls; upstream llama.cpp a866b4a tg128 same session 28.07 |
 | 2026-12-01 | `3fb32bc` | kld | empty | 0.005673 |  | 0.00567 | grouped experts build; 4 x 512 vs llama.cpp -ub 1; same top 97.157 %; gate PASS |
 | 2026-12-01 | `3fb32bc` | Decode | empty | 44.9 |  | 0.00567 | run 2 of 2; upstream llama.cpp a866b4a tg128 same session 28.15 |
 | 2026-12-01 | `3fb32bc` | Decode | empty | 44.8 |  | 0.00567 | run 1 of 2; g9-gen 7-token prompt greedy 128; fork cannot load this arch: upstream llama.cpp a866b4a tg128 same session 28.09 |
