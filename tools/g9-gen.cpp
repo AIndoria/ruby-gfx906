@@ -4,6 +4,7 @@
 #include "gguf_file.h"
 #include "config.h"
 #include "qwen35.h"
+#include "inkling.h"
 #include "text.h"
 #include "fit.h"
 #include "vision.h"
@@ -68,7 +69,39 @@ int main(int argc, char ** argv) {
     GGUFFile f;
     f.open(argv[1]);
     ModelConfig mc = load_config(f);
-    if (mc.arch != Arch::QWEN35) { fprintf(stderr, "g9-gen: only qwen35 so far\n"); return 1; }
+    if (mc.arch == Arch::INKLING) {   // Inkling 2 Mini: plain decode only (prompt token by token)
+        if (mtp_d || check_n || batch || depth || pp || !image.empty() || kv_q8) {
+            fprintf(stderr, "g9-gen: Inkling runs plain decode only (no --mtp, --check-n, --batch, --depth, --pp, --image, --kv)\n");
+            return 1;
+        }
+        InkOptions io; io.n_ctx = n_ctx;
+        Inkling m(f, mc.ink, io);
+        print_vram_use("g9-gen");
+        Sampler smp(sp, m.n_vocab());
+        std::vector<float> lg(m.n_vocab());
+        auto t0 = clk::now();
+        for (int32_t t : toks) { m.decode(t); smp.accept(t); }
+        m.logits_to_host(lg.data());
+        auto t1 = clk::now();
+        if (!chat) printf("%s", prompt.c_str());
+        fflush(stdout);
+        int n = 0;
+        for (; n < n_gen; ++n) {
+            const int32_t t = smp.sample(lg.data());
+            smp.accept(t);
+            if (tx.is_eog(t)) break;
+            printf("%s", tx.piece(t).c_str());
+            fflush(stdout);
+            m.decode(t);
+            m.logits_to_host(lg.data());
+        }
+        auto t2 = clk::now();
+        const double tp = std::chrono::duration<double>(t1 - t0).count(), tg = std::chrono::duration<double>(t2 - t1).count();
+        fprintf(stderr, "\n\nprefill %zu tokens %.2f s (%.1f tok/s)   decode %d tokens %.2f s (%.1f tok/s)\n", toks.size(), tp,
+                toks.size() / tp, n, tg, n / tg);
+        return 0;
+    }
+    if (mc.arch != Arch::QWEN35) { fprintf(stderr, "g9-gen: unsupported architecture\n"); return 1; }
     try {
         vram_limit_from_env();
         fit_ctx(fit_qwen(f, mc.qwen, mtp_d > 0, kv_q8, 0, mtp_file), n_ctx, true, batch > 0 ? batch : 1, argv[1]);

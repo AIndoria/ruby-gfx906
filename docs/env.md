@@ -62,6 +62,12 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | `G9_DQ_UNTILED` | unset | The untiled dequant kernel for every type (Q3_K always uses it). | A/B, correctness. | debug |
 | `G9_GDN_PF_OLD` | unset | Prefill: the old GDN recurrence kernel. | A/B. | debug |
 
+## Inkling 2 Mini
+
+| Variable | Default | What it does | When to use it | Status |
+|---|---|---|---|---|
+| `G9_INK_CHECK` | unset | On the first token of a sequence, runs each selected expert alone (`mv_q8`, one launch each) next to the grouped launch (`mv_q8_ids`) and prints the max difference of the gate_up and down outputs for every layer and slot. Syncs the host. | Checking the grouped expert kernels on a new file or type (expected: 0). | debug |
+
 ## Generation tools (g9-gen, g9-server)
 
 | Variable | Default | What it does | When to use it | Status |

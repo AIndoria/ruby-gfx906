@@ -4,6 +4,8 @@
 #include "chat.h"
 #include <stdexcept>
 #include <cstdlib>
+#include <cstdio>
+#include "gguf.h"
 
 namespace g9 {
 
@@ -12,6 +14,25 @@ Text::Text(const std::string & path) {
     if (!inited) { llama_backend_init(); llama_log_set([](ggml_log_level l, const char * t, void *) { if (l >= GGML_LOG_LEVEL_WARN) fputs(t, stderr); }, nullptr); inited = true; }
     llama_model_params mp = llama_model_default_params();
     mp.vocab_only = true;
+    // the vendored llama.cpp knows inkling2 but not its looped variant; the vocabulary and template are the same
+    // (tokenizer.* keys, no arch prefix), and a vocab-only load reads nothing arch-specific, so load it as inkling2
+    std::vector<llama_model_kv_override> ov;
+    {
+        gguf_init_params gp = {true, nullptr};
+        if (gguf_context * g = gguf_init_from_file(path.c_str(), gp)) {
+            const int64_t k = gguf_find_key(g, "general.architecture");
+            if (k >= 0 && std::string(gguf_get_val_str(g, k)) == "inkling2_loop") {
+                llama_model_kv_override o{};
+                o.tag = LLAMA_KV_OVERRIDE_TYPE_STR;
+                snprintf(o.key, sizeof(o.key), "general.architecture");
+                snprintf(o.val_str, sizeof(o.val_str), "inkling2");
+                ov.push_back(o);
+                ov.push_back(llama_model_kv_override{});   // terminator: empty key
+            }
+            gguf_free(g);
+        }
+    }
+    if (!ov.empty()) mp.kv_overrides = ov.data();
     model_ = llama_model_load_from_file(path.c_str(), mp);
     if (!model_) throw std::runtime_error("Text: could not load vocab from " + path);
     vocab_ = llama_model_get_vocab(model_);

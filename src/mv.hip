@@ -70,7 +70,7 @@ static __device__ __forceinline__ float block_dot(const void * x, const block_q8
 }
 
 template <ggml_type T, int NT>
-__global__ void __launch_bounds__(512) k_mv_q8(const uint8_t * __restrict__ Wm, const block_q8_1 * __restrict__ y, int64_t ystride,
+static __device__ __forceinline__ void mv_q8_body(const uint8_t * __restrict__ Wm, const block_q8_1 * __restrict__ y, int64_t ystride,
         float * __restrict__ out, int64_t ostride, int N, int nsb_full, int rem, int W_tail, size_t rg_bytes, int64_t pstride) {
     constexpr int BS = QT<T>::bs, G = g_of(BS), W = G * BS / 4, BPQ = QT<T>::qk / QK8_1;
     extern __shared__ float red[];
@@ -113,6 +113,20 @@ __global__ void __launch_bounds__(512) k_mv_q8(const uint8_t * __restrict__ Wm, 
             if (row < N) out[blockIdx.y * pstride + t * ostride + row] = s;
         }
     }
+}
+
+template <ggml_type T, int NT>
+__global__ void __launch_bounds__(512) k_mv_q8(const uint8_t * __restrict__ Wm, const block_q8_1 * __restrict__ y, int64_t ystride,
+        float * __restrict__ out, int64_t ostride, int N, int nsb_full, int rem, int W_tail, size_t rg_bytes, int64_t pstride) {
+    mv_q8_body<T, NT>(Wm, y, ystride, out, ostride, N, nsb_full, rem, W_tail, rg_bytes, pstride);
+}
+
+// MoE decode: the selected experts in one launch, blockIdx.z = the slot, its matrix ids[z] (read on the device)
+template <ggml_type T>
+__global__ void __launch_bounds__(512) k_mv_q8_ids(const uint8_t * __restrict__ W0, size_t mat_bytes, const int * __restrict__ ids,
+        const block_q8_1 * __restrict__ y, int64_t yz, float * __restrict__ out, int64_t oz, int N, int nsb_full, int rem, int W_tail, size_t rg_bytes) {
+    const int z = blockIdx.z;
+    mv_q8_body<T, 1>(W0 + (size_t) ids[z] * mat_bytes, y + z * yz, 0, out + z * oz, 0, N, nsb_full, rem, W_tail, rg_bytes, 0);
 }
 
 template <ggml_type T> struct FT;
@@ -445,6 +459,35 @@ void mv_f32(const DevMat & W, int64_t m, const float * x, int64_t xs, float * ou
         else if (c == 2) dispatch_f<2>(W, m, x, xs, out, os, s);
         else dispatch_f<1>(W, m, x, xs, out, os, s);
         x += c * xs; out += c * os; nt -= c;
+    }
+}
+
+template <ggml_type T>
+__global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(G9_FAST_WPE))) k_mv_fast_ids(const uint8_t * __restrict__ W0, size_t mat_bytes,
+        const int * __restrict__ ids, const block_q8_1 * __restrict__ y, int64_t yz, float * __restrict__ out, int64_t oz, int N, int nsb_full, int rem,
+        int W_tail, size_t rg_bytes) {
+    const int z = blockIdx.z;
+    mv_fast_body<T, 1, 0>(W0 + (size_t) ids[z] * mat_bytes, y + z * yz, 0, out + z * oz, 0, N, nsb_full, rem, W_tail, rg_bytes, 0);
+}
+
+bool mv_q8_ids(const DevMat & W, const int * ids, int nz, const void * y, int64_t yz, float * out, int64_t oz, hipStream_t s) {
+    const V4Layout & L = W.L;
+    if (L.row || !W.quant() || nz < 1) return false;
+    const int S = waves_for(L);
+    const dim3 grid((unsigned) L.n_rg, 1, (unsigned) nz);
+    const block_q8_1 * yb = (const block_q8_1 *) y;
+    switch (L.type) {
+#define C(T) case T: \
+        if constexpr (Fast<T>::ok) { if (!g_generic) { k_mv_fast_ids<T><<<grid, 64 * S, S * 64 * sizeof(float), s>>>(W.d, L.mat_bytes, ids, yb, yz, out, oz, \
+            (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes); return true; } } \
+        k_mv_q8_ids<T><<<grid, 64 * S, S * 64 * sizeof(float), s>>>(W.d, L.mat_bytes, ids, yb, yz, out, oz, (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, \
+            L.rg_bytes); return true;
+        C(GGML_TYPE_Q4_0) C(GGML_TYPE_Q4_1) C(GGML_TYPE_Q5_0) C(GGML_TYPE_Q5_1) C(GGML_TYPE_Q8_0) C(GGML_TYPE_Q1_0) C(GGML_TYPE_Q2_0)
+        C(GGML_TYPE_MXFP4) C(GGML_TYPE_NVFP4) C(GGML_TYPE_Q2_K) C(GGML_TYPE_Q3_K) C(GGML_TYPE_Q4_K) C(GGML_TYPE_Q5_K) C(GGML_TYPE_Q6_K)
+        C(GGML_TYPE_IQ2_XXS) C(GGML_TYPE_IQ2_XS) C(GGML_TYPE_IQ2_S) C(GGML_TYPE_IQ3_XXS) C(GGML_TYPE_IQ3_S) C(GGML_TYPE_IQ1_S)
+        C(GGML_TYPE_IQ1_M) C(GGML_TYPE_IQ4_NL) C(GGML_TYPE_IQ4_XS)
+#undef C
+        default: return false;
     }
 }
 

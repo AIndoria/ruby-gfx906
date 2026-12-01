@@ -58,10 +58,9 @@ private:
     hipStream_t st_ = nullptr;
     int n_past_ = 0;
     std::vector<Visit> vis_;
-    std::vector<std::vector<float>> sgu_, sdn_;   // per block: expert scales (empty: 1)
     // scratch (device)
     DevBuf cur_, inp_, r_, in3_, xn3_, q_, k_, v_, rr_, gate_, sink_, dk_, dv_, kc_, vc_, tbl_, att_, ao_, mres_, xm_;
-    DevBuf logit_, route_, sel_, gu_, hh_, dn_, moe_, cat_, cg_, cgain_, cfgt_, ctl_, msg_, pool_, q8_;
+    DevBuf logit_, route_, sel_, gu_, hh_, dn_, moe_, cat_, cg_, cgain_, cfgt_, ctl_, msg_, pool_, q8_, ares_, q8h_;
     int pool_n_ = 0, pool_rows_ = 0;
     const float * q8_src_ = nullptr;
     std::vector<float> hrow_;
