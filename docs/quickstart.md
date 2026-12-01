@@ -36,8 +36,11 @@ curl -L -o ~/models/Qwen3.8-27B-UD-IQ3_XXS.gguf \
 
 | Card | Good starting file | Context that fits |
 |---|---|---|
-| 16 GB | UD-IQ3_XXS (11 GB) or UD-IQ2_S (8.4 GB) | CTX16 |
+| 16 GB | UD-IQ3_XXS (11 GB), with `KV=q8_0` | about 38K with `KV=q8_0` (20K with the default f16 cache) |
 | 32 GB | UD-IQ3_XXS, or Q4_K_M (16.6 GB) for a little more quality | the full 262K |
+
+Q4_K_M doesn't fit on a 16 GB card. A smaller file such as UD-IQ2_S (8.4 GB) leaves room for about 100K of
+context there.
 
 ## 4. Run it
 
@@ -50,10 +53,18 @@ docker run --rm -it --name ruby \
   ruby
 ```
 
-Loading takes about a minute. It's ready when it prints `g9-server: ... on http://0.0.0.0:8080`.
+Loading takes about a minute. It's ready when it prints `g9-server: ... on http://0.0.0.0:8080`. The warning
+about listening with no API key refers to the inside of the container: with `-p 127.0.0.1:8080:8080` only this
+machine can reach it.
 
-Ruby checks the model fits before loading it. With no `CTX` set it uses a 32K context, or the most that fits if
-32K doesn't. If the model can't fit at all, it says so and suggests a smaller file.
+Ruby checks the model fits before loading it and prints one line with the result, for example:
+
+```
+fit: weights 11.9 GB + buffers 3.8 GB + KV 36 KiB a token x 32768 tokens: 16.9 of 17.2 GB free (most that fits: --ctx 38912)
+```
+
+With no `CTX` set it uses a 32K context, or the most that fits if 32K doesn't. If the model can't fit at all,
+it says so and suggests a smaller file.
 
 ## 5. Talk to it
 
@@ -63,7 +74,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 ```
 
 Point any OpenAI-compatible app at `http://127.0.0.1:8080/v1` (any API key works unless you set one).
-[docs/clients.md](clients.md) has tested settings for Open WebUI, SillyTavern and others.
+[docs/clients.md](clients.md) has tested settings for Open WebUI, SillyTavern, pi and the OpenAI SDK.
 
 ## Settings
 
@@ -74,8 +85,9 @@ Set these with `-e NAME=value` on `docker run`:
 | `MODEL` | (required) | GGUF file name in the mounted `/models` folder |
 | `CTX` | 32768, lowered to fit | Context length per slot |
 | `MTP` | 1 | MTP draft depth (0 = off). 1 is fastest for chat, 2 for code. Files without an MTP head turn it off. |
-| `KV` | f16 | `q8_0` halves the KV cache, for longer context on 16 GB cards |
-| `SLOTS` | 1 | Requests served at the same time (best at up to 4) |
+| `KV` | f16 | `q8_0` halves the KV cache: about twice the context, recommended on 16 GB cards |
+| `MMPROJ` | none | Vision projector GGUF in `/models` (e.g. `mmproj-Qwen3.8-27B-BF16.gguf`) to accept images |
+| `SLOTS` | 1 | Requests served at the same time |
 | `PORT` | 8080 | Port inside the container |
 | `API_KEY` | none | Require `Authorization: Bearer <key>`. Set one if the port is reachable from other machines. |
 | `ALIAS` | file name | Model name shown on `/v1/models` |

@@ -8,6 +8,7 @@
 #   PORT     default 8080
 #   API_KEY  require "Authorization: Bearer <key>" (recommended if the port is reachable from other machines)
 #   ALIAS    model name shown on /v1/models (default: the file name)
+#   MMPROJ   vision projector GGUF in /models (or a full path): accept images
 #   ARGS     anything else, passed through to g9-server
 # Any arguments given to `docker run ... ruby <args>` replace all of the above: `docker run ... ruby g9-gen ...`.
 set -e
@@ -33,6 +34,11 @@ set -- "$M" --host 0.0.0.0 --port "${PORT:-8080}" --mtp "${MTP:-1}"
 [ "$KV" = "q8_0" ] && set -- "$@" --kv q8_0
 [ -n "$SLOTS" ] && set -- "$@" --slots "$SLOTS"
 [ -n "$ALIAS" ] && set -- "$@" --alias "$ALIAS"
+if [ -n "$MMPROJ" ]; then
+    case "$MMPROJ" in /*) P="$MMPROJ" ;; *) P="/models/$MMPROJ" ;; esac
+    [ -f "$P" ] || { echo "ruby: $P not found" >&2; exit 1; }
+    set -- "$@" --mmproj "$P"
+fi
 if [ -n "$API_KEY" ]; then
     printf '%s' "$API_KEY" > /tmp/.api-key
     chmod 600 /tmp/.api-key

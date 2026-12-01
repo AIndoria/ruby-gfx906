@@ -63,12 +63,35 @@ llama.cpp-gfx906 baseline on the same file. [`bench/chart.py`](bench/chart.py) d
 
 ## Requirements
 
-- A gfx906 GPU. Developed and tested on an Instinct MI50 32 GB.
+- A gfx906 GPU. Developed and tested on an Instinct MI50 32 GB. 16 GB cards run Qwen3.8-27B at IQ3_XXS
+  with about 38K of context (`--kv q8_0`; checked with a simulated 16 GB limit).
 - ROCm with gfx906 support (developed on ROCm 7.14), CMake 3.21 or newer.
 
 ## Build
 
-Coming with v1.0.
+The easiest route is Docker: the image brings a ROCm build that still supports gfx906, so the host only needs the
+`amdgpu` driver. [docs/quickstart.md](docs/quickstart.md) goes from a fresh machine to a running server, and
+[docs/clients.md](docs/clients.md) covers Open WebUI, SillyTavern, pi and the OpenAI SDK.
+
+```bash
+docker build -t ruby .
+docker run --rm -it --device=/dev/kfd --device=/dev/dri --group-add video \
+  --group-add $(getent group render | cut -d: -f3) --security-opt seccomp=unconfined \
+  -p 127.0.0.1:8080:8080 -v ~/models:/models -e MODEL=Qwen3.8-27B-UD-IQ3_XXS.gguf ruby
+```
+
+Native build, with a ROCm whose rocBLAS includes gfx906:
+
+```bash
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/opt/rocm \
+  -DCMAKE_C_COMPILER=/opt/rocm/llvm/bin/clang -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \
+  -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++
+ninja -C build g9-server
+build/bin/g9-server Qwen3.8-27B-UD-IQ3_XXS.gguf --mtp 1
+```
+
+Ruby checks that the model fits before loading it, picks the largest context that fits when you don't set one,
+and says what to change when something doesn't fit.
 
 ## Support
 
