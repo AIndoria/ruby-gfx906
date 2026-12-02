@@ -476,11 +476,15 @@ At long context:
 | Decode at 6K | **72** |  |  | 0.00343 | 2026-12-02 · `6b23fdc` |
 | Decode at 12K | **68.4** |  |  | 0.00343 | 2026-12-02 · `d6d69f0` |
 | prefill at 0K | **200.3** |  |  | 0.00582 | 2026-12-01 · `f9d5097` |
+| prefill at 2K | **386.7** |  |  | 0.00585 | 2026-12-02 · `fe6aa0b` |
+| prefill at 6K | **391.6** |  |  | 0.00585 | 2026-12-02 · `fe6aa0b` |
 
-<details><summary>All 35 runs</summary>
+<details><summary>All 37 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-02 | `fe6aa0b` | prefill | 6K | 391.6 |  | 0.00585 | MoE MMQ (16 rows an item); same session 3 rotated rounds 392.9 391.5 390.3 vs items kernel 375.9 371.9 371.7; 32 rows 370 / 64 rows 331 |
+| 2026-12-02 | `fe6aa0b` | prefill | 2K | 386.7 |  | 0.00585 | MoE MMQ (16 rows an item); same session 3 rotated rounds 386.6 386.8 386.8 vs items kernel 370.0 368.3 369.9; KLD is the 4ch prefill one |
 | 2026-12-02 | `85e2f18` | Decode | empty | 83.6 |  | 0.00628 | (opt-in) q8_0 KV short context; 3 rounds 64.9 83.3 83.9 (round 1 outlier) vs f16 83.2 83.3 83.5; int8 q.k 73.0 81.8 81.7; KLD 4ch 0.006276 vs f16 0.005823 |
 | 2026-12-02 | `85e2f18` | Decode | 12K | 69.5 |  | 0.00397 | (opt-in) q8_0 KV (--kv q8_0; f32 q.k); same session 3 rotated rounds 69.4 70.0 69.2 vs f16 67.6 67.7 66.9 and 6b23fdc 68.4 67.4 66.3; int8 q.k 68.9 68.6 68.3; download running on CPU |
 | 2026-12-02 | `6b23fdc` | Decode | empty | 83.9 |  | 0.00582 | after the reset/memset hardening rebuild; 2 runs 83.8 84.0; text identical to the head-major gate; KLD identical |
