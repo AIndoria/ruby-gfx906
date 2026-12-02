@@ -33,18 +33,25 @@ against a llama.cpp reference before it ships.
 ## Status
 
 Pre-release. v1.0 is the first public release. Qwen3.8-27B (text and images) is done and Inkling 2 Mini is in
-progress; follow along in the [progress thread](https://github.com/G0ldd1/ruby-gfx906/discussions/3).
+progress; follow along in the [progress thread](https://github.com/G0ldd1/mi50-playground/discussions/3).
 
 | | v1.0 scope |
 |---|---|
-| Models | Qwen3.8-27B and its fine-tunes, Inkling 2 Mini (UD-Q4_K_XL), Qwen 4 when it ships |
+| Models | Qwen3.8-27B and its fine-tunes, Inkling 2 Mini (UD-Q4_K_XL) |
 | Decoding | MTP speculative decoding (lossless), GPU sampling |
 | Server | OpenAI-compatible, streaming, tool calls, thinking |
-| Context | Up to 262K, f16 or q8_0 KV cache |
+| Context | Up to 262K, f16 or q8_0 KV cache; q8_0 is the faster one at long context |
 | Input | Text and images (v1.0 encodes images on the CPU: a few seconds an image; GPU encoder in v1.1) |
 
-Planned for v1.1: a new multi-column matvec kernel (cheaper MTP verify), n-gram drafting and the image encoder
-on the GPU.
+### Roadmap
+
+- **Done:** Qwen3.8-27B (decode, prefill, MTP, four files), image input, context up to 262K with f16 or q8_0 KV,
+  a new long-context attention kernel, Docker and a fit check
+- **Now:** Inkling 2 Mini speed, Caveling 2 Mini support
+- **Before v1.0:** a long-context quality check (KLD at 128K+), a sustained-load test, then the public release
+- **After v1.0:** a speed and quality table for popular Qwen and Inkling fine-tunes; Qwen 4 when it ships
+- **v1.1:** Qwen's main decode kernel handles several tokens per weight read (cheaper MTP), n-gram drafting,
+  the image encoder on the GPU
 
 ## How it works
 
