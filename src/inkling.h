@@ -63,6 +63,13 @@ private:
     void control(int nc, const float * const * x, const float * const * msg, const std::string * pre, float * const * out);   // nc <= 4 at once
     void mvx(const DevMat & W, const float * x, float * out);                 // quantizes x ([T][K])
     void mvq(const DevMat & W, const float * x, const void * xq, float * out);   // x's q8_1 given (K = n_embd)
+    // prefill (8+ tokens): out = W . xq through the MMQ kernel (one matrix, items of up to mv_mmq_cols(W) token rows,
+    // the row count padded to 8: rows nt_ .. of out are scratch). False (nothing run): not a MMQ type, or off
+    // (G9_INK_DMMQ=0). Rounding differs from the matvec (sequential K): prefill KLD gate.
+    bool mmq_dense(const DevMat & W, const void * xq, float * out);
+    DevBuf dit_;                  // mmq_dense items for every chunk size 1 .. T_ (dit_sl_ slots each), built for dit_nc_ rows an item
+    std::vector<int> dit_h_;
+    int dit_nc_ = 0, dit_sl_ = 0;
     void rms_q8(int nr, const float * const * x, const float * const * w, float * y, void * yq);   // nr <= 3 [T][n_embd] inputs
     void mvd(const float * W, int K, int N, const float * x, float * out);   // fp32 dense [N][K], T tokens
     void conv(const float * x, const float * w, float * st, int C, const float * dyn, int heads, float * out, const float * res);   // out = res + conv

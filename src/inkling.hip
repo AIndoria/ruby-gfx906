@@ -365,29 +365,46 @@ __global__ void k_mv_f32_multi(MvJobs J, int K) {
     if (threadIdx.x == 0) J.y[i][r] = a;
 }
 
-// prefill: k_mv_f32_blk for up to 8 tokens a block (blockIdx.y = token group): the weight row read once for them,
-// each token's sum in k_mv_f32_blk's order
+// prefill: k_mv_f32_blk for up to 8 tokens a block (blockIdx.y = token group) and RB rows (blockIdx.x * RB ..): the
+// weight rows read once for the 8 tokens, the tokens' activations once for the RB rows; each (row, token) sum in
+// k_mv_f32_blk's order (the same thread strides, wave sums, then the 4 waves): bit-identical for every RB
+template <int RB>
 __global__ void k_mv_f32_blk8(const float * __restrict__ W, const float * __restrict__ x, float * __restrict__ y, int K, int N, int T) {
-    __shared__ float sh[8][4];
-    const int t0 = blockIdx.y * 8, nt = min(8, T - t0);
+    __shared__ float sh[RB][8][4];
+    const int t0 = blockIdx.y * 8, nt = min(8, T - t0), r0 = blockIdx.x * RB;
     x += (int64_t) t0 * K; y += (int64_t) t0 * N;
-    const float * w = W + (int64_t) blockIdx.x * K;
-    float a[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    for (int k = threadIdx.x; k < K; k += 256) {
-        const float wk = w[k];
+    const float * w = W + (int64_t) r0 * K;
+    float a[RB][8];
 #pragma unroll
-        for (int t = 0; t < 8; ++t) if (t < nt) a[t] += wk * x[(int64_t) t * K + k];
+    for (int r = 0; r < RB; ++r)
+#pragma unroll
+        for (int t = 0; t < 8; ++t) a[r][t] = 0.0f;
+    for (int k = threadIdx.x; k < K; k += 256) {
+        float wk[RB];
+#pragma unroll
+        for (int r = 0; r < RB; ++r) wk[r] = r0 + r < N ? w[(int64_t) r * K + k] : 0.0f;
+#pragma unroll
+        for (int t = 0; t < 8; ++t)
+            if (t < nt) {
+                const float xv = x[(int64_t) t * K + k];
+#pragma unroll
+                for (int r = 0; r < RB; ++r) a[r][t] += wk[r] * xv;
+            }
     }
     const int wv = threadIdx.x >> 6, l = threadIdx.x & 63;
 #pragma unroll
-    for (int t = 0; t < 8; ++t) { a[t] = wave_sum(a[t]); if (l == 0) sh[t][wv] = a[t]; }
-    __syncthreads();
-    if (threadIdx.x < nt) {
-        const int t = threadIdx.x;
-        float s = 0.0f;
+    for (int r = 0; r < RB; ++r)
 #pragma unroll
-        for (int i = 0; i < 4; ++i) s += sh[t][i];
-        y[(int64_t) t * N + blockIdx.x] = s;
+        for (int t = 0; t < 8; ++t) { a[r][t] = wave_sum(a[r][t]); if (l == 0) sh[r][t][wv] = a[r][t]; }
+    __syncthreads();
+    if (threadIdx.x < RB * 8) {
+        const int r = threadIdx.x / 8, t = threadIdx.x % 8;
+        if (t < nt && r0 + r < N) {
+            float s = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) s += sh[r][t][i];
+            y[(int64_t) t * N + r0 + r] = s;
+        }
     }
 }
 
@@ -1007,7 +1024,13 @@ void Inkling::attn_res(const std::vector<const float *> & states, const float * 
 }
 
 void Inkling::mvd(const float * W, int K, int N, const float * x, float * out) {
-    if (K >= 1024 && nt_ > 1) k_mv_f32_blk8<<<dim3(N, (nt_ + 7) / 8), 256, 0, st_>>>(W, x, out, K, N, nt_);
+    static const int rb = getenv("G9_INK_F32R") ? atoi(getenv("G9_INK_F32R")) : 4;   // rows a block (1: the old launch)
+    if (K >= 1024 && nt_ > 1) {
+        if (rb == 8) k_mv_f32_blk8<8><<<dim3((N + 7) / 8, (nt_ + 7) / 8), 256, 0, st_>>>(W, x, out, K, N, nt_);
+        else if (rb == 4) k_mv_f32_blk8<4><<<dim3((N + 3) / 4, (nt_ + 7) / 8), 256, 0, st_>>>(W, x, out, K, N, nt_);
+        else if (rb == 2) k_mv_f32_blk8<2><<<dim3((N + 1) / 2, (nt_ + 7) / 8), 256, 0, st_>>>(W, x, out, K, N, nt_);
+        else k_mv_f32_blk8<1><<<dim3(N, (nt_ + 7) / 8), 256, 0, st_>>>(W, x, out, K, N, nt_);
+    }
     else if (K >= 1024) k_mv_f32_blk<<<dim3(N, nt_), 256, 0, st_>>>(W, x, out, K, N);
     else k_mv_f32<<<dim3((N + 3) / 4, nt_), 256, 0, st_>>>(W, x, out, K, N);
 }
@@ -1033,8 +1056,30 @@ void Inkling::control(int nc, const float * const * x, const float * const * msg
     else k_ctl_out<false><<<dim3(nb(E), nc, nt_), 256, 0, st_>>>(t, E, R, cg_.as<float>());
 }
 
+bool Inkling::mmq_dense(const DevMat & W, const void * xq, float * out) {
+    static const bool on = !getenv("G9_INK_DMMQ") || atoi(getenv("G9_INK_DMMQ")) != 0;
+    const int t8 = (nt_ + 7) & ~7;
+    if (!on || nt_ < 8 || t8 > T_) return false;
+    const int nc = mv_mmq_cols(W);
+    if (!nc) return false;
+    if (nc != dit_nc_) {   // items (matrix 0 | rows << 16, first row) for each chunk size t, rows padded to 8
+        dit_sl_ = (T_ + 7) / 8;
+        dit_h_.assign((size_t) T_ * dit_sl_ * 2, 0);
+        for (int tt = 1; tt <= T_; ++tt) {
+            const int p8 = (tt + 7) & ~7;
+            int * it = dit_h_.data() + (size_t) (tt - 1) * dit_sl_ * 2;
+            for (int r0 = 0, i = 0; r0 < p8; r0 += nc, ++i) { it[2 * i] = std::min(nc, p8 - r0) << 16; it[2 * i + 1] = r0; }
+        }
+        dit_.alloc(dit_h_.size() * 4);
+        G9_CK(hipMemcpyAsync(dit_.p, dit_h_.data(), dit_h_.size() * 4, hipMemcpyHostToDevice, st_));
+        dit_nc_ = nc;
+    }
+    return mv_mmq_items(W, dit_.as<int>() + (size_t) (nt_ - 1) * dit_sl_ * 2, (t8 + nc - 1) / nc, xq, W.L.K / QK8, out, W.L.N, st_);
+}
+
 void Inkling::mvq(const DevMat & W, const float * x, const void * xq, float * out) {
     if (!W.quant()) { mv_f32(W, 0, x, W.L.K, out, W.L.N, nt_, st_); return; }
+    if (mmq_dense(W, xq, out)) return;
     mv_q8(W, 0, xq, W.L.K / QK8, out, W.L.N, nt_, st_);
 }
 
@@ -1051,6 +1096,7 @@ void Inkling::mvx(const DevMat & W, const float * x, float * out) {
     const int64_t K = W.L.K;
     if (!W.quant()) { mv_f32(W, 0, x, K, out, W.L.N, nt_, st_); return; }
     quantize_q8_1(x, q8_.p, K, nt_, st_);
+    if (mmq_dense(W, q8_.p, out)) return;
     mv_q8(W, 0, q8_.p, K / QK8, out, W.L.N, nt_, st_);
 }
 
