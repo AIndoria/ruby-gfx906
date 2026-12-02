@@ -81,6 +81,13 @@ private:
     DevBuf inp_, in3_, xn3_, q_, rr_, gate_, sink_, dk_, dv_, kc_, vc_, tbl_, att_, ao_, xm_;
     DevBuf logit_, route_, sel_, gu_, hh_, dn_, moe_, cg_, ctl_, msg_, pool_, q8_, ares_, q8h_, q8n_, ctl3_;
     DevBuf taus_;                    // tau of every position (full layers), host-computed once
+    // decode attention split over the keys (flash decoding): G9_ATT_SPLIT blocks a head (default 8) once a layer has
+    // more than G9_ATT_SMIN keys (default 2048), the last block to finish merges; fewer keys: one block a head, the
+    // unsplit path (bit-identical). G9_ATT_SPLIT=1: off (A/B).
+    DevBuf apart_, acnt_;
+    int att_sp_ = getenv("G9_ATT_SPLIT") ? atoi(getenv("G9_ATT_SPLIT")) : 8;
+    int att_smin_ = getenv("G9_ATT_SMIN") ? atoi(getenv("G9_ATT_SMIN")) : 2048;
+    bool asplit_ = false;   // this decode step splits (chosen on the host from n_past_: short contexts run the unsplit kernel)
     DevBuf yg_, rows_;               // prefill MoE: inputs gathered by expert; row -> token, row -> expert, slot -> row
     std::vector<int> hids_, hrow_tok_;
     int pool_n_ = 0, pool_rows_ = 0, rows_max_ = 0;
@@ -107,8 +114,9 @@ private:
     bool moesf_ = !getenv("G9_INK_MOESF") || atoi(getenv("G9_INK_MOESF")) != 0;
     void moe_sum(const PendMoe & m);
     bool convf_ = !getenv("G9_INK_CONVF") || atoi(getenv("G9_INK_CONVF")) != 0;
-    hipGraph_t graph_ = nullptr;
-    hipGraphExec_t gexec_ = nullptr;
+    // [0]: unsplit attention, [1]: split (decode past G9_ATT_SMIN keys), each captured when first needed
+    hipGraph_t graph_[2] = {nullptr, nullptr};
+    hipGraphExec_t gexec_[2] = {nullptr, nullptr};
 };
 
 } // namespace g9

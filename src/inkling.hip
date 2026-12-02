@@ -581,21 +581,32 @@ __global__ void __launch_bounds__(128) k_kvqr(const float * __restrict__ kp, con
 // (32 dims each); logits q.k scale + tbl[t][h][dist] (dist < ext), keys kp0 .. pos (kp0 = pos - nswa + 1 for SWA, row
 // kp % ring, ring 0: kp), a sink logit sink[t][h] (value zero). Each 4-lane group keeps its own online softmax;
 // groups, then waves, merge at the end. o = attention * sigmoid(gate).
+// Split (decode, gridDim.z = nsp > 1, more than smin keys): block z takes a 64-aligned chunk of the keys, writes its
+// (max, sum, acc) to pbuf, and the last block of the head (counter cnt[h], reset by it) merges them with the sink.
+// SP false: the unsplit kernel only (SWA layers, prefill), the code of the kernel before the split.
+template <bool SP>
 __global__ void __launch_bounds__(256) k_attn(const float * __restrict__ q, const __half * __restrict__ kc, const __half * __restrict__ vc,
         int HK, int gqa, int pos0, int nswa, int ring, const float * __restrict__ tbl, int ext, const float * __restrict__ sink,
-        float scale, const float * __restrict__ gate, float * __restrict__ o, const int * __restrict__ dpos, Q8B * __restrict__ oq) {
+        float scale, const float * __restrict__ gate, float * __restrict__ o, const int * __restrict__ dpos, Q8B * __restrict__ oq,
+        int smin, float * __restrict__ pbuf, unsigned * __restrict__ cnt) {
     constexpr int D = 128, DL = 32;
     __shared__ float sm[4], sl[4], sa[4][D];
+    __shared__ int slast;
     if (dpos) pos0 = *dpos;
     const int h = blockIdx.x, H = gridDim.x, tok = blockIdx.y, hk = h / gqa, w = threadIdx.x >> 6, l = threadIdx.x & 63, g = l >> 2, part = l & 3;
     const int pos = pos0 + tok, kp0 = nswa ? max(0, pos - nswa + 1) : 0;
     q += (int64_t) tok * H * D; gate += (int64_t) tok * H * D; o += (int64_t) tok * H * D;
     tbl += (int64_t) tok * H * ext; sink += (int64_t) tok * H;
+    const int nsp = SP ? gridDim.z : 1, zs = SP ? blockIdx.z : 0, nk = pos - kp0 + 1;
+    const bool split = SP && nsp > 1 && nk > smin;
+    if (!split && zs > 0) return;
+    int ks = kp0, ke = pos;
+    if (split) { const int ch = ((nk + nsp - 1) / nsp + 63) & ~63; ks = kp0 + zs * ch; ke = min(pos, ks + ch - 1); }
     float qr[DL], acc[DL];
 #pragma unroll
     for (int i = 0; i < DL; ++i) { qr[i] = q[h * D + part * DL + i]; acc[i] = 0.0f; }
     float m = -INFINITY, z = 0.0f;
-    for (int kp = kp0 + w * 16 + g; kp <= pos; kp += 64) {
+    for (int kp = ks + w * 16 + g; kp <= ke; kp += 64) {
         const int64_t row = ((int64_t) (ring ? kp % ring : kp) * HK + hk) * D + part * DL;
         const uint4 * kr = (const uint4 *) (kc + row);
         float s = 0.0f;
@@ -646,6 +657,45 @@ __global__ void __launch_bounds__(256) k_attn(const float * __restrict__ q, cons
         for (int i = 0; i < DL; ++i) sa[w][part * DL + i] = acc[i];
     }
     __syncthreads();
+    if (split) {
+        if (threadIdx.x < D) {
+            const int d = threadIdx.x;
+            float Mb = -INFINITY, Zb = 0.0f, bb = 0.0f;
+            for (int i = 0; i < 4; ++i) Mb = fmaxf(Mb, sm[i]);
+            for (int i = 0; i < 4; ++i) {
+                if (sm[i] == -INFINITY) continue;
+                const float c = expf(sm[i] - Mb);
+                Zb += sl[i] * c; bb += sa[i][d] * c;
+            }
+            float * pp = pbuf + ((int64_t) h * nsp + zs) * (D + 2);
+            pp[2 + d] = bb;
+            if (d == 0) { pp[0] = Mb; pp[1] = Zb; }
+        }
+        __threadfence();
+        __syncthreads();
+        if (threadIdx.x == 0) slast = atomicAdd(cnt + h, 1u) == (unsigned) (nsp - 1);
+        __syncthreads();
+        if (!slast) return;
+        __threadfence();
+        if (threadIdx.x < D) {
+            const int d = threadIdx.x;
+            const volatile float * vp = pbuf + (int64_t) h * nsp * (D + 2);
+            float Mx = sink[h];
+            for (int i = 0; i < nsp; ++i) Mx = fmaxf(Mx, vp[i * (D + 2)]);
+            float Z = expf(sink[h] - Mx), b = 0.0f;
+            for (int i = 0; i < nsp; ++i) {
+                const float Mi = vp[i * (D + 2)];
+                if (Mi == -INFINITY) continue;
+                const float c = expf(Mi - Mx);
+                Z += vp[i * (D + 2) + 1] * c; b += vp[i * (D + 2) + 2 + d] * c;
+            }
+            const float val = b / Z * (1.0f / (1.0f + expf(-gate[h * D + d])));
+            o[h * D + d] = val;
+            if (oq) q8_store(val, oq + (int64_t) tok * (H * D / 32), h * D + d);
+        }
+        if (threadIdx.x == 0) cnt[h] = 0;
+        return;
+    }
     if (threadIdx.x < D) {
         const int d = threadIdx.x;
         float Mx = sink[h];
@@ -811,12 +861,18 @@ Inkling::Inkling(const GGUFFile & f, const InklingConfig & c, const InkOptions &
     G9_CK(hipMemcpy(taus_.p, tau.data(), (size_t) o.n_ctx * 4, hipMemcpyHostToDevice));
     hrow_.resize((size_t) T * E + 16);
     stg_.alloc((size_t) (E + 16) * 4);
+    // last, so the buffers above keep the addresses they had before the split (UD decode -0.8 % otherwise)
+    if (att_sp_ < 1) att_sp_ = 1;
+    apart_.alloc((size_t) H * att_sp_ * (c.head_dim + 2) * 4); acnt_.alloc((size_t) H * 4);
+    G9_CK(hipMemset(acnt_.p, 0, (size_t) H * 4));
     reset();
 }
 
 Inkling::~Inkling() {
-    if (gexec_) (void) hipGraphExecDestroy(gexec_);
-    if (graph_) (void) hipGraphDestroy(graph_);
+    for (int i = 0; i < 2; ++i) {
+        if (gexec_[i]) (void) hipGraphExecDestroy(gexec_[i]);
+        if (graph_[i]) (void) hipGraphDestroy(graph_[i]);
+    }
     if (st_) (void) hipStreamDestroy(st_);
 }
 
@@ -1141,9 +1197,12 @@ void Inkling::layer(int vi, const float * const * msgs) {
                                           vs.swa ? nullptr : taus_.as<float>(), V(p + "attn_rel_bias.weight"), ext, pos0, tbl_.as<float>(), H, dpos_);
     const DevMat & Wo = M(p + "attn_output.weight");
     const bool aq = fz && Wo.quant();   // k_attn writes the q8_1 input of attn_output too
-    k_attn<<<dim3(H, T), 256, 0, st_>>>(q, vs.k.as<__half>(), vs.v.as<__half>(), HK, H / HK, pos0, vs.swa ? c.n_swa : 0, ring,
+    // SWA layers keep at most n_swa keys: split only when that is above the threshold
+    const int nsp = T == 1 && asplit_ && (!vs.swa || c.n_swa > att_smin_) ? att_sp_ : 1;
+    auto * katt = nsp > 1 ? k_attn<true> : k_attn<false>;
+    katt<<<dim3(H, T, nsp), 256, 0, st_>>>(q, vs.k.as<__half>(), vs.v.as<__half>(), HK, H / HK, pos0, vs.swa ? c.n_swa : 0, ring,
                                         tbl_.as<float>(), ext, sink_.as<float>(), 1.0f / sqrtf((float) D), gate_.as<float>(), att_.as<float>(), dpos_,
-                                        aq ? (Q8B *) q8_.p : nullptr);
+                                        aq ? (Q8B *) q8_.p : nullptr, att_smin_, apart_.as<float>(), (unsigned *) acnt_.p);
     if (aq) mv_q8(Wo, 0, q8_.p, Wo.L.K / QK8, ao_.as<float>(), Wo.L.N, 1, st_);
     else mvx(Wo, att_.as<float>(), ao_.as<float>());
     // post conv + residual: a block's first layer restarts the stream (its input joins the blocks)
@@ -1179,18 +1238,20 @@ const float * Inkling::forward(const int * toks, int nt, bool all) {
     for (int t = 0; t < nt; ++t) embed_row(f_, *emb_, toks[t], hrow_.data() + (size_t) t * E);
     // decode: one graph launch (captured on the first decode). G9_INK_GRAPH=0: the kernels one by one (A/B)
     static const bool use_graph = (!getenv("G9_INK_GRAPH") || atoi(getenv("G9_INK_GRAPH")) != 0) && !getenv("G9_INK_CHECK");
+    asplit_ = nt == 1 && !all && att_sp_ > 1 && n_past_ + 1 > att_smin_;
     if (nt == 1 && !all && use_graph) {
         std::memcpy(hrow_.data() + E, &n_past_, sizeof(int));
         G9_CK(hipMemcpyAsync(stg_.p, hrow_.data(), (size_t) (E + 1) * 4, hipMemcpyHostToDevice, st_));
-        if (!gexec_) {
+        const int gi = asplit_ ? 1 : 0;
+        if (!gexec_[gi]) {
             dpos_ = (const int *) (stg_.as<float>() + E);
             G9_CK(hipStreamBeginCapture(st_, hipStreamCaptureModeRelaxed));
             run(stg_.as<float>(), 1, false);
-            G9_CK(hipStreamEndCapture(st_, &graph_));
+            G9_CK(hipStreamEndCapture(st_, &graph_[gi]));
             dpos_ = nullptr;
-            G9_CK(hipGraphInstantiate(&gexec_, graph_, nullptr, nullptr, 0));
+            G9_CK(hipGraphInstantiate(&gexec_[gi], graph_[gi], nullptr, nullptr, 0));
         }
-        G9_CK(hipGraphLaunch(gexec_, st_));
+        G9_CK(hipGraphLaunch(gexec_[gi], st_));
     } else {
         G9_CK(hipMemcpyAsync(inp_.p, hrow_.data(), (size_t) nt * E * 4, hipMemcpyHostToDevice, st_));
         run(inp_.as<float>(), nt, all);

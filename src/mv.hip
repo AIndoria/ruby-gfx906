@@ -576,8 +576,15 @@ bool mv_q8_items(const DevMat & W, const int * items, int n, const void * y, int
 bool mv_q8_ids(const DevMat & W, const int * ids, int nz, const void * y, int64_t yz, float * out, int64_t oz, hipStream_t s) {
     const V4Layout & L = W.L;
     if (L.row || !W.quant() || nz < 1) return false;
-    static const int ids_s = getenv("G9_IDS_S") ? atoi(getenv("G9_IDS_S")) : 0;   // exploration: waves a block (1..8) for the grouped kernels
-    const int S = ids_s > 0 ? (int) std::min<int64_t>(std::min(ids_s, 8), std::max<int64_t>(1, L.nsb())) : waves_for(L);
+    // exploration: waves a block (1..8) for the grouped kernels; G9_IDS_SL / G9_IDS_SS only for >= 9 / < 9 superblocks a row
+    static const int ids_s = getenv("G9_IDS_S") ? atoi(getenv("G9_IDS_S")) : 0;
+    static const int ids_sl = getenv("G9_IDS_SL") ? atoi(getenv("G9_IDS_SL")) : ids_s, ids_ss = getenv("G9_IDS_SS") ? atoi(getenv("G9_IDS_SS")) : ids_s;
+    static const bool ids_rule = !getenv("G9_IDS_RULE") || atoi(getenv("G9_IDS_RULE")) != 0;
+    int want = L.nsb() >= 9 ? ids_sl : ids_ss;
+    // measured (Inkling GSQ, IQ1_S..IQ3_S gate_up, 4.5 superblocks a row): 3 waves a block 76.9 -> 78.2 tok/s against
+    // the G9_WAVES rule (5); 2 and 4 slower. Changes the sums. G9_IDS_RULE=0: the G9_WAVES rule.
+    if (want <= 0 && ids_rule && L.nsb() < 9) want = 3;
+    const int S = want > 0 ? (int) std::min<int64_t>(std::min(want, 8), std::max<int64_t>(1, L.nsb())) : waves_for(L);
     static const bool ids_log = getenv("G9_IDS_LOG") != nullptr;
     if (ids_log) fprintf(stderr, "ids %s N %lld nsb %lld rem %d n_rg %lld S %d\n", ggml_type_name(L.type), (long long) L.N, (long long) L.nsb_full, L.rem, (long long) L.n_rg, S);
     const dim3 grid((unsigned) L.n_rg, 1, (unsigned) nz);

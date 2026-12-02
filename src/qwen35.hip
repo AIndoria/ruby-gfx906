@@ -197,7 +197,7 @@ __global__ void k_gated_norm(const float * __restrict__ x, const float * __restr
 //     blocks sharing hk never race; q / k state is written by the block with h < Hk
 //  3. l2norm q, k (k_l2norm formula); 4. the step (k_gdn_step math and lane order); 5. rms norm * w * silu(z)
 //     (k_gated_norm), written fp32 and q8_1 (ggml quantize math)
-template <int SV, bool BF>
+template <int SV, bool BF, bool PF = true>
 __global__ void __launch_bounds__(512) k_gdn_head(const block_q8_1 * __restrict__ xq, const float * __restrict__ xf, const uint8_t * __restrict__ wa,
         const uint8_t * __restrict__ wb, int nbE, int64_t rowb, const float * __restrict__ dt, const float * __restrict__ sa,
         const float * __restrict__ qkv, const float * __restrict__ sin, float * __restrict__ sout, const float * __restrict__ cw,
@@ -205,6 +205,18 @@ __global__ void __launch_bounds__(512) k_gdn_head(const block_q8_1 * __restrict_
         float * __restrict__ y, block_q8_1 * __restrict__ yq, int Hk, float eps, float scale) {
     __shared__ float sq[SV], sk[SV], sv[SV], so[SV], red[16], gb[2];
     const int t = threadIdx.x, h = blockIdx.x, hk = h % Hk, wv = t / 64;
+    // PF: the head's state rows that step 4 reads, loaded first (in flight during steps 1-3; nothing writes them
+    // before step 4, which reads the same values)
+    constexpr int PLPC = 16, PRPL = SV / PLPC, PNP = SV / (512 / PLPC);
+    float mm[PF ? PNP : 1][PRPL];
+    if constexpr (PF) {
+#pragma unroll
+        for (int pp = 0; pp < PNP; ++pp) {
+            const float * row = S + ((int64_t) h * SV + pp * (512 / PLPC) + t / PLPC) * SV;
+#pragma unroll
+            for (int r = 0; r < PRPL; ++r) mm[pp][r] = row[r * PLPC + t % PLPC];
+        }
+    }
     // 1. alpha (threads 0..255), beta (threads 256..511)
     {
         const int i = t & 255;
@@ -276,13 +288,19 @@ __global__ void __launch_bounds__(512) k_gdn_head(const block_q8_1 * __restrict_
         constexpr int LPC = 16, RPL = SV / LPC;
         const float eg = expf(gb[0]), be = gb[1];
         const int lc = t % LPC;
+#pragma unroll
         for (int c0 = 0; c0 < SV; c0 += 512 / LPC) {
             const int col = c0 + t / LPC;
             float * row = S + ((int64_t) h * SV + col) * SV;
             float m[RPL];
             float kv = 0.0f;
+            if constexpr (PF) {
 #pragma unroll
-            for (int r = 0; r < RPL; ++r) m[r] = row[r * LPC + lc];
+                for (int r = 0; r < RPL; ++r) m[r] = mm[c0 / (512 / LPC)][r];
+            } else {
+#pragma unroll
+                for (int r = 0; r < RPL; ++r) m[r] = row[r * LPC + lc];
+            }
 #pragma unroll
             for (int r = 0; r < RPL; ++r) kv += m[r] * sk[r * LPC + lc];
 #pragma unroll
@@ -1729,7 +1747,9 @@ void Qwen35::layer_gdn(int il) {
         const size_t half = (size_t) c.conv_dim() * (c.ssm_conv - 1);
         float * cs = conv_[il].as<float>();
         const int p = n_past_ & 1;
-        auto * kern = fbf ? k_gdn_head<128, true> : k_gdn_head<128, false>;
+        static const bool gpf = !getenv("G9_GDN_PF") || atoi(getenv("G9_GDN_PF")) != 0;   // 0: state loaded in step 4 (A/B)
+        auto * kern = gpf ? (fbf ? k_gdn_head<128, true, true> : k_gdn_head<128, false, true>)
+                          : (fbf ? k_gdn_head<128, true, false> : k_gdn_head<128, false, false>);
         kern<<<H, 512, 0, st_>>>((const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0), E / 32, (int64_t) Wa.L.row_bytes,
             Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkv_.as<float>(), cs + p * half, cs + (p ^ 1) * half,
             Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), ssm_[il].as<float>(), z_.as<float>(),
@@ -2116,7 +2136,9 @@ void Qwen35::layer_gdn_b(int il, const int * slots, int B) {
     if (!(fuse_ && Wa.L.row && Wb.L.row && (fq8 || fbf) && SV == 128 && c.ssm_conv <= 8))
         throw std::runtime_error("qwen35: decode_batch needs the fused GDN head (q8_0 / bf16 ROW alpha, beta)");
     const size_t half = (size_t) CD * (c.ssm_conv - 1);
-    auto * kern = fbf ? k_gdn_head<128, true> : k_gdn_head<128, false>;
+    static const bool gpf = !getenv("G9_GDN_PF") || atoi(getenv("G9_GDN_PF")) != 0;   // 0: state loaded in step 4 (A/B)
+    auto * kern = gpf ? (fbf ? k_gdn_head<128, true, true> : k_gdn_head<128, false, true>)
+                      : (fbf ? k_gdn_head<128, true, false> : k_gdn_head<128, false, false>);
     for (int b = 0; b < B; ++b) {   // each column on its slot's state (decode()'s kernel and arithmetic)
         const int s = slots[b], p = st_np(s) & 1;
         float * cs = st_conv(s)[il].as<float>();
