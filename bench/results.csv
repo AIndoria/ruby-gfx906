@@ -353,3 +353,5 @@ date,commit,model,metric,value,fork_value,kld_mean,ctx,power_w,notes
 2026-12-02,85e2f18,Inkling-UD-Q4_K_XL,decode,83.6,,0.006276,0,190,(opt-in) q8_0 KV short context; 3 rounds 64.9 83.3 83.9 (round 1 outlier) vs f16 83.2 83.3 83.5; int8 q.k 73.0 81.8 81.7; KLD 4ch 0.006276 vs f16 0.005823
 2026-12-02,fe6aa0b,Inkling-UD-Q4_K_XL,prefill,386.7,,0.005855,1556,190,MoE MMQ (16 rows an item); same session 3 rotated rounds 386.6 386.8 386.8 vs items kernel 370.0 368.3 369.9; KLD is the 4ch prefill one
 2026-12-02,fe6aa0b,Inkling-UD-Q4_K_XL,prefill,391.6,,0.005855,6225,190,MoE MMQ (16 rows an item); same session 3 rotated rounds 392.9 391.5 390.3 vs items kernel 375.9 371.9 371.7; 32 rows 370 / 64 rows 331
+2026-12-02,7917b59,Caveling-2-Mini-Q4_K_M,kld,0.004590,,0.004590,0,190,first gate: upstream llama-perplexity 4x512 -ub 1 reference; same top 98.039 %; PPL 7.2229 vs 7.2288; prefill 0.004642 / 97.255 %
+2026-12-02,7917b59,Caveling-2-Mini-Q4_K_M,decode,66.5,,0.004590,0,190,single run; g9-gen --chat 180 tokens; server 66.4 / 66.1 tok/s

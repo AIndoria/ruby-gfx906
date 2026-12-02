@@ -523,6 +523,22 @@ At long context:
 
 </details>
 
+### Caveling-2-Mini-Q4_K_M
+
+| | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
+|---|--:|--:|--:|--:|---|
+| Decode | **66.5** |  |  | 0.00459 | 2026-12-02 · `7917b59` |
+| kld | **0.00459** |  |  | 0.00459 | 2026-12-02 · `7917b59` |
+
+<details><summary>All 2 runs</summary>
+
+| Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
+|---|---|---|---|--:|--:|--:|---|
+| 2026-12-02 | `7917b59` | Decode | empty | 66.5 |  | 0.00459 | single run; g9-gen --chat 180 tokens; server 66.4 / 66.1 tok/s |
+| 2026-12-02 | `7917b59` | kld | empty | 0.00459 |  | 0.00459 | first gate: upstream llama-perplexity 4x512 -ub 1 reference; same top 98.039 %; PPL 7.2229 vs 7.2288; prefill 0.004642 / 97.255 % |
+
+</details>
+
 ### Huihui-Qwen3.8-27B-Q4_K_M
 
 | | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
