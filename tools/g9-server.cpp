@@ -603,7 +603,7 @@ public:
                 const int32_t y = smp.sample(lg.data());
                 smp.accept(y);
                 if (tx->is_eog(y)) { out.finish = "stop"; break; }
-                out.text += tx->piece(y);
+                out.text += tx->piece(y, true);   // Inkling's reply blocks are control tokens (Text::inkling_parse)
                 ++out.n_gen;
                 bool stopped = false;
                 for (auto & s : r.stop) {
@@ -709,6 +709,7 @@ int main(int argc, char ** argv) {
     GenEngine & eng = *engp;
     print_vram_use("g9-server");
     Text & tx = *eng.tx;
+    const bool ink_chat = tx.inkling_chat();   // Inkling-family reply blocks and reasoning_effort (Text::inkling_parse)
     std::unique_ptr<Vision> vis;   // --mmproj: image input; encoding is serialised (one mtmd context)
     std::mutex vis_mu;
     if (!mmproj.empty()) vis = std::make_unique<Vision>(mmproj, tx);
@@ -775,6 +776,13 @@ int main(int argc, char ** argv) {
             if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].contains("enable_thinking")) think = body["chat_template_kwargs"]["enable_thinking"].get<bool>();
             if (body.contains("enable_thinking")) think = body["enable_thinking"].get<bool>();
             in.enable_thinking = think;
+            if (ink_chat) {   // the Inkling template reads reasoning_effort (none .. max or 0 .. 0.99), not enable_thinking
+                json re;
+                if (body.contains("reasoning_effort")) re = body["reasoning_effort"];
+                if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].contains("reasoning_effort")) re = body["chat_template_kwargs"]["reasoning_effort"];
+                if (re.is_null() && !think) re = 0;
+                if (!re.is_null()) in.chat_template_kwargs["reasoning_effort"] = re.dump();
+            }
             *cp = common_chat_templates_apply(tx.templates(), in);
             *pp = common_chat_parser_params(*cp);
             pp->parser = cp->parser;
@@ -816,7 +824,8 @@ int main(int argc, char ** argv) {
         }
         const std::string id = rand_id("chatcmpl-");
         const int64_t created = time(nullptr);
-        auto parse = [pp](const std::string & text, bool partial) {
+        auto parse = [pp, ink_chat](const std::string & text, bool partial) {
+            if (ink_chat) return Text::inkling_parse(text);
             try { return common_chat_parse(common_chat_input(text), partial, *pp); }
             catch (const std::exception &) { common_chat_msg m; m.role = "assistant"; m.content = text; return m; }
         };

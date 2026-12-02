@@ -69,7 +69,33 @@ common_chat_params Text::chat_params(const std::vector<ChatMsg> & msgs, bool add
     in.add_generation_prompt = add_gen;
     in.use_jinja = true;
     in.enable_thinking = thinking;
+    if (!thinking && inkling_chat()) in.chat_template_kwargs["reasoning_effort"] = "0";   // the template ignores enable_thinking
     return common_chat_templates_apply(tmpl_, in);
+}
+
+bool Text::inkling_chat() const {
+    const std::string s = common_chat_templates_source(tmpl_);
+    return s.find("<|content_thinking|>") != std::string::npos && s.find("reasoning_effort") != std::string::npos;
+}
+
+common_chat_msg Text::inkling_parse(const std::string & text) {
+    static const std::string H = "<|message_model|>", TH = "<|content_thinking|>", TX = "<|content_text|>", END = "<|end_message|>";
+    common_chat_msg m;
+    m.role = "assistant";
+    std::string * cur = nullptr;   // the open block; none: text goes to the content
+    size_t i = 0;
+    while (i < text.size()) {
+        const size_t p = text.find("<|", i);
+        (cur ? *cur : m.content) += text.substr(i, p == std::string::npos ? std::string::npos : p - i);
+        if (p == std::string::npos) break;
+        auto at = [&](const std::string & t) { return text.compare(p, t.size(), t) == 0; };
+        if (at(TH)) { cur = &m.reasoning_content; i = p + TH.size(); }
+        else if (at(TX)) { cur = &m.content; i = p + TX.size(); }
+        else if (at(END)) { cur = nullptr; i = p + END.size(); }
+        else if (at(H)) i = p + H.size();
+        else { (cur ? *cur : m.content) += "<|"; i = p + 2; }
+    }
+    return m;
 }
 
 std::vector<int32_t> Text::prompt_tokens(const common_chat_params & p) const {

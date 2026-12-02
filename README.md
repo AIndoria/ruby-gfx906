@@ -37,7 +37,7 @@ progress; follow along in the [progress thread](https://github.com/G0ldd1/mi50-p
 
 | | v1.0 scope |
 |---|---|
-| Models | Qwen3.8-27B and its fine-tunes, Inkling 2 Mini (UD-Q4_K_XL) |
+| Models | Qwen3.8-27B and its fine-tunes, Inkling 2 Mini (UD-Q4_K_XL) and its fine-tune Caveling 2 Mini (Q4_K_M) |
 | Decoding | MTP speculative decoding (lossless), GPU sampling |
 | Server | OpenAI-compatible, streaming, tool calls, thinking |
 | Context | Up to 262K, f16 or q8_0 KV cache; q8_0 is the faster one at long context |
@@ -47,7 +47,7 @@ progress; follow along in the [progress thread](https://github.com/G0ldd1/mi50-p
 
 - **Done:** Qwen3.8-27B (decode, prefill, MTP, four files), image input, context up to 262K with f16 or q8_0 KV,
   a new long-context attention kernel, Docker and a fit check
-- **Now:** Inkling 2 Mini speed, Caveling 2 Mini support
+- **Now:** Inkling 2 Mini speed (Caveling 2 Mini runs: KLD 0.0046, same top 98 %)
 - **Before v1.0:** a long-context quality check (KLD at 128K+), a sustained-load test, then the public release
 - **After v1.0:** a speed and quality table for popular Qwen and Inkling fine-tunes; Qwen 4 when it ships
 - **v1.1:** Qwen's main decode kernel handles several tokens per weight read (cheaper MTP), n-gram drafting,

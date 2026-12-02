@@ -102,6 +102,7 @@ int main(int argc, char ** argv) {
             smp.accept(t);
             if (tx.is_eog(t)) break;
             printf("%s", tx.piece(t).c_str());
+            if (chat && tx.piece(t, true) == "<|end_message|>") printf("\n\n");   // between the thinking and the answer
             fflush(stdout);
             m.decode(t);
             m.logits_to_host(lg.data());

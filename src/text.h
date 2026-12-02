@@ -12,6 +12,7 @@ struct llama_sampler;
 struct common_chat_templates;
 struct common_chat_templates_deleter;
 struct common_chat_params;
+struct common_chat_msg;
 
 namespace g9 {
 
@@ -46,6 +47,13 @@ public:
     llama_model * model() const { return model_; }   // vocab only (the vision encoder needs it for the vocab / n_embd)
     common_chat_params chat_params(const std::vector<ChatMsg> & msgs, bool add_generation_prompt, bool enable_thinking) const;
     std::vector<int32_t> prompt_tokens(const common_chat_params & p) const;   // a rendered template's tokens
+    // Inkling-family template (Inkling 2 Mini, Caveling): the reply is <|message_model|> blocks of <|content_thinking|> or
+    // <|content_text|> closed by <|end_message|> (control tokens: print them with piece(t, true)), and thinking is set by
+    // the template's reasoning_effort (none .. max or 0 .. 0.99), not enable_thinking
+    bool inkling_chat() const;
+    // such a reply (special tokens kept) split into reasoning and content; an open last block is fine (streaming).
+    // Other blocks (tool calls) stay in the content as text.
+    static common_chat_msg inkling_parse(const std::string & text);
 
 private:
     llama_model * model_ = nullptr;
