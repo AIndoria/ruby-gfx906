@@ -274,6 +274,21 @@ __global__ void k_mv_f32_blk(const float * __restrict__ W, const float * __restr
     if (threadIdx.x == 0) y[blockIdx.x] = a;
 }
 
+// decode: up to 4 fp32 matvecs (same K, own weights / input / output) in one launch, a block a row as in
+// k_mv_f32_blk (the same per-row sum: bit-identical); job i owns rows [n0[i], n0[i + 1])
+struct MvJobs { const float * W[4]; const float * x[4]; float * y[4]; int n0[5]; int nj; };
+__global__ void k_mv_f32_multi(MvJobs J, int K) {
+    __shared__ float sh[4];
+    int i = 0;
+    while (i + 1 < J.nj && (int) blockIdx.x >= J.n0[i + 1]) ++i;
+    const int r = blockIdx.x - J.n0[i];
+    const float * w = J.W[i] + (int64_t) r * K, * x = J.x[i];
+    float a = 0.0f;
+    for (int k = threadIdx.x; k < K; k += 256) a += w[k] * x[k];
+    a = block_sum<256>(a, sh);
+    if (threadIdx.x == 0) J.y[i][r] = a;
+}
+
 // prefill: k_mv_f32_blk for up to 8 tokens a block (blockIdx.y = token group): the weight row read once for them,
 // each token's sum in k_mv_f32_blk's order
 __global__ void k_mv_f32_blk8(const float * __restrict__ W, const float * __restrict__ x, float * __restrict__ y, int K, int N, int T) {
@@ -886,15 +901,30 @@ void Inkling::layer(int vi, const float * const * msgs) {
     float * q = q_.as<float>(), * rr = rr_.as<float>();
     if (c.rel_length > 64 || D != 128) throw std::runtime_error("inkling: k_qr / k_kv sizes");
     mvq(M(p + "attn_q.weight"), xq, qq, q);
-    mvd(V(p + "attn_rel.weight"), E, H * c.rel_length, xq, rr);
     mvq(M(p + "attn_gate.weight"), xq, qq, gate_.as<float>());
-    mvd(V(p + "attn_sink_proj.weight"), E, H, xq, sink_.as<float>());
     mvq(M(p + "attn_k.weight"), xk, qk, kc_.as<float>());
     mvq(M(p + "attn_v.weight"), xv, qv, vc_.as<float>());
-    const float * dk = nullptr, * dv = nullptr;
-    if (!vs.swa) {
-        mvd(V(p + "attn_k_conv_proj.weight"), E, c.l_cache * HK, xk, dk_.as<float>()); dk = dk_.as<float>();
-        mvd(V(p + "attn_v_conv_proj.weight"), E, c.l_cache * HK, xv, dv_.as<float>()); dv = dv_.as<float>();
+    const float * dk = vs.swa ? nullptr : dk_.as<float>(), * dv = vs.swa ? nullptr : dv_.as<float>();
+    static const bool fp32_multi = !getenv("G9_INK_MVMULTI") || atoi(getenv("G9_INK_MVMULTI")) != 0;   // 0: a launch each (A/B)
+    if (T == 1 && E >= 1024 && fp32_multi) {   // the small fp32 projections in one launch
+        MvJobs J{};
+        auto add = [&](const float * W, int N, const float * x, float * y) {
+            J.W[J.nj] = W; J.x[J.nj] = x; J.y[J.nj] = y; J.n0[J.nj + 1] = J.n0[J.nj] + N; ++J.nj;
+        };
+        add(V(p + "attn_rel.weight"), H * c.rel_length, xq, rr);
+        add(V(p + "attn_sink_proj.weight"), H, xq, sink_.as<float>());
+        if (!vs.swa) {
+            add(V(p + "attn_k_conv_proj.weight"), c.l_cache * HK, xk, dk_.as<float>());
+            add(V(p + "attn_v_conv_proj.weight"), c.l_cache * HK, xv, dv_.as<float>());
+        }
+        k_mv_f32_multi<<<J.n0[J.nj], 256, 0, st_>>>(J, E);
+    } else {
+        mvd(V(p + "attn_rel.weight"), E, H * c.rel_length, xq, rr);
+        mvd(V(p + "attn_sink_proj.weight"), E, H, xq, sink_.as<float>());
+        if (!vs.swa) {
+            mvd(V(p + "attn_k_conv_proj.weight"), E, c.l_cache * HK, xk, dk_.as<float>());
+            mvd(V(p + "attn_v_conv_proj.weight"), E, c.l_cache * HK, xv, dv_.as<float>());
+        }
     }
     // the conv states live in separate [3][C] slabs: k | v | attn out | ffn out
     float * cs = vs.conv.as<float>();
