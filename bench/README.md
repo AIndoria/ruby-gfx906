@@ -483,14 +483,19 @@ At long context:
 | Decode at 6K | **72** |  |  | 0.00343 | 2026-12-02 · `6b23fdc` |
 | Decode at 12K | **68.4** |  |  | 0.00343 | 2026-12-02 · `d6d69f0` |
 | prefill at 0K | **200.3** |  |  | 0.00582 | 2026-12-01 · `f9d5097` |
-| prefill at 2K | **425** |  |  | 0.00592 | 2026-12-02 · `1563495` |
-| server_prompt at 2K | **643** |  |  |  | 2026-12-02 · `1563495` |
-| prefill at 6K | **577.2** |  |  | 0.00592 | 2026-12-02 · `1563495` |
+| prefill at 2K | **693.4** |  |  | 0.00541 | 2026-12-02 · `6162615` |
+| server_prompt at 2K | **685** |  |  |  | 2026-12-02 · `6162615` |
+| prefill at 6K | **822.3** |  |  | 0.00541 | 2026-12-02 · `6162615` |
 
-<details><summary>All 48 runs</summary>
+<details><summary>All 53 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-02 | `6162615` | server_prompt | 2K | 685 |  |  | g9-server chat request 1585-token prompt 2314 ms (1563495 643) |
+| 2026-12-02 | `6162615` | prefill | 6K | 822.3 |  | 0.00541 | GEMM + control without rel table; 822.7 821.8 822.3; 1563495 768.8 768.1 768.5; F32G=0 801.1 800.6 799.9; CTLG=0 789.6 787.6 789.1 |
+| 2026-12-02 | `6162615` | prefill | 2K | 693.4 |  | 0.00541 | GEMM + control without rel table; 694.6 690.7 695.0; 1563495 654.0 657.2 652.8; F32G=0 677.7 673.8 680.9; CTLG=0 668.1 667.4 669.4 |
+| 2026-12-02 | `6162615` | prefill | 6K | 853.7 |  | 0.00541 | fp32 GEMM + tiled loop control + rel table; 3 rotated rounds 854.1 853.2 853.8; RTBL off 822.1 821.2 822.9; before 821.4 821.7 822.4; warm GPU |
+| 2026-12-02 | `6162615` | prefill | 2K | 709.6 | 444.12 | 0.00541 | fp32 GEMM + tiled loop control + rel table; 3 rotated rounds 707.8 711.9 709.0; RTBL off 695.7 696.9 695.3; GEMM + control build 694.5 694.5 690.2; warm GPU after hours of runs (not a cool number) |
 | 2026-12-02 | `1563495` | server_prompt | 2K | 643 |  |  | g9-server chat request 1585-token prompt 2466 ms (3027f8a 412 tok/s); fit most that fits --ctx 396288 |
 | 2026-12-02 | `1563495` | Decode | empty | 84.4 | 28.1 |  | warm-GPU gate check (cool baseline dcbc29d 84.4) tg128 new 83.8 84.4 vs 3027f8a 82.0 84.0 (decode path unchanged: PFA=0 text identical) |
 | 2026-12-02 | `1563495` | prefill | 2K | 425 |  | 0.00592 | MoE grouping on device alone at chunk 128; 3 rotated rounds 425.2 425.8 424.1; 3027f8a 420.8 423.6 422.7; same KLD and text |

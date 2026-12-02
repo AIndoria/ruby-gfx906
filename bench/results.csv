@@ -373,3 +373,8 @@ date,commit,model,metric,value,fork_value,kld_mean,ctx,power_w,notes
 2026-12-02,1563495,Inkling-UD-Q4_K_XL,prefill,425.0,,0.005916,1556,190,MoE grouping on device alone at chunk 128; 3 rotated rounds 425.2 425.8 424.1; 3027f8a 420.8 423.6 422.7; same KLD and text
 2026-12-02,1563495,Inkling-UD-Q4_K_XL,decode,84.4,28.10,,0,190,warm-GPU gate check (cool baseline dcbc29d 84.4) tg128 new 83.8 84.4 vs 3027f8a 82.0 84.0 (decode path unchanged: PFA=0 text identical)
 2026-12-02,1563495,Inkling-UD-Q4_K_XL,server_prompt,643,,,1585,190,g9-server chat request 1585-token prompt 2466 ms (3027f8a 412 tok/s); fit most that fits --ctx 396288
+2026-12-02,6162615,Inkling-UD-Q4_K_XL,prefill,709.6,444.12,0.005414,1556,190,fp32 GEMM + tiled loop control + rel table; 3 rotated rounds 707.8 711.9 709.0; RTBL off 695.7 696.9 695.3; GEMM + control build 694.5 694.5 690.2; warm GPU after hours of runs (not a cool number)
+2026-12-02,6162615,Inkling-UD-Q4_K_XL,prefill,853.7,,0.005414,6225,190,fp32 GEMM + tiled loop control + rel table; 3 rotated rounds 854.1 853.2 853.8; RTBL off 822.1 821.2 822.9; before 821.4 821.7 822.4; warm GPU
+2026-12-02,6162615,Inkling-UD-Q4_K_XL,prefill,693.4,,0.005414,1556,190,GEMM + control without rel table; 694.6 690.7 695.0; 1563495 654.0 657.2 652.8; F32G=0 677.7 673.8 680.9; CTLG=0 668.1 667.4 669.4
+2026-12-02,6162615,Inkling-UD-Q4_K_XL,prefill,822.3,,0.005414,6225,190,GEMM + control without rel table; 822.7 821.8 822.3; 1563495 768.8 768.1 768.5; F32G=0 801.1 800.6 799.9; CTLG=0 789.6 787.6 789.1
+2026-12-02,6162615,Inkling-UD-Q4_K_XL,server_prompt,685,,,1585,190,g9-server chat request 1585-token prompt 2314 ms (1563495 643)
