@@ -1113,6 +1113,13 @@ void Inkling::moe(int blk, const float * x, const void * xq, float * out) {
         const int ng = mv_q8_items_nt(Wgu), nd = mv_q8_items_nt(Wdn);
         const bool items = ng > 0 && nd > 0 && !getenv("G9_INK_MOE_LOOP");
         const int PAD = items ? 8 : 1;
+        // NVFP4 / Q8_0 expert matrices through the MMQ kernel (mv_mmq_items), an item up to mg / md rows of one expert,
+        // its weights loaded and decoded once an item (the items kernel: once 8 rows). Measured (UD, 3 rotated rounds):
+        // prefill 1.5K 369 -> 387 tok/s, 6.2K 372 -> 391 (16 rows an item; 32 even, 64 -11 %). G9_INK_MMQ=0: the items kernel.
+        static const bool mmq = !getenv("G9_INK_MMQ") || atoi(getenv("G9_INK_MMQ")) != 0;
+        const int mg = mmq && items ? mv_mmq_cols(Wgu) : 0, md = mmq && items ? mv_mmq_cols(Wdn) : 0;
+        static bool mmq_said = false;
+        if ((mg || md) && !mmq_said) { mmq_said = true; fprintf(stderr, "inkling: MoE MMQ on (gate_up %d, down %d columns an item)\n", mg, md); }
         std::vector<int> cnt(c.n_expert, 0), off(c.n_expert + 1, 0);
         for (int i = 0; i < ns; ++i) ++cnt[hids_[i]];
         for (int e = 0; e < c.n_expert; ++e) off[e + 1] = off[e] + (cnt[e] + PAD - 1) / PAD * PAD;
@@ -1127,20 +1134,53 @@ void Inkling::moe(int blk, const float * x, const void * xq, float * out) {
         int n_gu = 0, n_dn = 0;
         if (items)
             for (int e = 0; e < c.n_expert; ++e) {
-                for (int r = off[e]; r < off[e + 1]; r += ng) { h_igu[2 * n_gu] = e; h_igu[2 * n_gu + 1] = r; ++n_gu; }
-                for (int r = off[e]; r < off[e + 1]; r += nd) { h_idn[2 * n_dn] = e; h_idn[2 * n_dn + 1] = r; ++n_dn; }
+                // MMQ items carry their row count (e | rows << 16); the items kernel's are ng / nd rows each
+                for (int r = off[e], s = mg ? mg : ng; r < off[e + 1]; r += s) {
+                    h_igu[2 * n_gu] = mg ? e | std::min(s, off[e + 1] - r) << 16 : e; h_igu[2 * n_gu + 1] = r; ++n_gu;
+                }
+                for (int r = off[e], s = md ? md : nd; r < off[e + 1]; r += s) {
+                    h_idn[2 * n_dn] = md ? e | std::min(s, off[e + 1] - r) << 16 : e; h_idn[2 * n_dn + 1] = r; ++n_dn;
+                }
             }
         int * d = rows_.as<int>();
         int * rtok = d, * rexp = d + rows_max_, * srow = rexp + rows_max_, * igu = srow + ns, * idn = igu + 2 * rows_max_;
         G9_CK(hipMemcpyAsync(d, h_tok, (size_t) (2 * rows_max_ + ns + 2 * rows_max_ + 2 * n_dn) * 4, hipMemcpyHostToDevice, st_));
         const int nwe = (int) (q8_bytes(E) / 4), nwf = (int) (q8_bytes(F) / 4);
         k_gather<<<nr, 256, 0, st_>>>((const uint32_t *) xq, rtok, nwe, (uint32_t *) yg_.p);
-        if (items) mv_q8_items(Wgu, igu, n_gu, yg_.p, E / QK8, gu_.as<float>(), 2 * F, st_);
+        // G9_INK_MMQ_CHECK=1 (debug): each MMQ result against the items kernel on the same inputs, all nr rows
+        static const bool mmq_chk = getenv("G9_INK_MMQ_CHECK") != nullptr;
+        auto mmq_check = [&](const DevMat & W, const char * name, const void * y, int64_t ys, const float * o, int64_t os, int n_it) {
+            const int nt = mv_q8_items_nt(W);
+            std::vector<int> it;
+            for (int e = 0; e < c.n_expert; ++e) for (int r = off[e]; r < off[e + 1]; r += nt) { it.push_back(e); it.push_back(r); }
+            const size_t nf = (size_t) nr * os;
+            DevBuf di(it.size() * 4), ref(nf * 4);
+            G9_CK(hipMemcpyAsync(di.p, it.data(), it.size() * 4, hipMemcpyHostToDevice, st_));
+            mv_q8_items(W, di.as<int>(), (int) it.size() / 2, y, ys, ref.as<float>(), os, st_);
+            std::vector<float> a(nf), bref(nf);
+            G9_CK(hipMemcpyAsync(a.data(), o, nf * 4, hipMemcpyDeviceToHost, st_));
+            G9_CK(hipMemcpyAsync(bref.data(), ref.p, nf * 4, hipMemcpyDeviceToHost, st_));
+            G9_CK(hipStreamSynchronize(st_));
+            float mdf = 0, mr = 0;
+            for (int r = 0; r < nr; ++r)
+                for (int64_t i = 0; i < W.L.N; ++i) { const size_t k = (size_t) r * os + i; mdf = fmaxf(mdf, fabsf(a[k] - bref[k])); mr = fmaxf(mr, fabsf(bref[k])); }
+            fprintf(stderr, "mmq check blk %d %s (%s, T %d, %d rows, %d items): max diff %g (max %g)\n", blk, name, ggml_type_name(W.L.type), T, nr,
+                    n_it, mdf, mr);
+        };
+        if (mg) {
+            mv_mmq_items(Wgu, igu, n_gu, yg_.p, E / QK8, gu_.as<float>(), 2 * F, st_);
+            if (mmq_chk) mmq_check(Wgu, "gate_up", yg_.p, E / QK8, gu_.as<float>(), 2 * F, n_gu);
+        }
+        else if (items) mv_q8_items(Wgu, igu, n_gu, yg_.p, E / QK8, gu_.as<float>(), 2 * F, st_);
         else
             for (int e = 0; e < c.n_expert; ++e)
                 if (cnt[e]) mv_q8(Wgu, e, (const char *) yg_.p + (size_t) off[e] * nwe * 4, E / QK8, gu_.as<float>() + (size_t) off[e] * 2 * F, 2 * F, cnt[e], st_);
         k_situ<<<dim3(nb(F), nr), 256, 0, st_>>>(gu_.as<float>(), F, rexp, sgu, c.situ_beta, c.situ_linear_beta, nullptr, (Q8B *) q8h_.p);
-        if (items) mv_q8_items(Wdn, idn, n_dn, q8h_.p, F / QK8, dn_.as<float>(), E, st_);
+        if (md) {
+            mv_mmq_items(Wdn, idn, n_dn, q8h_.p, F / QK8, dn_.as<float>(), E, st_);
+            if (mmq_chk) mmq_check(Wdn, "down", q8h_.p, F / QK8, dn_.as<float>(), E, n_dn);
+        }
+        else if (items) mv_q8_items(Wdn, idn, n_dn, q8h_.p, F / QK8, dn_.as<float>(), E, st_);
         else
             for (int e = 0; e < c.n_expert; ++e)
                 if (cnt[e]) mv_q8(Wdn, e, (const char *) q8h_.p + (size_t) off[e] * nwf * 4, F / QK8, dn_.as<float>() + (size_t) off[e] * E, E, cnt[e], st_);

@@ -87,6 +87,9 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | `G9_ATT_SMIN` | 2048 | Inkling decode: the key count past which `G9_ATT_SPLIT` splits a head (full-attention layers; SWA layers only when the window is larger). Decode only (one token a forward). | Tuning the split threshold. | tuning |
 | `G9_INK_KV` | f16 | Inkling: `q8_0` stores the KV cache as q8_0 (int8 + an f16 scale a 32 values: ~0.53x the f16 bytes). Same as `--kv q8_0` in g9-gen / g9-server. KLD UD 4ch 0.006276 (f16 0.005823), 16K 0.003967 (f16 0.003428), GSQ 16K 0.003618 (int8 q.k). UD decode 12K +3 % (69.5 vs 67.4 avg), short unchanged. | Long contexts, or more context in the same VRAM. | opt-in |
 | `G9_INK_KV_DOT` | f32 | With the q8_0 Inkling KV cache: `int8` quantizes q too and sums with sdot4 (KLD 4ch 0.005826, 16K 0.004110; short decode -2 %, 12K +2 %). Default: q.k in f32 on the int8 K. | A/B. | tuning |
+| `G9_INK_MMQ` | 1 | Inkling prefill: NVFP4 / Q8_0 expert matrices through the MMQ kernel (weights decoded once an item of up to `G9_MMQ_NC` rows of one expert). UD prefill +5 % (1.5K 369 -> 387, 6.2K 372 -> 391 tok/s). Changes the sums: UD 4ch prefill KLD 0.005855 / 96.37 % (0.005823 / 97.35 %), 16K 0.003388. Other expert types (GSQ IQ) keep the items kernel. `0`: the items kernel. | A/B. | stable |
+| `G9_MMQ_NC` | 16 | MMQ rows (tokens) an item: 8, 16, 32 or 64. Measured UD prefill: 16 best, 8 -2 %, 32 -5 %, 64 -16 %. Same results for every value. | Tuning. | tuning |
+| `G9_INK_MMQ_CHECK` | unset | Each MMQ launch again through the items kernel; prints the max difference a launch (syncs). | Checking MMQ on a new file or type (expected: rounding only, ~1e-6 relative). | debug |
 
 ## Generation tools (g9-gen, g9-server)
 

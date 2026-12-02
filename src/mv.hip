@@ -206,6 +206,7 @@ void quantize_q8_1(const float * x, void * y, int64_t K, int nt, hipStream_t s) 
 }
 
 #include "mv_fast.inc"
+#include "mv_mmq.inc"
 #include "mv_row.inc"
 
 static bool g_generic = getenv("G9_GENERIC") != nullptr;
@@ -572,6 +573,40 @@ bool mv_q8_items(const DevMat & W, const int * items, int n, const void * y, int
     }
 }
 #undef G9_ITEM_TYPES
+
+int mv_mmq_cols(const DevMat & W) {
+    static const int env = getenv("G9_MMQ_NC") ? atoi(getenv("G9_MMQ_NC")) : 16;   // measured: 16 > 8 > 32 > 64 (Inkling UD prefill)
+    const V4Layout & L = W.L;
+    if (L.row || !W.quant() || L.rem != 0 || g_generic) return 0;
+    if (L.type != GGML_TYPE_NVFP4 && L.type != GGML_TYPE_Q8_0) return 0;
+    return env == 8 || env == 32 || env == 64 ? env : 16;
+}
+
+template <ggml_type T>
+static void launch_mmq(const DevMat & W, int nc, const int2 * it, int n, const block_q8_1 * y, int64_t ys, float * out, int64_t os, hipStream_t s) {
+    const V4Layout & L = W.L;
+    for (int i0 = 0; i0 < n; i0 += 65535) {   // grid y <= 65535
+        const dim3 grid((unsigned) L.n_rg, (unsigned) std::min(65535, n - i0));
+#define G9_MA W.d, L.mat_bytes, it + i0, y, ys, out, os, (int) L.N, (int) L.nsb_full, L.rg_bytes
+        if (nc == 8) k_mmq_items<T, 8><<<grid, 64, 0, s>>>(G9_MA);
+        else if (nc == 16) k_mmq_items<T, 16><<<grid, 64, 0, s>>>(G9_MA);
+        else if (nc == 64) k_mmq_items<T, 64><<<grid, 64, 0, s>>>(G9_MA);
+        else k_mmq_items<T, 32><<<grid, 64, 0, s>>>(G9_MA);
+#undef G9_MA
+    }
+}
+
+bool mv_mmq_items(const DevMat & W, const int * items, int n, const void * y, int64_t ys, float * out, int64_t os, hipStream_t s) {
+    const int nc = mv_mmq_cols(W);
+    if (!nc || n < 1) return false;
+    const int2 * it = (const int2 *) items;
+    const block_q8_1 * yb = (const block_q8_1 *) y;
+    switch (W.L.type) {
+        case GGML_TYPE_NVFP4: launch_mmq<GGML_TYPE_NVFP4>(W, nc, it, n, yb, ys, out, os, s); return true;
+        case GGML_TYPE_Q8_0:  launch_mmq<GGML_TYPE_Q8_0>(W, nc, it, n, yb, ys, out, os, s); return true;
+        default: return false;
+    }
+}
 
 bool mv_q8_ids(const DevMat & W, const int * ids, int nz, const void * y, int64_t yz, float * out, int64_t oz, hipStream_t s) {
     const V4Layout & L = W.L;

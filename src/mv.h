@@ -39,6 +39,13 @@ bool mv_q8_pair(const DevMat & A, const void * ya, float * oa, const DevMat & B,
 // arithmetic as mv_q8). v4 quant layouts only: nt 0 / false (nothing run) for ROW or float matrices.
 int mv_q8_items_nt(const DevMat & W);
 bool mv_q8_items(const DevMat & W, const int * items, int n, const void * y, int64_t ys, float * out, int64_t os, hipStream_t s);
+// MoE prefill MMQ (mv_mmq.inc): n items (e | rows << 16, r0) on the device (int pairs), one launch: out rows
+// r0 .. r0 + rows - 1 (os floats apart) = W[e] . y rows r0 .. (ys q8_1 blocks apart); rows a multiple of 8 and <=
+// mv_mmq_cols(W). A wave a 64-row group: each superblock's weights loaded and decoded once an item, the activations
+// through scalar loads. NVFP4 / Q8_0 v4 layouts of whole superblocks only: 0 / false (nothing run) otherwise.
+// G9_MMQ_NC = 8 | 16 (default) | 32 | 64: the columns (rows of y) an item.
+int mv_mmq_cols(const DevMat & W);
+bool mv_mmq_items(const DevMat & W, const int * items, int n, const void * y, int64_t ys, float * out, int64_t os, hipStream_t s);
 
 // The layout a matrix is uploaded in: ROW (the fork's kernel, mv_row.inc) or v4. G9_LAYOUT=v4|row overrides; the
 // default per type and shape comes from g9-mvtest side-by-side numbers (the faster one).
