@@ -24,6 +24,23 @@ __device__ __forceinline__ float wave_sum(float v) {
 }
 
 template <int BS>
+__device__ float block_sum(float v, float * sh);
+
+// sum over k = threadIdx.x, + 256, .. < n of a[k] * b[k], in that order and as a += a[k] * b[k] (a 256-thread block's
+// per-thread part of a row's dot product, the arithmetic of the plain loop); the loads of 9 strides are issued first
+__device__ __forceinline__ float strided_dot(int n, const float * __restrict__ a, const float * __restrict__ b) {
+    float s = 0.0f;
+    for (int k0 = threadIdx.x; k0 < n; k0 += 9 * 256) {
+        float va[9], vb[9];
+#pragma unroll
+        for (int u = 0; u < 9; ++u) { const int k = k0 + u * 256; va[u] = k < n ? a[k] : 0.0f; vb[u] = k < n ? b[k] : 0.0f; }
+#pragma unroll
+        for (int u = 0; u < 9; ++u) if (k0 + u * 256 < n) s += va[u] * vb[u];
+    }
+    return s;
+}
+
+template <int BS>
 __device__ float block_sum(float v, float * sh) {
     v = wave_sum(v);
     const int w = threadIdx.x >> 6, l = threadIdx.x & 63;
@@ -73,8 +90,7 @@ __global__ void k_rms_q8(RmsRows r, int n, float eps) {
     __shared__ float sh[4];
     const int j = blockIdx.y, t = blockIdx.z;
     const float * x = r.x[j] + (int64_t) t * n;
-    float s = 0.0f;
-    for (int i = threadIdx.x; i < n; i += 256) s += x[i] * x[i];
+    float s = strided_dot(n, x, x);
     s = block_sum<256>(s, sh);
     const float sc = rsqrtf(s / n + eps);
     const int i = blockIdx.x * 256 + threadIdx.x;
@@ -113,14 +129,22 @@ __global__ void k_ares_dot(Ptrs st, const float * __restrict__ q, int nq, int n,
 
 // pass 2, blocks over (n, token): each block sums the chunks (rms scale, logits q_j . norm(s) / sqrt(n)), redoes the
 // softmax over the states (S <= 16), then the weighted sums; out [nq][T][n]
+// (the chunk partials go through LDS, loaded by all threads at once, and each thread's state values are loaded before
+// the barrier; the same sums in the same order)
 __global__ void k_ares_out(Ptrs st, int S, int CH, const float * __restrict__ part, int nq, int n, float eps, float * __restrict__ out) {
-    __shared__ float wt[4][MAXS], lg[4][MAXS], scs[MAXS];
-    const int t = threadIdx.x, tok = blockIdx.y, T = gridDim.y;
+    __shared__ float wt[4][MAXS], lg[4][MAXS], scs[MAXS], pv[MAXS * 16 * 5];
+    const int t = threadIdx.x, tok = blockIdx.y, T = gridDim.y, i = blockIdx.x * 256 + t;
     part += (int64_t) tok * S * CH * 5;
+    for (int k = t; k < S * CH * 5; k += 256) pv[k] = part[k];
+    float v[MAXS];
+#pragma unroll
+    for (int s = 0; s < MAXS; ++s) v[s] = s < S && i < n ? st.p[s][(int64_t) tok * n + i] : 0.0f;
+    __syncthreads();
     if (t < S) {
         float a[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         for (int ch = 0; ch < CH; ++ch)
-            for (int j = 0; j <= nq; ++j) a[j] += part[((int64_t) t * CH + ch) * 5 + j];
+#pragma unroll
+            for (int j = 0; j < 5; ++j) if (j <= nq) a[j] += pv[(t * CH + ch) * 5 + j];
         const float sc = rsqrtf(a[0] / n + eps);
         scs[t] = sc;
         for (int j = 0; j < nq; ++j) lg[j][t] = a[1 + j] * sc * rsqrtf((float) n);
@@ -135,12 +159,12 @@ __global__ void k_ares_out(Ptrs st, int S, int CH, const float * __restrict__ pa
         for (int s = 0; s < S; ++s) wt[j][s] = wt[j][s] / z * scs[s];
     }
     __syncthreads();
-    const int i = blockIdx.x * 256 + t;
     if (i >= n) return;
     const int64_t o = (int64_t) tok * n + i;
     for (int j = 0; j < nq; ++j) {
         float a = 0.0f;
-        for (int s = 0; s < S; ++s) a += wt[j][s] * st.p[s][o];
+#pragma unroll
+        for (int s = 0; s < MAXS; ++s) if (s < S) a += wt[j][s] * v[s];
         out[(int64_t) j * T * n + o] = a;
     }
 }
@@ -155,9 +179,16 @@ __global__ void k_ctl_down(Ctl t, int n, int R, float eps, float * __restrict__ 
     const int r = blockIdx.x, c = blockIdx.y, tok = blockIdx.z;
     const float * x = t.x[c] + (int64_t) tok * n, * m = t.m[c] + (int64_t) tok * n, * w = t.down[c] + (int64_t) r * 2 * n;
     float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (int i = threadIdx.x; i < n; i += 256) {
-        const float xv = x[i], mv = m[i];
-        a[0] += xv * xv; a[1] += mv * mv; a[2] += w[i] * xv; a[3] += w[n + i] * mv;
+    for (int i0 = threadIdx.x; i0 < n; i0 += 9 * 256) {   // the loads of 9 strides first, the adds in order
+        float xv[9], mv[9], w0[9], w1[9];
+#pragma unroll
+        for (int u = 0; u < 9; ++u) {
+            const int i = i0 + u * 256;
+            if (i < n) { xv[u] = x[i]; mv[u] = m[i]; w0[u] = w[i]; w1[u] = w[n + i]; }
+        }
+#pragma unroll
+        for (int u = 0; u < 9; ++u)
+            if (i0 + u * 256 < n) { a[0] += xv[u] * xv[u]; a[1] += mv[u] * mv[u]; a[2] += w0[u] * xv[u]; a[3] += w1[u] * mv[u]; }
     }
     const int wv = threadIdx.x >> 6, l = threadIdx.x & 63;
 #pragma unroll
@@ -225,6 +256,33 @@ __global__ void k_ctl_out8(Ctl t, int n, int R, const float * __restrict__ cg, i
     }
 }
 
+// decode pass 2 for R == 64: 16 outputs a 64-thread block (4x the blocks of k_ctl_out), their gain / forget rows (16 x 64
+// floats each, contiguous) staged through LDS with float4 loads, then each row summed by one thread in r order as
+// k_ctl_out does (bit-identical)
+__global__ void __launch_bounds__(64) k_ctl_out16(Ctl t, int n, const float * __restrict__ cg) {
+    constexpr int R = 64;
+    __shared__ float g[R], gs[16][R + 1], fs[16][R + 1];
+    const int c = blockIdx.y, tok = blockIdx.z, i0 = blockIdx.x * 16, tid = threadIdx.x;
+    g[tid] = cg[((int64_t) tok * 4 + c) * R + tid];
+    const float4 * gw = (const float4 *) (t.gain[c] + (int64_t) i0 * R), * fw = (const float4 *) (t.fgt[c] + (int64_t) i0 * R);
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        const int k = tid + u * 64, row = k >> 4, r4 = k & 15;
+        const float4 a = gw[k], b = fw[k];
+        gs[row][4 * r4] = a.x; gs[row][4 * r4 + 1] = a.y; gs[row][4 * r4 + 2] = a.z; gs[row][4 * r4 + 3] = a.w;
+        fs[row][4 * r4] = b.x; fs[row][4 * r4 + 1] = b.y; fs[row][4 * r4 + 2] = b.z; fs[row][4 * r4 + 3] = b.w;
+    }
+    __syncthreads();
+    if (tid < 16) {
+        float a = 0.0f, f = 0.0f;
+#pragma unroll 16
+        for (int r = 0; r < R; ++r) { a += gs[tid][r] * g[r]; f += fs[tid][r] * g[r]; }
+        const int64_t o = (int64_t) tok * n + i0 + tid;
+        const float x = t.x[c][o];
+        t.out[c][o] = x - tanhf(f) * x + tanhf(a) * t.m[c][o];
+    }
+}
+
 // pass 2, threads over n: gain / forget rows [n][R] (R <= 128)
 template <bool V4>
 __global__ void k_ctl_out(Ctl t, int n, int R, const float * __restrict__ cg) {
@@ -268,8 +326,7 @@ __global__ void k_mv_f32_blk(const float * __restrict__ W, const float * __restr
     __shared__ float sh[4];
     x += (int64_t) blockIdx.y * K; y += (int64_t) blockIdx.y * N;
     const float * w = W + (int64_t) blockIdx.x * K;
-    float a = 0.0f;
-    for (int k = threadIdx.x; k < K; k += 256) a += w[k] * x[k];
+    float a = strided_dot(K, w, x);
     a = block_sum<256>(a, sh);
     if (threadIdx.x == 0) y[blockIdx.x] = a;
 }
@@ -283,8 +340,7 @@ __global__ void k_mv_f32_multi(MvJobs J, int K) {
     while (i + 1 < J.nj && (int) blockIdx.x >= J.n0[i + 1]) ++i;
     const int r = blockIdx.x - J.n0[i];
     const float * w = J.W[i] + (int64_t) r * K, * x = J.x[i];
-    float a = 0.0f;
-    for (int k = threadIdx.x; k < K; k += 256) a += w[k] * x[k];
+    float a = strided_dot(K, w, x);
     a = block_sum<256>(a, sh);
     if (threadIdx.x == 0) J.y[i][r] = a;
 }
@@ -701,7 +757,7 @@ float * Inkling::pool_new() {
 }
 
 void Inkling::attn_res(const std::vector<const float *> & states, const float * q, int nq, float * out) {
-    if (states.size() > MAXS || nq > 4) throw std::runtime_error("inkling: attn_res sizes");
+    if (states.size() > MAXS || nq > 4 || c_.n_embd > 16 * 256) throw std::runtime_error("inkling: attn_res sizes");
     Ptrs ps{};
     for (size_t i = 0; i < states.size(); ++i) ps.p[i] = states[i];
     const int S = (int) states.size(), n = c_.n_embd, CH = (int) nb(n);
@@ -731,7 +787,8 @@ void Inkling::control(int nc, const float * const * x, const float * const * msg
         return;
     }
     k_ctl_down<<<dim3(R, nc, nt_), 256, 0, st_>>>(t, E, R, 1e-6f, cg_.as<float>());
-    if (v4) k_ctl_out<true><<<dim3(nb(E), nc, nt_), 256, 0, st_>>>(t, E, R, cg_.as<float>());
+    if (small_ && R == 64 && v4 && E % 16 == 0) k_ctl_out16<<<dim3(E / 16, nc, nt_), 64, 0, st_>>>(t, E, cg_.as<float>());
+    else if (v4) k_ctl_out<true><<<dim3(nb(E), nc, nt_), 256, 0, st_>>>(t, E, R, cg_.as<float>());
     else k_ctl_out<false><<<dim3(nb(E), nc, nt_), 256, 0, st_>>>(t, E, R, cg_.as<float>());
 }
 

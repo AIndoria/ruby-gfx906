@@ -4,6 +4,7 @@
 // spec's (ref/inkling2.py): attention residuals over the depth, short convs with state, relative-bias attention with
 // a sink logit, a sigmoid-routed MoE with the SiTU activation, the core layers looped with gated messages.
 #pragma once
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include "ckpt.h"
@@ -89,6 +90,8 @@ private:
     // k_kv / k_qr / k_attn read the position from dpos_ while it is set (capture), else take n_past_ as an argument
     DevBuf stg_;
     const int * dpos_ = nullptr;
+    // decode's k_ctl_out as k_ctl_out16 (bit-identical); G9_INK_SMALL=0: k_ctl_out (A/B)
+    bool small_ = !getenv("G9_INK_SMALL") || atoi(getenv("G9_INK_SMALL")) != 0;
     hipGraph_t graph_ = nullptr;
     hipGraphExec_t gexec_ = nullptr;
 };
