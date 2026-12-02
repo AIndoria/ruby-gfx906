@@ -460,7 +460,7 @@ __device__ __forceinline__ float sum128(float v, float * sh) {
 // K clip x thr / max(|x|, thr) or V rms norm, stored f16 into the cache row of position pos0 + t (ring: mod ring)
 __global__ void __launch_bounds__(128) k_kv(const float * __restrict__ kp, const float * __restrict__ vp, const float * __restrict__ wk,
         const float * __restrict__ wv, float * __restrict__ sk, float * __restrict__ sv, int HK, const float * __restrict__ dk,
-        const float * __restrict__ dv, float scale, float thr, float eps, __half * __restrict__ kc, __half * __restrict__ vc, int pos0, int ring, int T,
+        const float * __restrict__ dv, float scale, float thr, float eps, __half * __restrict__ kc, __half * __restrict__ vc, int pos0, int ring, int R, int T,
         const int * __restrict__ dpos) {
     __shared__ float sh[2];
     if (dpos) pos0 = *dpos;
@@ -472,9 +472,9 @@ __global__ void __launch_bounds__(128) k_kv(const float * __restrict__ kp, const
                               dyn ? dyn + (int64_t) t * HK * 4 + hk * 4 : nullptr, scale);
         const float ss = sum128(y * y, sh);
         const int p = pos0 + t;
-        const int64_t row = (int64_t) (ring ? p % ring : p) * C;
-        if (isv) vc[row + c] = __float2half(y * rsqrtf(ss / 128 + eps));
-        else kc[row + c] = __float2half(y * (thr / fmaxf(sqrtf(ss), thr)));
+        const int64_t row = ((int64_t) (c / 128) * R + (ring ? p % ring : p)) * 128 + c % 128;   // head-major
+        if (isv) vc[row] = __float2half(y * rsqrtf(ss / 128 + eps));
+        else kc[row] = __float2half(y * (thr / fmaxf(sqrtf(ss), thr)));
         __syncthreads();   // sh is reused by the next token
     }
 }
@@ -482,7 +482,7 @@ __global__ void __launch_bounds__(128) k_kv(const float * __restrict__ kp, const
 // prefill: k_kv with the tokens in parallel (blockIdx.y), the convs read-only (k_conv_shift afterwards)
 __global__ void __launch_bounds__(128) k_kv_n(const float * __restrict__ kp, const float * __restrict__ vp, const float * __restrict__ wk,
         const float * __restrict__ wv, const float * __restrict__ sk, const float * __restrict__ sv, int HK, const float * __restrict__ dk,
-        const float * __restrict__ dv, float scale, float thr, float eps, __half * __restrict__ kc, __half * __restrict__ vc, int pos0, int ring) {
+        const float * __restrict__ dv, float scale, float thr, float eps, __half * __restrict__ kc, __half * __restrict__ vc, int pos0, int ring, int R) {
     __shared__ float sh[2];
     const bool isv = blockIdx.x >= HK;
     const int hk = isv ? blockIdx.x - HK : blockIdx.x, C = HK * 128, c = hk * 128 + threadIdx.x, t = blockIdx.y;
@@ -490,9 +490,9 @@ __global__ void __launch_bounds__(128) k_kv_n(const float * __restrict__ kp, con
     const float y = conv1r(isv ? vp : kp, t, isv ? wv : wk, isv ? sv : sk, C, c, dyn ? dyn + (int64_t) t * HK * 4 + hk * 4 : nullptr, scale);
     const float ss = sum128(y * y, sh);
     const int p = pos0 + t;
-    const int64_t row = (int64_t) (ring ? p % ring : p) * C;
-    if (isv) vc[row + c] = __float2half(y * rsqrtf(ss / 128 + eps));
-    else kc[row + c] = __float2half(y * (thr / fmaxf(sqrtf(ss), thr)));
+    const int64_t row = ((int64_t) (c / 128) * R + (ring ? p % ring : p)) * 128 + c % 128;   // head-major
+    if (isv) vc[row] = __float2half(y * rsqrtf(ss / 128 + eps));
+    else kc[row] = __float2half(y * (thr / fmaxf(sqrtf(ss), thr)));
 }
 
 // token blockIdx.y at position pos0 + t. blocks < H: q head h (D = 128 threads): x q_clip -> x thr / max(|x|, thr) x tau,
@@ -529,7 +529,7 @@ __global__ void __launch_bounds__(128) k_qr(float * __restrict__ q, const float 
 // decode: k_kv (blocks < 2 HK) and k_qr (the 2 H blocks after them) in one launch; the bodies are theirs (bit-identical)
 __global__ void __launch_bounds__(128) k_kvqr(const float * __restrict__ kp, const float * __restrict__ vp, const float * __restrict__ wk,
         const float * __restrict__ wv, float * __restrict__ sk, float * __restrict__ sv, int HK, const float * __restrict__ dk,
-        const float * __restrict__ dv, float scale, float thr, float eps, __half * __restrict__ kc, __half * __restrict__ vc, int pos0, int ring, int T,
+        const float * __restrict__ dv, float scale, float thr, float eps, __half * __restrict__ kc, __half * __restrict__ vc, int pos0, int ring, int R, int T,
         const int * __restrict__ dpos, float * __restrict__ q, const float * __restrict__ qs, const float * __restrict__ rr,
         const float * __restrict__ rs, int nr, float rthr, const float * __restrict__ taus, const float * __restrict__ bias, int ext,
         float * __restrict__ tbl, int H) {
@@ -545,9 +545,9 @@ __global__ void __launch_bounds__(128) k_kvqr(const float * __restrict__ kp, con
                                   dyn ? dyn + (int64_t) t * HK * 4 + hk * 4 : nullptr, scale);
             const float ss = sum128(y * y, sh);
             const int p = pos0 + t;
-            const int64_t row = (int64_t) (ring ? p % ring : p) * C;
-            if (isv) vc[row + c] = __float2half(y * rsqrtf(ss / 128 + eps));
-            else kc[row + c] = __float2half(y * (thr / fmaxf(sqrtf(ss), thr)));
+            const int64_t row = ((int64_t) (c / 128) * R + (ring ? p % ring : p)) * 128 + c % 128;   // head-major
+            if (isv) vc[row] = __float2half(y * rsqrtf(ss / 128 + eps));
+            else kc[row] = __float2half(y * (thr / fmaxf(sqrtf(ss), thr)));
             __syncthreads();   // sh is reused by the next token
         }
     } else {
@@ -586,7 +586,7 @@ __global__ void __launch_bounds__(128) k_kvqr(const float * __restrict__ kp, con
 // SP false: the unsplit kernel only (SWA layers, prefill), the code of the kernel before the split.
 template <bool SP>
 __global__ void __launch_bounds__(256) k_attn(const float * __restrict__ q, const __half * __restrict__ kc, const __half * __restrict__ vc,
-        int HK, int gqa, int pos0, int nswa, int ring, const float * __restrict__ tbl, int ext, const float * __restrict__ sink,
+        int HK, int gqa, int pos0, int nswa, int ring, int R, const float * __restrict__ tbl, int ext, const float * __restrict__ sink,
         float scale, const float * __restrict__ gate, float * __restrict__ o, const int * __restrict__ dpos, Q8B * __restrict__ oq,
         int smin, float * __restrict__ pbuf, unsigned * __restrict__ cnt) {
     constexpr int D = 128, DL = 32;
@@ -607,7 +607,7 @@ __global__ void __launch_bounds__(256) k_attn(const float * __restrict__ q, cons
     for (int i = 0; i < DL; ++i) { qr[i] = q[h * D + part * DL + i]; acc[i] = 0.0f; }
     float m = -INFINITY, z = 0.0f;
     for (int kp = ks + w * 16 + g; kp <= ke; kp += 64) {
-        const int64_t row = ((int64_t) (ring ? kp % ring : kp) * HK + hk) * D + part * DL;
+        const int64_t row = ((int64_t) hk * R + (ring ? kp % ring : kp)) * D + part * DL;
         const uint4 * kr = (const uint4 *) (kc + row);
         float s = 0.0f;
 #pragma unroll
@@ -826,6 +826,7 @@ Inkling::Inkling(const GGUFFile & f, const InklingConfig & c, const InkOptions &
         Visit & v = vis_[i];
         v.block = order[i]; v.swa = c.is_swa[v.block];
         v.kv_rows = v.swa ? std::min(o.n_ctx, c.n_swa + T_) : o.n_ctx;   // a chunk's keys must not overwrite ones it reads
+        // head-major [n_head_kv][kv_rows][head_dim]: a head's keys contiguous (decode attention streams them)
         v.k.alloc((size_t) v.kv_rows * CK * 2); v.v.alloc((size_t) v.kv_rows * CK * 2);
         v.conv.alloc((size_t) 3 * (2 * CK + 2 * E) * 4);
     }
@@ -864,7 +865,7 @@ Inkling::Inkling(const GGUFFile & f, const InklingConfig & c, const InkOptions &
     // last, so the buffers above keep the addresses they had before the split (UD decode -0.8 % otherwise)
     if (att_sp_ < 1) att_sp_ = 1;
     apart_.alloc((size_t) H * att_sp_ * (c.head_dim + 2) * 4); acnt_.alloc((size_t) H * 4);
-    G9_CK(hipMemset(acnt_.p, 0, (size_t) H * 4));
+    G9_CK(hipMemsetAsync(acnt_.p, 0, (size_t) H * 4, st_));   // on st_: ordered before the first attention launch
     reset();
 }
 
@@ -878,6 +879,8 @@ Inkling::~Inkling() {
 
 void Inkling::reset() {
     for (Visit & v : vis_) G9_CK(hipMemsetAsync(v.conv.p, 0, v.conv.n, st_));
+    pend_ = PendConv{};   // a deferred post conv / expert sum of the old sequence must not run in the new one
+    pmoe_ = PendMoe{};
     n_past_ = 0;
 }
 
@@ -1182,17 +1185,17 @@ void Inkling::layer(int vi, const float * const * msgs) {
     const int ring = vs.swa ? vs.kv_rows : 0;
     if (T > 1) {   // prefill: the tokens in parallel, then the state shifts
         k_kv_n<<<dim3(2 * HK, T), 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
-                                                 dk, dv, cscale, c.qk_clip, c.eps, vs.k.as<__half>(), vs.v.as<__half>(), pos0, ring);
+                                                 dk, dv, cscale, c.qk_clip, c.eps, vs.k.as<__half>(), vs.v.as<__half>(), pos0, ring, vs.kv_rows);
         k_conv_shift<<<nb(CK), 256, 0, st_>>>(kc_.as<float>(), T, sk, CK);
         k_conv_shift<<<nb(CK), 256, 0, st_>>>(vc_.as<float>(), T, sv, CK);
     } else if (fz)
         k_kvqr<<<2 * HK + 2 * H, 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
-            dk, dv, cscale, c.qk_clip, c.eps, vs.k.as<__half>(), vs.v.as<__half>(), pos0, ring, T, dpos_, q, V(p + "attn_q_clip.weight"), rr,
+            dk, dv, cscale, c.qk_clip, c.eps, vs.k.as<__half>(), vs.v.as<__half>(), pos0, ring, vs.kv_rows, T, dpos_, q, V(p + "attn_q_clip.weight"), rr,
             V(p + "attn_rel_clip.weight"), c.rel_length, c.rel_clip, vs.swa ? nullptr : taus_.as<float>(), V(p + "attn_rel_bias.weight"), ext,
             tbl_.as<float>(), H);
     else
         k_kv<<<2 * HK, 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK, dk, dv,
-                                      cscale, c.qk_clip, c.eps, vs.k.as<__half>(), vs.v.as<__half>(), pos0, ring, T, dpos_);
+                                      cscale, c.qk_clip, c.eps, vs.k.as<__half>(), vs.v.as<__half>(), pos0, ring, vs.kv_rows, T, dpos_);
     if (!fz) k_qr<<<dim3(2 * H, T), 128, 0, st_>>>(q, V(p + "attn_q_clip.weight"), c.qk_clip, rr, V(p + "attn_rel_clip.weight"), c.rel_length, c.rel_clip,
                                           vs.swa ? nullptr : taus_.as<float>(), V(p + "attn_rel_bias.weight"), ext, pos0, tbl_.as<float>(), H, dpos_);
     const DevMat & Wo = M(p + "attn_output.weight");
@@ -1200,7 +1203,7 @@ void Inkling::layer(int vi, const float * const * msgs) {
     // SWA layers keep at most n_swa keys: split only when that is above the threshold
     const int nsp = T == 1 && asplit_ && (!vs.swa || c.n_swa > att_smin_) ? att_sp_ : 1;
     auto * katt = nsp > 1 ? k_attn<true> : k_attn<false>;
-    katt<<<dim3(H, T, nsp), 256, 0, st_>>>(q, vs.k.as<__half>(), vs.v.as<__half>(), HK, H / HK, pos0, vs.swa ? c.n_swa : 0, ring,
+    katt<<<dim3(H, T, nsp), 256, 0, st_>>>(q, vs.k.as<__half>(), vs.v.as<__half>(), HK, H / HK, pos0, vs.swa ? c.n_swa : 0, ring, vs.kv_rows,
                                         tbl_.as<float>(), ext, sink_.as<float>(), 1.0f / sqrtf((float) D), gate_.as<float>(), att_.as<float>(), dpos_,
                                         aq ? (Q8B *) q8_.p : nullptr, att_smin_, apart_.as<float>(), (unsigned *) acnt_.p);
     if (aq) mv_q8(Wo, 0, q8_.p, Wo.L.K / QK8, ao_.as<float>(), Wo.L.N, 1, st_);

@@ -35,9 +35,9 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | `G9_PAIR` | 1 | `mv_q8_pair`: two one-column fast matvecs (same type and layout) in one launch. `0`: two launches. | A/B. | stable |
 | `G9_IDS_S` | unset | Waves a block (1..8) of the grouped expert matvecs (MoE decode) instead of the G9_WAVES rule; changes the sums. `G9_IDS_LOG=1` prints their shapes and S. | Exploration. | debug |
 | `G9_IDS_SS` / `G9_IDS_SL` | unset | Waves a block for the grouped expert matvecs with fewer than 9 / at least 9 superblocks a row (override G9_IDS_S for that group). | Exploration. | debug |
-| `G9_IDS_RULE` | 1 | Grouped expert matvecs with fewer than 9 superblocks a row (GSQ IQ gate_up) use 3 waves a block when no G9_IDS_* is set: GSQ decode +2 % and a different sum order (KLD 0.0056 vs 0.0048). `0`: the G9_WAVES rule. | A/B. | stable |
+| `G9_IDS_RULE` | 1 | Grouped expert matvecs (any model) with fewer than 9 superblocks a row (in practice the GSQ IQ gate_up) use 3 waves a block when `G9_IDS_SS` is unset: GSQ decode +2 % and a different sum order (KLD 0.0056 vs 0.0048). `0`: the G9_WAVES rule. | A/B. | stable |
 | `G9_NORM_BS` | `1024` | Block size of the fused add + RMS norm + q8 kernel: 256, 512 or 1024. | Tuning. | debug |
-| `G9_NORM_PF` | 1 | The fused add + RMS norm + q8 kernel (1024 threads) loads its strides before the sum of squares. `0`: the plain loop (same results). | A/B. | stable |
+| `G9_NORM_PF` | 1 | Qwen only: the fused add + RMS norm + q8 kernel loads its strides before the sum of squares. Covers the 1024-thread launch only (the other block sizes keep the plain loop). `0`: the plain loop (same results). | A/B. | stable |
 | `G9_GDN_PF` | 1 | Qwen GDN decode head kernel loads its state rows at kernel start (in flight during the gate and norm steps). `0`: loaded in the update step (same results). | A/B. | stable |
 
 ## Attention and KV cache
@@ -74,16 +74,17 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 
 | Variable | Default | What it does | When to use it | Status |
 |---|---|---|---|---|
-| `G9_INK_CHECK` | unset | On the first token of a sequence, runs each selected expert alone (`mv_q8`, one launch each) next to the grouped launch (`mv_q8_ids`) and prints the max difference of the gate_up and down outputs for every layer and slot. Syncs the host. | Checking the grouped expert kernels on a new file or type (expected: 0). | debug |
-| `G9_INK_UB` | 128 | The most tokens an Inkling forward takes: the prompt chunk in g9-gen and g9-server and the --prefill chunk in g9-kld. 1 = the prompt token by token through the decode path. | Comparing prefill with decode (they give the same logits). | tuning |
+| `G9_INK_CHECK` | unset | On the first token of a sequence, runs each selected expert alone (`mv_q8`, one launch each) next to the grouped launch (`mv_q8_ids`) and prints the max difference of the gate_up and down outputs for every layer and slot. Syncs the host. | Checking the grouped expert kernels on a new file or type. Expected 0 except where `G9_IDS_RULE` changes the wave count (GSQ IQ gate_up): there small float differences from the other sum order (`G9_IDS_RULE=0` for 0). | debug |
+| `G9_INK_UB` | 128 | The most tokens an Inkling forward takes: the prompt chunk in g9-gen and g9-server and the --prefill chunk in g9-kld. 1 = the prompt token by token through the decode path. | Comparing prefill with decode. Close but not identical logits: decode uses other kernels and sum orders (grouped wave rule, split attention, fused depth-mix). | tuning |
 | `G9_INK_MOE_LOOP` | unset | Inkling prefill: the experts one launch each (mv_q8 multi-column) instead of the grouped item launch. | Checking mv_q8_items on a new file or type (the KLD must not change). | debug |
 | `G9_INK_GRAPH` | 1 | Inkling decode (one token) as a captured hipGraph, replayed each token (the input row and position copied into a staging buffer first). `0`: plain launches. `G9_INK_CHECK` turns it off. | A/B. | stable |
 | `G9_INK_MVMULTI` | 1 | Inkling decode: the fp32 matvecs that share an input in one launch (k_mv_f32_multi). `0`: a launch each. | A/B. | stable |
 | `G9_INK_SMALL` | 1 | Inkling decode: k_ctl_out16 (16 outputs a 64-thread block) for the loop controls. `0`: k_ctl_out (same results). | A/B. | stable |
 | `G9_INK_FUSE` | 1 | Inkling decode merged launches: q + gate and k + v matvec pairs, k_kvqr, attention writing the q8_1 input of attn_output. `0`: separate launches (same results). | A/B. | stable |
 | `G9_INK_CONVF` | 1 | Inkling decode: post convs computed inside the next depth-mix dot kernel. `0`: separate k_conv launches (same results). | A/B. | stable |
-| `G9_INK_MOESF` | 1 | Inkling decode: the expert sum computed by the next depth-mix blocks with the post conv (no k_moe_sum launch). `0`: k_moe_sum (same results). | A/B. | stable |
-| `G9_ATT_SPLIT` | 8 | Inkling decode attention: blocks a head once the context passes `G9_ATT_SMIN` keys (default 2048; chosen on the host, a second decode graph); the last block merges. Shorter: the unsplit kernel (same results). UD decode at 12K +7 %. `1`: off. | A/B. | stable |
+| `G9_INK_MOESF` | 1 | Inkling decode: the expert sum computed by the next depth-mix blocks with the post conv (no k_moe_sum launch). Needs `G9_INK_CONVF` on (off with it). `0`: k_moe_sum (same results). | A/B. | stable |
+| `G9_ATT_SPLIT` | 8 | Inkling decode attention: blocks a head once the context passes `G9_ATT_SMIN` keys (default 2048; chosen on the host, a second decode graph); the last block merges. Changes the sums past the threshold (KLD at 16K 0.003335 -> 0.003428); shorter contexts run the unsplit kernel. UD decode at 12K +7 %. `1`: off. | A/B. | stable |
+| `G9_ATT_SMIN` | 2048 | Inkling decode: the key count past which `G9_ATT_SPLIT` splits a head (full-attention layers; SWA layers only when the window is larger). Decode only (one token a forward). | Tuning the split threshold. | tuning |
 
 ## Generation tools (g9-gen, g9-server)
 

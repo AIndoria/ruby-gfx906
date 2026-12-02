@@ -466,7 +466,7 @@ At long context:
 
 | | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
 |---|--:|--:|--:|--:|---|
-| Decode | **81.8** |  |  | 0.00582 | 2026-12-02 · `d6d69f0` |
+| Decode | **83.6** |  |  | 0.00582 | 2026-12-02 · `d6d69f0` |
 | kld | **0.005823** |  |  | 0.00582 | 2026-12-01 · `9eed694` |
 
 At long context:

@@ -47,7 +47,7 @@ private:
         int block = 0;
         bool swa = false;
         int kv_rows = 0;      // ring of n_swa + n_ubatch rows (swa) or n_ctx rows
-        DevBuf k, v;          // f16 [kv_rows][n_head_kv][head_dim]
+        DevBuf k, v;          // f16 [n_head_kv][kv_rows][head_dim] (head-major)
         DevBuf conv;          // fp32 [3 taps][k | v | attn out | ffn out channels]
     };
     void layer(int vi, const float * const * msgs);

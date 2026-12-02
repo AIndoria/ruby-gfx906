@@ -65,6 +65,10 @@ int main(int argc, char ** argv) {
     if (chat) toks = tx.chat_tokens({{"user", prompt}}, true, think, &rendered);
     else { toks = tx.tokenize(prompt, true, true); rendered = prompt; }
     if (show) fprintf(stderr, "--- prompt (%zu tokens) ---\n%s\n---\n", toks.size(), rendered.c_str());
+    if (getenv("G9_DUMP_IDS")) {   // the prompt token ids, comma separated (feeds other engines the same prompt)
+        for (size_t i = 0; i < toks.size(); ++i) fprintf(stderr, "%s%d", i ? "," : "ids: ", (int) toks[i]);
+        fprintf(stderr, "\n");
+    }
 
     GGUFFile f;
     f.open(argv[1]);
