@@ -384,8 +384,10 @@ __device__ __forceinline__ float sum128(float v, float * sh) {
 // K clip x thr / max(|x|, thr) or V rms norm, stored f16 into the cache row of position pos0 + t (ring: mod ring)
 __global__ void __launch_bounds__(128) k_kv(const float * __restrict__ kp, const float * __restrict__ vp, const float * __restrict__ wk,
         const float * __restrict__ wv, float * __restrict__ sk, float * __restrict__ sv, int HK, const float * __restrict__ dk,
-        const float * __restrict__ dv, float scale, float thr, float eps, __half * __restrict__ kc, __half * __restrict__ vc, int pos0, int ring, int T) {
+        const float * __restrict__ dv, float scale, float thr, float eps, __half * __restrict__ kc, __half * __restrict__ vc, int pos0, int ring, int T,
+        const int * __restrict__ dpos) {
     __shared__ float sh[2];
+    if (dpos) pos0 = *dpos;
     const bool isv = blockIdx.x >= HK;
     const int hk = isv ? blockIdx.x - HK : blockIdx.x, C = HK * 128, c = hk * 128 + threadIdx.x;
     const float * dyn = isv ? dv : dk;
@@ -422,8 +424,9 @@ __global__ void __launch_bounds__(128) k_kv_n(const float * __restrict__ kp, con
 // sum_r bias[d][r] r_r, d < min(ext, pos + 1). tau = taus[pos] (taus null: 1).
 __global__ void __launch_bounds__(128) k_qr(float * __restrict__ q, const float * __restrict__ qs, float thr, const float * __restrict__ rr,
         const float * __restrict__ rs, int nr, float rthr, const float * __restrict__ taus, const float * __restrict__ bias, int ext, int pos0,
-        float * __restrict__ tbl, int H) {
+        float * __restrict__ tbl, int H, const int * __restrict__ dpos) {
     __shared__ float sh[2], rv[64];
+    if (dpos) pos0 = *dpos;
     const int t = threadIdx.x, tok = blockIdx.y, pos = pos0 + tok;
     const float tau = taus ? taus[pos] : 1.0f;
     if (blockIdx.x < H) {
@@ -453,9 +456,10 @@ __global__ void __launch_bounds__(128) k_qr(float * __restrict__ q, const float 
 // groups, then waves, merge at the end. o = attention * sigmoid(gate).
 __global__ void __launch_bounds__(256) k_attn(const float * __restrict__ q, const __half * __restrict__ kc, const __half * __restrict__ vc,
         int HK, int gqa, int pos0, int nswa, int ring, const float * __restrict__ tbl, int ext, const float * __restrict__ sink,
-        float scale, const float * __restrict__ gate, float * __restrict__ o) {
+        float scale, const float * __restrict__ gate, float * __restrict__ o, const int * __restrict__ dpos) {
     constexpr int D = 128, DL = 32;
     __shared__ float sm[4], sl[4], sa[4][D];
+    if (dpos) pos0 = *dpos;
     const int h = blockIdx.x, H = gridDim.x, tok = blockIdx.y, hk = h / gqa, w = threadIdx.x >> 6, l = threadIdx.x & 63, g = l >> 2, part = l & 3;
     const int pos = pos0 + tok, kp0 = nswa ? max(0, pos - nswa + 1) : 0;
     q += (int64_t) tok * H * D; gate += (int64_t) tok * H * D; o += (int64_t) tok * H * D;
@@ -666,11 +670,16 @@ Inkling::Inkling(const GGUFFile & f, const InklingConfig & c, const InkOptions &
     for (int p = 0; p < o.n_ctx; ++p) tau[p] = 1.0f + c.log_scale_alpha * logf(fmaxf(1.0f, (float) (p + 1) / (float) c.log_scale_floor));
     taus_.alloc((size_t) o.n_ctx * 4);
     G9_CK(hipMemcpy(taus_.p, tau.data(), (size_t) o.n_ctx * 4, hipMemcpyHostToDevice));
-    hrow_.resize((size_t) T * E);
+    hrow_.resize((size_t) T * E + 16);
+    stg_.alloc((size_t) (E + 16) * 4);
     reset();
 }
 
-Inkling::~Inkling() { if (st_) (void) hipStreamDestroy(st_); }
+Inkling::~Inkling() {
+    if (gexec_) (void) hipGraphExecDestroy(gexec_);
+    if (graph_) (void) hipGraphDestroy(graph_);
+    if (st_) (void) hipStreamDestroy(st_);
+}
 
 void Inkling::reset() {
     for (Visit & v : vis_) G9_CK(hipMemsetAsync(v.conv.p, 0, v.conv.n, st_));
@@ -942,11 +951,11 @@ void Inkling::layer(int vi, const float * const * msgs) {
         k_conv_shift<<<nb(CK), 256, 0, st_>>>(vc_.as<float>(), T, sv, CK);
     } else
         k_kv<<<2 * HK, 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK, dk, dv,
-                                      cscale, c.qk_clip, c.eps, vs.k.as<__half>(), vs.v.as<__half>(), pos0, ring, T);
+                                      cscale, c.qk_clip, c.eps, vs.k.as<__half>(), vs.v.as<__half>(), pos0, ring, T, dpos_);
     k_qr<<<dim3(2 * H, T), 128, 0, st_>>>(q, V(p + "attn_q_clip.weight"), c.qk_clip, rr, V(p + "attn_rel_clip.weight"), c.rel_length, c.rel_clip,
-                                          vs.swa ? nullptr : taus_.as<float>(), V(p + "attn_rel_bias.weight"), ext, pos0, tbl_.as<float>(), H);
+                                          vs.swa ? nullptr : taus_.as<float>(), V(p + "attn_rel_bias.weight"), ext, pos0, tbl_.as<float>(), H, dpos_);
     k_attn<<<dim3(H, T), 256, 0, st_>>>(q, vs.k.as<__half>(), vs.v.as<__half>(), HK, H / HK, pos0, vs.swa ? c.n_swa : 0, ring,
-                                        tbl_.as<float>(), ext, sink_.as<float>(), 1.0f / sqrtf((float) D), gate_.as<float>(), att_.as<float>());
+                                        tbl_.as<float>(), ext, sink_.as<float>(), 1.0f / sqrtf((float) D), gate_.as<float>(), att_.as<float>(), dpos_);
     mvx(M(p + "attn_output.weight"), att_.as<float>(), ao_.as<float>());
     // post conv + residual: a block's first layer restarts the stream (its input joins the blocks)
     const bool restart = b % c.attn_res_block == 0;
@@ -978,12 +987,37 @@ const float * Inkling::forward(const int * toks, int nt, bool all) {
     const int E = c.n_embd;
     if (nt < 1 || nt > T_) throw std::runtime_error("inkling: forward of 1 .. n_ubatch tokens");
     if (n_past_ + nt > o_.n_ctx) throw std::runtime_error("inkling: context full");
-    nt_ = nt; all_ = all;
     for (int t = 0; t < nt; ++t) embed_row(f_, *emb_, toks[t], hrow_.data() + (size_t) t * E);
-    G9_CK(hipMemcpyAsync(inp_.p, hrow_.data(), (size_t) nt * E * 4, hipMemcpyHostToDevice, st_));
+    // decode: one graph launch (captured on the first decode). G9_INK_GRAPH=0: the kernels one by one (A/B)
+    static const bool use_graph = (!getenv("G9_INK_GRAPH") || atoi(getenv("G9_INK_GRAPH")) != 0) && !getenv("G9_INK_CHECK");
+    if (nt == 1 && !all && use_graph) {
+        std::memcpy(hrow_.data() + E, &n_past_, sizeof(int));
+        G9_CK(hipMemcpyAsync(stg_.p, hrow_.data(), (size_t) (E + 1) * 4, hipMemcpyHostToDevice, st_));
+        if (!gexec_) {
+            dpos_ = (const int *) (stg_.as<float>() + E);
+            G9_CK(hipStreamBeginCapture(st_, hipStreamCaptureModeRelaxed));
+            run(stg_.as<float>(), 1, false);
+            G9_CK(hipStreamEndCapture(st_, &graph_));
+            dpos_ = nullptr;
+            G9_CK(hipGraphInstantiate(&gexec_, graph_, nullptr, nullptr, 0));
+        }
+        G9_CK(hipGraphLaunch(gexec_, st_));
+    } else {
+        G9_CK(hipMemcpyAsync(inp_.p, hrow_.data(), (size_t) nt * E * 4, hipMemcpyHostToDevice, st_));
+        run(inp_.as<float>(), nt, all);
+    }
+    n_past_ += nt;
+    nt_ = all ? nt : 1;
+    return logit_.as<float>();
+}
+
+void Inkling::run(const float * in, int nt, bool all) {
+    const InklingConfig & c = c_;
+    const int E = c.n_embd;
+    nt_ = nt; all_ = all;
     pool_n_ = 0;
     float * h0 = pool_new();
-    k_rms<<<nt, 256, 0, st_>>>(inp_.as<float>(), V("token_embd_norm.weight"), h0, E, c.eps);
+    k_rms<<<nt, 256, 0, st_>>>(in, V("token_embd_norm.weight"), h0, E, c.eps);
     curp_ = h0;
     std::vector<const float *> & blocks = blocks_;
     blocks.clear();
@@ -1020,9 +1054,6 @@ const float * Inkling::forward(const int * toks, int nt, bool all) {
     rms_q8(1, xs, ow, inp_.as<float>(), q8n_.p);
     mvq(M("output.weight"), inp_.as<float>(), q8n_.p, logit_.as<float>());
     k_softcap<<<nb((int64_t) nt_ * c.n_vocab), 256, 0, st_>>>(logit_.as<float>(), (int64_t) nt_ * c.n_vocab, c.softcap);
-    n_past_ += nt;
-    nt_ = all ? nt : 1;
-    return logit_.as<float>();
 }
 
 void Inkling::logits_to_host(float * out) const {

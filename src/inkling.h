@@ -49,7 +49,8 @@ private:
         DevBuf k, v;          // f16 [kv_rows][n_head_kv][head_dim]
         DevBuf conv;          // fp32 [3 taps][k | v | attn out | ffn out channels]
     };
-    void layer(int vi, const float * const * msgs);        // curp_ <- visit vi on curp_ (msgs: 4 messages or null)
+    void layer(int vi, const float * const * msgs);
+    void run(const float * in, int nt, bool all);           // the forward pass on the embedded rows in (device), n_past_ unchanged        // curp_ <- visit vi on curp_ (msgs: 4 messages or null)
     float * pool_new();                                    // fresh [T][n_embd] rows for this chunk (stream / block states)
     void attn_res(const std::vector<const float *> & states, const float * q, int nq, float * out);   // out [nq][T][n]
     void control(int nc, const float * const * x, const float * const * msg, const std::string * pre, float * const * out);   // nc <= 4 at once
@@ -84,6 +85,12 @@ private:
     const float * curp_ = nullptr;   // the stream (pool rows)
     std::vector<const float *> blocks_;   // this chunk's block states (pool rows), for the depth mixing
     std::vector<float> hrow_;
+    // decode as one graph: the embedded row and the position (int bits after it) go to stg_ before each replay;
+    // k_kv / k_qr / k_attn read the position from dpos_ while it is set (capture), else take n_past_ as an argument
+    DevBuf stg_;
+    const int * dpos_ = nullptr;
+    hipGraph_t graph_ = nullptr;
+    hipGraphExec_t gexec_ = nullptr;
 };
 
 } // namespace g9
