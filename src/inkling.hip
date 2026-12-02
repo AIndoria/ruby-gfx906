@@ -506,13 +506,64 @@ __global__ void __launch_bounds__(128) k_qr(float * __restrict__ q, const float 
     }
 }
 
+// decode: k_kv (blocks < 2 HK) and k_qr (the 2 H blocks after them) in one launch; the bodies are theirs (bit-identical)
+__global__ void __launch_bounds__(128) k_kvqr(const float * __restrict__ kp, const float * __restrict__ vp, const float * __restrict__ wk,
+        const float * __restrict__ wv, float * __restrict__ sk, float * __restrict__ sv, int HK, const float * __restrict__ dk,
+        const float * __restrict__ dv, float scale, float thr, float eps, __half * __restrict__ kc, __half * __restrict__ vc, int pos0, int ring, int T,
+        const int * __restrict__ dpos, float * __restrict__ q, const float * __restrict__ qs, const float * __restrict__ rr,
+        const float * __restrict__ rs, int nr, float rthr, const float * __restrict__ taus, const float * __restrict__ bias, int ext,
+        float * __restrict__ tbl, int H) {
+    if (dpos) pos0 = *dpos;
+    if ((int) blockIdx.x < 2 * HK) {
+        const int bx = blockIdx.x;
+        __shared__ float sh[2];
+        const bool isv = bx >= HK;
+        const int hk = isv ? bx - HK : bx, C = HK * 128, c = hk * 128 + threadIdx.x;
+        const float * dyn = isv ? dv : dk;
+        for (int t = 0; t < T; ++t) {
+            const float y = conv1((isv ? vp : kp) + (int64_t) t * C, isv ? wv : wk, isv ? sv : sk, C, c,
+                                  dyn ? dyn + (int64_t) t * HK * 4 + hk * 4 : nullptr, scale);
+            const float ss = sum128(y * y, sh);
+            const int p = pos0 + t;
+            const int64_t row = (int64_t) (ring ? p % ring : p) * C;
+            if (isv) vc[row + c] = __float2half(y * rsqrtf(ss / 128 + eps));
+            else kc[row + c] = __float2half(y * (thr / fmaxf(sqrtf(ss), thr)));
+            __syncthreads();   // sh is reused by the next token
+        }
+    } else {
+        const int bx = blockIdx.x - 2 * HK;
+        __shared__ float sh[2], rv[64];
+        const int t = threadIdx.x, tok = blockIdx.y, pos = pos0 + tok;
+        const float tau = taus ? taus[pos] : 1.0f;
+        if (bx < H) {
+            const int64_t i = (int64_t) tok * H * 128 + bx * 128 + t;
+            const float v = q[i] * qs[bx * 128 + t];
+            const float ss = sum128(v * v, sh);
+            q[i] = v * (thr / fmaxf(sqrtf(ss), thr) * tau);
+            return;
+        }
+        const int h = bx - H;
+        const float v = t < nr ? rr[(int64_t) tok * H * nr + h * nr + t] * rs[h * nr + t] : 0.0f;
+        const float ss = sum128(v * v, sh);
+        if (t < nr) rv[t] = v * (rthr / fmaxf(sqrtf(ss), rthr) * tau);
+        __syncthreads();
+        const int nd = min(ext, pos + 1);
+        float * tb = tbl + ((int64_t) tok * H + h) * ext;
+        for (int d = t; d < nd; d += 128) {
+            float a = 0.0f;
+            for (int r = 0; r < nr; ++r) a += bias[(int64_t) d * nr + r] * rv[r];
+            tb[d] = a;
+        }
+    }
+}
+
 // attention, a block a (q head, token at pos0 + blockIdx.y), D = 128: 4 waves, a wave 16 keys at a time, 4 lanes a key
 // (32 dims each); logits q.k scale + tbl[t][h][dist] (dist < ext), keys kp0 .. pos (kp0 = pos - nswa + 1 for SWA, row
 // kp % ring, ring 0: kp), a sink logit sink[t][h] (value zero). Each 4-lane group keeps its own online softmax;
 // groups, then waves, merge at the end. o = attention * sigmoid(gate).
 __global__ void __launch_bounds__(256) k_attn(const float * __restrict__ q, const __half * __restrict__ kc, const __half * __restrict__ vc,
         int HK, int gqa, int pos0, int nswa, int ring, const float * __restrict__ tbl, int ext, const float * __restrict__ sink,
-        float scale, const float * __restrict__ gate, float * __restrict__ o, const int * __restrict__ dpos) {
+        float scale, const float * __restrict__ gate, float * __restrict__ o, const int * __restrict__ dpos, Q8B * __restrict__ oq) {
     constexpr int D = 128, DL = 32;
     __shared__ float sm[4], sl[4], sa[4][D];
     if (dpos) pos0 = *dpos;
@@ -585,7 +636,9 @@ __global__ void __launch_bounds__(256) k_attn(const float * __restrict__ q, cons
             const float c = expf(sm[i] - Mx);
             Z += sl[i] * c; b += sa[i][d] * c;
         }
-        o[h * D + d] = b / Z * (1.0f / (1.0f + expf(-gate[h * D + d])));   // the output gate, sigmoid
+        const float val = b / Z * (1.0f / (1.0f + expf(-gate[h * D + d])));   // the output gate, sigmoid
+        o[h * D + d] = val;
+        if (oq) q8_store(val, oq + (int64_t) tok * (H * D / 32), h * D + d);
     }
 }
 
@@ -966,10 +1019,15 @@ void Inkling::layer(int vi, const float * const * msgs) {
     // projections ([T] rows)
     float * q = q_.as<float>(), * rr = rr_.as<float>();
     if (c.rel_length > 64 || D != 128) throw std::runtime_error("inkling: k_qr / k_kv sizes");
-    mvq(M(p + "attn_q.weight"), xq, qq, q);
-    mvq(M(p + "attn_gate.weight"), xq, qq, gate_.as<float>());
-    mvq(M(p + "attn_k.weight"), xk, qk, kc_.as<float>());
-    mvq(M(p + "attn_v.weight"), xv, qv, vc_.as<float>());
+    const bool fz = fuse_ && T == 1;
+    if (!(fz && mv_q8_pair(M(p + "attn_q.weight"), qq, q, M(p + "attn_gate.weight"), qq, gate_.as<float>(), st_))) {
+        mvq(M(p + "attn_q.weight"), xq, qq, q);
+        mvq(M(p + "attn_gate.weight"), xq, qq, gate_.as<float>());
+    }
+    if (!(fz && mv_q8_pair(M(p + "attn_k.weight"), qk, kc_.as<float>(), M(p + "attn_v.weight"), qv, vc_.as<float>(), st_))) {
+        mvq(M(p + "attn_k.weight"), xk, qk, kc_.as<float>());
+        mvq(M(p + "attn_v.weight"), xv, qv, vc_.as<float>());
+    }
     const float * dk = vs.swa ? nullptr : dk_.as<float>(), * dv = vs.swa ? nullptr : dv_.as<float>();
     static const bool fp32_multi = !getenv("G9_INK_MVMULTI") || atoi(getenv("G9_INK_MVMULTI")) != 0;   // 0: a launch each (A/B)
     if (T == 1 && E >= 1024 && fp32_multi) {   // the small fp32 projections in one launch
@@ -1006,14 +1064,23 @@ void Inkling::layer(int vi, const float * const * msgs) {
                                                  dk, dv, cscale, c.qk_clip, c.eps, vs.k.as<__half>(), vs.v.as<__half>(), pos0, ring);
         k_conv_shift<<<nb(CK), 256, 0, st_>>>(kc_.as<float>(), T, sk, CK);
         k_conv_shift<<<nb(CK), 256, 0, st_>>>(vc_.as<float>(), T, sv, CK);
-    } else
+    } else if (fz)
+        k_kvqr<<<2 * HK + 2 * H, 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
+            dk, dv, cscale, c.qk_clip, c.eps, vs.k.as<__half>(), vs.v.as<__half>(), pos0, ring, T, dpos_, q, V(p + "attn_q_clip.weight"), rr,
+            V(p + "attn_rel_clip.weight"), c.rel_length, c.rel_clip, vs.swa ? nullptr : taus_.as<float>(), V(p + "attn_rel_bias.weight"), ext,
+            tbl_.as<float>(), H);
+    else
         k_kv<<<2 * HK, 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK, dk, dv,
                                       cscale, c.qk_clip, c.eps, vs.k.as<__half>(), vs.v.as<__half>(), pos0, ring, T, dpos_);
-    k_qr<<<dim3(2 * H, T), 128, 0, st_>>>(q, V(p + "attn_q_clip.weight"), c.qk_clip, rr, V(p + "attn_rel_clip.weight"), c.rel_length, c.rel_clip,
+    if (!fz) k_qr<<<dim3(2 * H, T), 128, 0, st_>>>(q, V(p + "attn_q_clip.weight"), c.qk_clip, rr, V(p + "attn_rel_clip.weight"), c.rel_length, c.rel_clip,
                                           vs.swa ? nullptr : taus_.as<float>(), V(p + "attn_rel_bias.weight"), ext, pos0, tbl_.as<float>(), H, dpos_);
+    const DevMat & Wo = M(p + "attn_output.weight");
+    const bool aq = fz && Wo.quant();   // k_attn writes the q8_1 input of attn_output too
     k_attn<<<dim3(H, T), 256, 0, st_>>>(q, vs.k.as<__half>(), vs.v.as<__half>(), HK, H / HK, pos0, vs.swa ? c.n_swa : 0, ring,
-                                        tbl_.as<float>(), ext, sink_.as<float>(), 1.0f / sqrtf((float) D), gate_.as<float>(), att_.as<float>(), dpos_);
-    mvx(M(p + "attn_output.weight"), att_.as<float>(), ao_.as<float>());
+                                        tbl_.as<float>(), ext, sink_.as<float>(), 1.0f / sqrtf((float) D), gate_.as<float>(), att_.as<float>(), dpos_,
+                                        aq ? (Q8B *) q8_.p : nullptr);
+    if (aq) mv_q8(Wo, 0, q8_.p, Wo.L.K / QK8, ao_.as<float>(), Wo.L.N, 1, st_);
+    else mvx(Wo, att_.as<float>(), ao_.as<float>());
     // post conv + residual: a block's first layer restarts the stream (its input joins the blocks)
     const bool restart = b % c.attn_res_block == 0;
     if (restart) blocks.push_back(inp);

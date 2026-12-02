@@ -92,6 +92,9 @@ private:
     const int * dpos_ = nullptr;
     // decode's k_ctl_out as k_ctl_out16 (bit-identical); G9_INK_SMALL=0: k_ctl_out (A/B)
     bool small_ = !getenv("G9_INK_SMALL") || atoi(getenv("G9_INK_SMALL")) != 0;
+    // decode launches merged: q + gate and k + v pairs (mv_q8_pair), k_kv + k_qr (k_kvqr), the attn_output q8_1 written
+    // by k_attn. G9_INK_FUSE=0: separate launches (A/B). All bit-identical.
+    bool fuse_ = !getenv("G9_INK_FUSE") || atoi(getenv("G9_INK_FUSE")) != 0;
     hipGraph_t graph_ = nullptr;
     hipGraphExec_t gexec_ = nullptr;
 };
