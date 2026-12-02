@@ -101,7 +101,8 @@ private:
     DevBuf apart_, acnt_;
     int att_sp_ = getenv("G9_ATT_SPLIT") ? atoi(getenv("G9_ATT_SPLIT")) : 8;
     int att_smin_ = getenv("G9_ATT_SMIN") ? atoi(getenv("G9_ATT_SMIN")) : 2048;
-    bool asplit_ = false;   // this decode step splits (chosen on the host from n_past_: short contexts run the unsplit kernel)
+    bool asplit_ = false;
+    bool dsl_ = false;   // this decode step runs k_attn_dec   // this decode step splits (chosen on the host from n_past_: short contexts run the unsplit kernel)
     // KV cache: 0 f16; q8_0 (InkOptions::kv_q8 / G9_INK_KV=q8_0): 1 (q.k in f32 on the int8 K, the default), or 2 with
     // G9_INK_KV_DOT=int8 (q quantized too, sdot4). k_attn's KQ.
     int kvq_ = 0;
@@ -132,8 +133,9 @@ private:
     void moe_sum(const PendMoe & m);
     bool convf_ = !getenv("G9_INK_CONVF") || atoi(getenv("G9_INK_CONVF")) != 0;
     // [0]: unsplit attention, [1]: split (decode past G9_ATT_SMIN keys), each captured when first needed
-    hipGraph_t graph_[2] = {nullptr, nullptr};
-    hipGraphExec_t gexec_[2] = {nullptr, nullptr};
+    static constexpr int NGRAPH = 3;   // 0 / 1: k_attn unsplit / split; 2: k_attn_dec
+    hipGraph_t graph_[NGRAPH] = {};
+    hipGraphExec_t gexec_[NGRAPH] = {};
 };
 
 } // namespace g9

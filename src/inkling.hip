@@ -1045,6 +1045,202 @@ __global__ void __launch_bounds__(256) k_attn_pf(const float * __restrict__ q, c
     }
 }
 
+// k_attn_dec's split count of a key count: 1, 2, 4, 8, 15 (8 kv heads x 15 = 120 blocks = 2 a CU, one round).
+// attnlab, Inkling UD shapes (us, k_attn in brackets): 40 keys NS 1 8.8 (9.8); window 1024 NS 8 19.7 (37.9); full
+// 6225 NS 15 54.9 (84.0 split 8); full 12449 NS 15 89.8 (144.3 split 8).
+__host__ __device__ inline int dec_ns(int nk) { return nk <= 128 ? 1 : nk <= 256 ? 2 : nk <= 512 ? 4 : nk <= 1536 ? 8 : 15; }
+
+// decode attention (one token, f16 cache, 3 q heads a kv head, D 128), latency-bound: a block a (kv head blockIdx.x,
+// key split blockIdx.y of NS); the split in chunks of CK = 64 keys, each thread (key slot g = tid / 16, 8 dims part =
+// tid % 16) issuing all its K and V rows of the chunk (keys g + 16 i: 8 loads) and its rel-table entries at once, so a
+// chunk costs one memory round trip (k_attn: one a 64-key step of each wave, ~2 us each on the MI50). Scores (q.k by
+// fdot2, q rounded to f16) to LDS, waves 0..2 a head's max / exp / sum, p . V from the registers, the key slots summed
+// (shuffles, LDS). NS 1: the sink and the gate in the block. Else the split's (max, sum, acc) to pb, and the last block
+// of the kv head (counter cnt[hk], reset by it) merges the NS splits with the sink (plain loads after the fence: volatile
+// ones wait one by one), o = attention * sigmoid(gate) (+ q8_1). Keys kp0 .. pos as k_attn; any NS is correct for any
+// pos (empty splits: max -inf), NS only sets the speed. NS = dec_ns(keys) <= gridDim.y, on the device (the decode
+// graph keeps one grid): the blocks past it return at once.
+template <int CK>
+__global__ void __launch_bounds__(256) k_attn_dec(const float * __restrict__ q, const __half * __restrict__ kc, const __half * __restrict__ vc,
+        int pos, int nswa, int ring, int R, const float * __restrict__ tbl, int ext, float scale, const float * __restrict__ sink,
+        const float * __restrict__ gate, float * __restrict__ o, Q8B * __restrict__ oq, float * __restrict__ pb,
+        unsigned * __restrict__ cnt, const int * __restrict__ dpos) {
+    constexpr int G = 3, D = 128, NI = CK / 16;
+    __shared__ float sc[G][CK];
+    __shared__ float rm[G], rz[G], rc[G];
+    __shared__ float sa[4][G][D];
+    __shared__ float sw[G][64];
+    __shared__ int slast;
+    if (dpos) pos = *dpos;
+    const int hk = blockIdx.x, sp = blockIdx.y, tid = threadIdx.x, w = tid >> 6, l = tid & 63;
+    const int kp0 = nswa ? max(0, pos - nswa + 1) : 0, nk = pos - kp0 + 1;
+    const int NS = min((int) gridDim.y, dec_ns(nk)), ch = (nk + NS - 1) / NS;
+    if (sp >= NS) return;
+    const int ks = kp0 + sp * ch, ke = min(pos, ks + ch - 1);
+    const int g = tid >> 4, part = tid & 15;
+    float gt[2], sk[2];   // the gate and sink of this thread's outputs j = tid, tid + 256 (j < G D), loaded up front
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const int j = min(tid + 256 * r, G * D - 1), h = hk * G + j / D;
+        gt[r] = gate[h * D + j % D]; sk[r] = sink[h];
+    }
+    h2t qh[G][4];
+#pragma unroll
+    for (int gg = 0; gg < G; ++gg) {
+        const float4 * qp = (const float4 *) (q + (hk * G + gg) * D + part * 8);
+        const float4 a = qp[0], b = qp[1];
+        qh[gg][0] = h2t{(_Float16) a.x, (_Float16) a.y}; qh[gg][1] = h2t{(_Float16) a.z, (_Float16) a.w};
+        qh[gg][2] = h2t{(_Float16) b.x, (_Float16) b.y}; qh[gg][3] = h2t{(_Float16) b.z, (_Float16) b.w};
+    }
+    float M = -INFINITY, Z = 0.0f;   // wave gg < G: head gg's running max / sum (all lanes)
+    float ac[G][8];
+#pragma unroll
+    for (int gg = 0; gg < G; ++gg)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) ac[gg][j] = 0.0f;
+    const __half * kb = kc + (int64_t) hk * R * D + part * 8, * vb = vc + (int64_t) hk * R * D + part * 8;
+    const float * tb = tbl + (int64_t) (hk * G + min(part, G - 1)) * ext;
+    for (int c0 = ks; c0 <= ke; c0 += CK) {
+        const int cn = min(CK, ke - c0 + 1);
+        uint4 kr[NI], vr[NI];
+        float tv[NI];
+#pragma unroll
+        for (int i = 0; i < NI; ++i) {
+            const int k = g + 16 * i, kp = c0 + min(k, cn - 1), row = ring ? kp % ring : kp, dist = pos - kp;
+            kr[i] = *(const uint4 *) (kb + (int64_t) row * D);
+            vr[i] = *(const uint4 *) (vb + (int64_t) row * D);
+            tv[i] = dist < ext ? tb[dist] : 0.0f;
+        }
+#pragma unroll
+        for (int i = 0; i < NI; ++i) {
+            const h2t * hh = (const h2t *) &kr[i];
+            float s[G];
+#pragma unroll
+            for (int gg = 0; gg < G; ++gg) {
+                float t = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) t = __builtin_amdgcn_fdot2(qh[gg][j], hh[j], t, false);
+#pragma unroll
+                for (int o2 = 1; o2 < 16; o2 <<= 1) t += __shfl_xor(t, o2, 64);
+                s[gg] = t;
+            }
+            const int k = g + 16 * i;
+            if (part < G && k < cn) sc[part][k] = (part == 0 ? s[0] : part == 1 ? s[1] : s[2]) * scale + tv[i];
+        }
+        __syncthreads();
+        if (w < G) {
+            const float a = l < cn ? sc[w][l] : -INFINITY, b = CK > 64 && l + 64 < cn ? sc[w][l + 64 & (CK - 1)] : -INFINITY;
+            float mx = fmaxf(a, b);
+#pragma unroll
+            for (int o2 = 1; o2 < 64; o2 <<= 1) mx = fmaxf(mx, __shfl_xor(mx, o2, 64));
+            const float mn = fmaxf(M, mx), cf = M == -INFINITY ? 0.0f : expf(M - mn);
+            const float pa = l < cn ? expf(a - mn) : 0.0f, pq = CK > 64 && l + 64 < cn ? expf(b - mn) : 0.0f;
+            if (l < cn) sc[w][l] = pa;
+            if (CK > 64 && l + 64 < cn) sc[w][l + 64 & (CK - 1)] = pq;
+            float zs = pa + pq;
+#pragma unroll
+            for (int o2 = 1; o2 < 64; o2 <<= 1) zs += __shfl_xor(zs, o2, 64);
+            Z = Z * cf + zs; M = mn;
+            if (l == 0) { rc[w] = cf; rm[w] = M; rz[w] = Z; }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int gg = 0; gg < G; ++gg) {
+            const float cf = rc[gg];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) ac[gg][j] *= cf;
+        }
+#pragma unroll
+        for (int i = 0; i < NI; ++i) {
+            const int k = g + 16 * i;
+            if (k >= cn) continue;
+            const __half2 * hh = (const __half2 *) &vr[i];
+            float2 f[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) f[j] = __half22float2(hh[j]);
+#pragma unroll
+            for (int gg = 0; gg < G; ++gg) {
+                const float p = sc[gg][k];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) { ac[gg][2 * j] += p * f[j].x; ac[gg][2 * j + 1] += p * f[j].y; }
+            }
+        }
+        __syncthreads();
+    }
+    // the 16 key slots: 4 in the wave (lanes part, part + 16, + 32, + 48), then the 4 waves
+#pragma unroll
+    for (int gg = 0; gg < G; ++gg)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float v = ac[gg][j];
+            v += __shfl_xor(v, 16, 64);
+            v += __shfl_xor(v, 32, 64);
+            ac[gg][j] = v;
+        }
+    if (l < 16) {
+#pragma unroll
+        for (int gg = 0; gg < G; ++gg)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) sa[w][gg][part * 8 + j] = ac[gg][j];
+    }
+    __syncthreads();
+    if (NS == 1) {   // no split: the sink and the gate here
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int j = tid + 256 * r;
+            if (j >= G * D) break;
+            const int gg = j / D, d = j % D, h = hk * G + gg;
+            const float Mx = fmaxf(rm[gg], sk[r]), c = expf(rm[gg] - Mx), zz = rz[gg] * c + expf(sk[r] - Mx);
+            const float b = ((sa[0][gg][d] + sa[1][gg][d]) + (sa[2][gg][d] + sa[3][gg][d])) * (c / zz);
+            const float val = b * (1.0f / (1.0f + expf(-gt[r])));
+            o[h * D + d] = val;
+            if (oq) q8_store(val, oq, h * D + d);
+        }
+        return;
+    }
+    for (int j = tid; j < G * D; j += 256) {
+        const int gg = j / D, d = j % D;
+        float * pp = pb + ((int64_t) (hk * G + gg) * NS + sp) * (D + 2);
+        pp[2 + d] = (sa[0][gg][d] + sa[1][gg][d]) + (sa[2][gg][d] + sa[3][gg][d]);
+        if (d == 0) { pp[0] = ks <= ke ? rm[gg] : -INFINITY; pp[1] = ks <= ke ? rz[gg] : 0.0f; }
+    }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) slast = atomicAdd(cnt + hk, 1u) == (unsigned) (NS - 1);
+    __syncthreads();
+    if (!slast) return;
+    __threadfence();
+    if (w < G) {
+        const int i = l, h = hk * G + w;
+        const float * vp = pb + (int64_t) h * NS * (D + 2);
+        const float Mi = i < NS ? vp[i * (D + 2)] : -INFINITY, Zi = i < NS ? vp[i * (D + 2) + 1] : 0.0f, skh = sink[h];
+        float Mx = fmaxf(Mi, skh);
+#pragma unroll
+        for (int o2 = 1; o2 < 64; o2 <<= 1) Mx = fmaxf(Mx, __shfl_xor(Mx, o2, 64));
+        const float c = Mi == -INFINITY ? 0.0f : expf(Mi - Mx);
+        float zz = Zi * c;
+#pragma unroll
+        for (int o2 = 1; o2 < 64; o2 <<= 1) zz += __shfl_xor(zz, o2, 64);
+        zz += expf(skh - Mx);
+        sw[w][i] = c / zz;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const int j = tid + 256 * r;
+        if (j >= G * D) break;
+        const int gg = j / D, d = j % D, h = hk * G + gg;
+        const float * vp = pb + (int64_t) h * NS * (D + 2) + 2 + d;
+        float b = 0.0f;
+#pragma unroll 8
+        for (int i = 0; i < NS; ++i) b += vp[i * (D + 2)] * sw[gg][i];
+        const float val = b * (1.0f / (1.0f + expf(-gt[r])));
+        o[h * D + d] = val;
+        if (oq) q8_store(val, oq, h * D + d);
+    }
+    if (tid == 0) cnt[hk] = 0;
+}
+
 // k_attn for the cache type (kvq_: 0 f16, 1 / 2 q8_0)
 template <bool SP>
 static decltype(&k_attn<SP, 0>) attn_kernel(int kq) { return kq == 2 ? k_attn<SP, 2> : kq == 1 ? k_attn<SP, 1> : k_attn<SP, 0>; }
@@ -1258,13 +1454,13 @@ Inkling::Inkling(const GGUFFile & f, const InklingConfig & c, const InkOptions &
     stg_.alloc((size_t) (E + 16) * 4);
     // last, so the buffers above keep the addresses they had before the split (UD decode -0.8 % otherwise)
     if (att_sp_ < 1) att_sp_ = 1;
-    apart_.alloc((size_t) H * att_sp_ * (c.head_dim + 2) * 4); acnt_.alloc((size_t) H * 4);
+    apart_.alloc((size_t) H * std::max(att_sp_, 16) * (c.head_dim + 2) * 4); acnt_.alloc((size_t) H * 4);
     G9_CK(hipMemsetAsync(acnt_.p, 0, (size_t) H * 4, st_));   // on st_: ordered before the first attention launch
     reset();
 }
 
 Inkling::~Inkling() {
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < NGRAPH; ++i) {
         if (gexec_[i]) (void) hipGraphExecDestroy(gexec_[i]);
         if (graph_[i]) (void) hipGraphDestroy(graph_[i]);
     }
@@ -1710,6 +1906,12 @@ void Inkling::layer(int vi, const float * const * msgs) {
         k_attn_pf<8, 32><<<dim3(HK, (T + 7) / 8), 256, 0, st_>>>(q, vs.k.as<__half>(), vs.v.as<__half>(), H, T, pos0, vs.swa ? c.n_swa : 0, ring,
                                                          vs.kv_rows, tbl_.as<float>(), ext, sink_.as<float>(), 1.0f / sqrtf((float) D),
                                                          gate_.as<float>(), att_.as<float>());
+    } else if (T == 1 && dsl_ && kvq_ == 0 && H == 3 * HK && D == 128) {
+        // decode: k_attn_dec, a grid of the most splits the layer can use (the window layers keep at most n_swa keys)
+        const int ns = dec_ns(vs.swa ? c.n_swa : 1 << 30);
+        k_attn_dec<64><<<dim3(HK, ns), 256, 0, st_>>>(q, vs.k.as<__half>(), vs.v.as<__half>(), pos0, vs.swa ? c.n_swa : 0, ring, vs.kv_rows,
+                                                    tbl_.as<float>(), ext, 1.0f / sqrtf((float) D), sink_.as<float>(), gate_.as<float>(),
+                                                    att_.as<float>(), aq ? (Q8B *) q8_.p : nullptr, apart_.as<float>(), (unsigned *) acnt_.p, dpos_);
     } else {
     auto * katt = nsp > 1 ? attn_kernel<true>(kvq_) : attn_kernel<false>(kvq_);
     katt<<<dim3(H, T, nsp), 256, 0, st_>>>(q, vs.k.as<__half>(), vs.v.as<__half>(), HK, H / HK, pos0, vs.swa ? c.n_swa : 0, ring, vs.kv_rows,
@@ -1753,10 +1955,15 @@ const float * Inkling::forward(const int * toks, int nt, bool all) {
     // decode: one graph launch (captured on the first decode). G9_INK_GRAPH=0: the kernels one by one (A/B)
     static const bool use_graph = (!getenv("G9_INK_GRAPH") || atoi(getenv("G9_INK_GRAPH")) != 0) && !getenv("G9_INK_CHECK");
     asplit_ = nt == 1 && !all && att_sp_ > 1 && n_past_ + 1 > att_smin_;
+    // k_attn_dec (G9_INK_DA, default 1; graph 2) past G9_INK_DA_MIN keys (default 384): below it k_attn is as fast or
+    // faster in the engine (UD tg128: short prompt 84.4 vs 83.3, 319-token 81.1 vs 81.0, 786-token 75.8 vs 78.9 tok/s)
+    static const bool da = !getenv("G9_INK_DA") || atoi(getenv("G9_INK_DA")) != 0;
+    static const int damin = getenv("G9_INK_DA_MIN") ? atoi(getenv("G9_INK_DA_MIN")) : 384;
+    dsl_ = nt == 1 && !all && da && kvq_ == 0 && c.head_dim == 128 && n_past_ + 1 > damin;
     if (nt == 1 && !all && use_graph) {
         std::memcpy(hrow_.data() + E, &n_past_, sizeof(int));
         G9_CK(hipMemcpyAsync(stg_.p, hrow_.data(), (size_t) (E + 1) * 4, hipMemcpyHostToDevice, st_));
-        const int gi = asplit_ ? 1 : 0;
+        const int gi = dsl_ ? 2 : asplit_ ? 1 : 0;
         if (!gexec_[gi]) {
             dpos_ = (const int *) (stg_.as<float>() + E);
             G9_CK(hipStreamBeginCapture(st_, hipStreamCaptureModeRelaxed));
