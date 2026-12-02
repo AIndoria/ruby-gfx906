@@ -420,7 +420,7 @@ At long context:
 
 | | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
 |---|--:|--:|--:|--:|---|
-| Decode | **67.6** |  |  | 0.00484 | 2026-12-01 · `8365f51` |
+| Decode | **67.1** |  |  | 0.00484 | 2026-12-02 · `ba41d3a` |
 | kld | **0.004844** |  |  | 0.00484 | 2026-12-01 · `9eed694` |
 
 At long context:
@@ -429,10 +429,11 @@ At long context:
 |---|--:|--:|--:|--:|---|
 | prefill at 0K | **161.9** |  |  | 0.00484 | 2026-12-01 · `f9d5097` |
 
-<details><summary>All 18 runs</summary>
+<details><summary>All 19 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-02 | `ba41d3a` | Decode | empty | 67.1 |  | 0.00484 | Fast Q8_0 matvec; interleaved with the previous binary (4fb35ef build); 2 rounds; 256 generated; text identical; previous 65.7 and 65.9 |
 | 2026-12-01 | `f9d5097` | prefill | 0K | 161.9 |  | 0.00484 | single run; 397-token prompt in chunks of 128 incl. first-call cost; experts one launch a matrix |
 | 2026-12-01 | `9eed694` | kld | empty | 0.004844 |  | 0.00484 | --prefill (chunks of 128) identical to decode; same top 97.353 %; gate PASS |
 | 2026-12-01 | `9eed694` | prefill | 0K | 127.2 |  | 0.00484 | single run; 397-token prompt in chunks of 128 incl. first-call cost; token by token 61.5 |
@@ -458,7 +459,7 @@ At long context:
 
 | | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
 |---|--:|--:|--:|--:|---|
-| Decode | **58.9** |  |  | 0.00582 | 2026-12-01 · `8365f51` |
+| Decode | **70.2** |  |  | 0.00582 | 2026-12-02 · `ba41d3a` |
 | kld | **0.005823** |  |  | 0.00582 | 2026-12-01 · `9eed694` |
 
 At long context:
@@ -467,10 +468,11 @@ At long context:
 |---|--:|--:|--:|--:|---|
 | prefill at 0K | **200.3** |  |  | 0.00582 | 2026-12-01 · `f9d5097` |
 
-<details><summary>All 18 runs</summary>
+<details><summary>All 19 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-02 | `ba41d3a` | Decode | empty | 70.2 |  | 0.00582 | Fast Q8_0 matvec; interleaved with the previous binary (4fb35ef build); 2 rounds; 256 generated; text identical; 70.1 and 70.3; previous 57.3 and 57.4; maya-ik2 81.8 and 83.1 on 12-01 (playground settings) |
 | 2026-12-01 | `f9d5097` | prefill | 0K | 200.3 |  | 0.00582 | single run; 397-token prompt in chunks of 128 incl. first-call cost; experts one launch a matrix |
 | 2026-12-01 | `9eed694` | kld | empty | 0.005823 |  | 0.00582 | --prefill (chunks of 128) identical to decode; same top 97.353 %; gate PASS |
 | 2026-12-01 | `9eed694` | prefill | 0K | 151.7 |  | 0.00582 | single run; 397-token prompt in chunks of 128 incl. first-call cost; token by token 54.5 |

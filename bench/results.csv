@@ -322,3 +322,5 @@ date,commit,model,metric,value,fork_value,kld_mean,ctx,power_w,notes
 2026-12-01,d6b9440,UD-IQ3_XXS,decode,19.9,,0.000521,258048,,combine over chunk groups; f16 KV; interleaved with the 52330b5 binary; 2 rounds + 1 on this binary; tg128 at zero-row depth; 19.8 19.9 19.9; 52330b5 19.3
 2026-12-01,d6b9440,UD-IQ3_XXS,decode_q8kv,21.7,,0.000573,258048,,combine over chunk groups; q8_0 KV; interleaved with the 52330b5 binary; 2 rounds + 1 on this binary; tg128 at zero-row depth; 52330b5 21.2
 2026-12-01,d6b9440,UD-IQ3_XXS,prefill,244.3,,0.000574,6288,,q8_0 KV (opt-in) prefill groups; cold chat prompt; ABBA 2 cycles vs 52330b5 244.6 (same); combine kernel 967 -> 932 ms
+2026-12-02,ba41d3a,Inkling-UD-Q4_K_XL,decode,70.2,,0.005823,0,190,Fast Q8_0 matvec; interleaved with the previous binary (4fb35ef build); 2 rounds; 256 generated; text identical; 70.1 and 70.3; previous 57.3 and 57.4; maya-ik2 81.8 and 83.1 on 12-01 (playground settings)
+2026-12-02,ba41d3a,Inkling-GSQ-IQ3_S,decode,67.1,,0.004844,0,190,Fast Q8_0 matvec; interleaved with the previous binary (4fb35ef build); 2 rounds; 256 generated; text identical; previous 65.7 and 65.9
