@@ -23,9 +23,9 @@ the mean KL divergence of Ruby's output against a llama.cpp reference (lower is 
 
 | | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
 |---|--:|--:|--:|--:|---|
-| Decode with MTP depth 1 (prose) | **47.6** | 34.3 | **1.39×** | 0.00055 | 2026-11-30 · `5c63bb7` |
-| Decode | **38.4** | 29.9 | **1.28×** | 0.00055 | 2026-11-30 · `5c63bb7` |
-| Prefill, 512 tokens | **298.2** | 232 | **1.29×** | 0.00049 | 2026-11-30 · `a24bca4` |
+| Decode with MTP depth 1 (prose) | **54.5** | 34.6 | **1.58×** |  | 2026-12-02 · `dcbc29d` |
+| Decode | **38.7** | 30.28 | **1.28×** |  | 2026-12-02 · `dcbc29d` |
+| Prefill, 512 tokens | **299.1** | 234.17 | **1.28×** |  | 2026-12-02 · `dcbc29d` |
 | Prefill, 8K tokens (sustained) | **254.9** | 191 | **1.33×** |  | 2026-11-30 · `a24bca4` |
 | Decode after an image prompt | **38.1** | 29.8 | **1.28×** | 0.00344 | 2026-12-01 · `6c0fc45` |
 | Image input KLD vs llama.cpp (lower is better) | **0.003437** |  |  | 0.00344 | 2026-12-01 · `6c0fc45` |
@@ -52,10 +52,14 @@ At long context:
 | Decode, q8_0 KV at 258K | **21.7** |  |  | 0.00057 | 2026-12-01 · `d6b9440` |
 | Decode with MTP, q8_0 KV at 258K | **21.8** |  |  | 0.00054 | 2026-12-01 · `31ee774` |
 
-<details><summary>All 134 runs</summary>
+<details><summary>All 138 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-02 | `dcbc29d` | Decode with MTP | empty | 52.2 | 35.2 |  | v1.0 cool baseline code prompt MTP depth 1 accept 88.2 %; fork draft-mtp 35.2 35.1 (plain 29.8) |
+| 2026-12-02 | `dcbc29d` | Decode with MTP | empty | 54.5 | 34.6 |  | v1.0 cool baseline MTP depth 1 prose 128 tokens accept 98.5 %; fork llama-server draft-mtp 34.6 34.1 (plain 29.9) |
+| 2026-12-02 | `dcbc29d` | Prefill, 512 tokens | empty | 299.1 | 234.17 |  | v1.0 cool baseline; ruby --pp 512 299.1 298.7; fork llama-bench pp512 234.17 +-0.75 |
+| 2026-12-02 | `dcbc29d` | Decode | empty | 38.7 | 30.28 |  | v1.0 cool baseline same session; ruby tg128 38.7 38.8; fork llama-bench tg128 -r 3 30.28 +-0.05 |
 | 2026-12-01 | `d6b9440` | prefill | 6K | 244.3 |  | 0.00057 | q8_0 KV (opt-in) prefill groups; cold chat prompt; ABBA 2 cycles vs 52330b5 244.6 (same); combine kernel 967 -> 932 ms |
 | 2026-12-01 | `d6b9440` | Decode, q8_0 KV | 258K | 21.7 |  | 0.00057 | combine over chunk groups; q8_0 KV; interleaved with the 52330b5 binary; 2 rounds + 1 on this binary; tg128 at zero-row depth; 52330b5 21.2 |
 | 2026-12-01 | `d6b9440` | Decode | 258K | 19.9 |  | 0.00052 | combine over chunk groups; f16 KV; interleaved with the 52330b5 binary; 2 rounds + 1 on this binary; tg128 at zero-row depth; 19.8 19.9 19.9; 52330b5 19.3 |
@@ -197,9 +201,9 @@ At long context:
 
 | | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
 |---|--:|--:|--:|--:|---|
-| Decode with MTP depth 1 (prose) | **47.3** | 30.2 | **1.57×** | 0.00033 | 2026-11-30 · `5c63bb7` |
-| Decode | **38.7** | 29.9 | **1.29×** | 0.00033 | 2026-11-30 · `5c63bb7` |
-| Prefill, 512 tokens | **288.1** | 191 | **1.51×** | 0.00034 | 2026-11-30 · `a24bca4` |
+| Decode with MTP depth 1 (prose) | **47.6** |  |  |  | 2026-12-02 · `dcbc29d` |
+| Decode | **39** | 30.29 | **1.29×** |  | 2026-12-02 · `dcbc29d` |
+| Prefill, 512 tokens | **288.8** | 230.85 | **1.25×** |  | 2026-12-02 · `dcbc29d` |
 | Prefill, 8K tokens (sustained) | **231** | 190 | **1.22×** |  | 2026-11-30 · `0c9aa0a` |
 
 At long context:
@@ -209,10 +213,13 @@ At long context:
 | Decode with MTP at 32K | **35** |  |  |  | 2026-11-30 · `2577fe6` |
 | Decode at 32K | **29.6** | 18.2 | **1.63×** |  | 2026-11-30 · `2577fe6` |
 
-<details><summary>All 47 runs</summary>
+<details><summary>All 50 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-02 | `dcbc29d` | Decode with MTP | empty | 47.6 |  |  | v1.0 cool baseline MTP depth 1 prose (Q4_0 MTP file) accept 75.3 %; code 50.3 accept 87.0 %; fork MTP not run |
+| 2026-12-02 | `dcbc29d` | Prefill, 512 tokens | empty | 288.8 | 230.85 |  | v1.0 cool baseline; ruby --pp 512 288.8 288.6; fork pp512 230.85 |
+| 2026-12-02 | `dcbc29d` | Decode | empty | 39 | 30.29 |  | v1.0 cool baseline; ruby 39.0 39.1; fork llama-bench tg128 30.29 |
 | 2026-11-30 | `5c63bb7` | Decode with MTP | empty | 50.1 |  | 0.00033 | MTP depth 3 code; 74.2 % accepted; token-identical to plain greedy; multi-slot build |
 | 2026-11-30 | `5c63bb7` | Decode with MTP | empty | 52.3 |  | 0.00033 | MTP depth 2 code; 80.6 % accepted; token-identical to plain greedy; multi-slot build |
 | 2026-11-30 | `5c63bb7` | Decode with MTP | empty | 50.8 | 34.2 | 0.00033 | MTP depth 1 code; 88.2 % accepted; token-identical to plain greedy; fork llama-server draft-mtp n-max 1; multi-slot build |
@@ -466,7 +473,7 @@ At long context:
 
 | | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
 |---|--:|--:|--:|--:|---|
-| Decode | **83.9** |  |  | 0.00582 | 2026-12-02 · `6b23fdc` |
+| Decode | **84.4** | 28.1 | **3.00×** |  | 2026-12-02 · `dcbc29d` |
 | kld | **0.005823** |  |  | 0.00582 | 2026-12-01 · `9eed694` |
 
 At long context:
@@ -476,13 +483,17 @@ At long context:
 | Decode at 6K | **72** |  |  | 0.00343 | 2026-12-02 · `6b23fdc` |
 | Decode at 12K | **68.4** |  |  | 0.00343 | 2026-12-02 · `d6d69f0` |
 | prefill at 0K | **200.3** |  |  | 0.00582 | 2026-12-01 · `f9d5097` |
-| prefill at 2K | **386.7** |  |  | 0.00585 | 2026-12-02 · `fe6aa0b` |
-| prefill at 6K | **391.6** |  |  | 0.00585 | 2026-12-02 · `fe6aa0b` |
+| prefill at 2K | **424.6** | 444.12 | 0.96× | 0.00592 | 2026-12-02 · `3027f8a` |
+| prefill at 6K | **439.6** |  |  | 0.00592 | 2026-12-02 · `3027f8a` |
 
-<details><summary>All 37 runs</summary>
+<details><summary>All 41 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-02 | `3027f8a` | prefill | 6K | 439.6 |  | 0.00592 | dense projections through MMQ + fp32 projections 4 rows a block; 3 rotated rounds 439.6 439.4 439.2; dense MMQ alone 423.2 422.6 423.4; main 395.9 395.5 395.1 |
+| 2026-12-02 | `3027f8a` | prefill | 2K | 424.6 | 444.12 | 0.00592 | dense projections through MMQ + fp32 projections 4 rows a block; 3 rotated rounds 424.6 424.8 423.4; dense MMQ alone 409.3 409.1 408.1; main 386.5 386.9 387.2; upstream pp1556 from the 16:42 baseline |
+| 2026-12-02 | `dcbc29d` | prefill | 2K | 388.8 | 444.12 |  | v1.0 cool baseline; ruby 1556-token prompt 388.8; upstream llama-bench pp1556 444.12 +-1.35 (upstream ahead) |
+| 2026-12-02 | `dcbc29d` | Decode | empty | 84.4 | 28.1 |  | v1.0 cool baseline; ruby tg128 84.4 83.9; upstream llama.cpp llama-bench tg128 -r 3 28.10 +-0.02 |
 | 2026-12-02 | `fe6aa0b` | prefill | 6K | 391.6 |  | 0.00585 | MoE MMQ (16 rows an item); same session 3 rotated rounds 392.9 391.5 390.3 vs items kernel 375.9 371.9 371.7; 32 rows 370 / 64 rows 331 |
 | 2026-12-02 | `fe6aa0b` | prefill | 2K | 386.7 |  | 0.00585 | MoE MMQ (16 rows an item); same session 3 rotated rounds 386.6 386.8 386.8 vs items kernel 370.0 368.3 369.9; KLD is the 4ch prefill one |
 | 2026-12-02 | `85e2f18` | Decode | empty | 83.6 |  | 0.00628 | (opt-in) q8_0 KV short context; 3 rounds 64.9 83.3 83.9 (round 1 outlier) vs f16 83.2 83.3 83.5; int8 q.k 73.0 81.8 81.7; KLD 4ch 0.006276 vs f16 0.005823 |

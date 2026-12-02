@@ -5,7 +5,7 @@
 <text x="20" y="30" font-size="17" font-weight="600" fill="#0B0B0B">Prefill, 512-token prompt<tspan dx="10" font-weight="400" font-size="14" fill="#52514E">tok/s on one MI50 32 GB, higher is better</tspan></text>
 <line x1="20" y1="52" x2="44" y2="52" stroke="#D4143F" stroke-width="2"/><circle cx="32" cy="52" r="4" fill="#D4143F" stroke="#FCFCFB" stroke-width="2"/><text x="52" y="56" font-size="12" fill="#52514E">Ruby</text>
 <line x1="106" y1="52" x2="130" y2="52" stroke="#2A78D6" stroke-width="2" stroke-dasharray="6 4"/><circle cx="118" cy="52" r="4" fill="#2A78D6" stroke="#FCFCFB" stroke-width="2"/><text x="138" y="56" font-size="12" fill="#52514E">llama.cpp-gfx906, same day</text>
-<text x="860" y="56" font-size="11" text-anchor="end" fill="#898781">updated 2026-11-30</text>
+<text x="860" y="56" font-size="11" text-anchor="end" fill="#898781">updated 2026-12-02</text>
 <text x="48" y="92" font-size="13" font-weight="600" fill="#0B0B0B">Qwen3.8-27B UD-IQ3_XXS</text>
 <line x1="48" y1="272.0" x2="376" y2="272.0" stroke="#C3C2B7" stroke-width="1"/><text x="40" y="276.0" font-size="11" text-anchor="end" fill="#898781">0</text>
 <line x1="48" y1="244.3" x2="376" y2="244.3" stroke="#E1E0D9" stroke-width="1"/><text x="40" y="248.3" font-size="11" text-anchor="end" fill="#898781">50</text>
@@ -14,11 +14,16 @@
 <line x1="48" y1="161.3" x2="376" y2="161.3" stroke="#E1E0D9" stroke-width="1"/><text x="40" y="165.3" font-size="11" text-anchor="end" fill="#898781">200</text>
 <line x1="48" y1="133.7" x2="376" y2="133.7" stroke="#E1E0D9" stroke-width="1"/><text x="40" y="137.7" font-size="11" text-anchor="end" fill="#898781">250</text>
 <line x1="48" y1="106.0" x2="376" y2="106.0" stroke="#E1E0D9" stroke-width="1"/><text x="40" y="110.0" font-size="11" text-anchor="end" fill="#898781">300</text>
-<text x="212.0" y="290" font-size="11" text-anchor="middle" fill="#898781">11-30</text>
-<circle cx="212.0" cy="143.6" r="4" fill="#2A78D6" stroke="#FCFCFB" stroke-width="2"/>
-<text x="221.0" y="147.6" font-size="12" font-weight="400" fill="#52514E">232</text>
-<circle cx="212.0" cy="107.0" r="4" fill="#D4143F" stroke="#FCFCFB" stroke-width="2"/>
-<text x="221.0" y="111.0" font-size="12" font-weight="600" fill="#0B0B0B">298.2</text>
+<text x="48.0" y="290" font-size="11" text-anchor="middle" fill="#898781">11-30</text>
+<text x="376.0" y="290" font-size="11" text-anchor="middle" fill="#898781">12-02</text>
+<polyline fill="none" stroke="#2A78D6" stroke-width="2" stroke-linejoin="round" stroke-dasharray="6 4" points="48.0,143.6 376.0,142.4"/>
+<circle cx="48.0" cy="143.6" r="4" fill="#2A78D6" stroke="#FCFCFB" stroke-width="2"/>
+<circle cx="376.0" cy="142.4" r="4" fill="#2A78D6" stroke="#FCFCFB" stroke-width="2"/>
+<text x="385.0" y="146.4" font-size="12" font-weight="400" fill="#52514E">234.17</text>
+<polyline fill="none" stroke="#D4143F" stroke-width="2" stroke-linejoin="round" points="48.0,107.0 376.0,106.5"/>
+<circle cx="48.0" cy="107.0" r="4" fill="#D4143F" stroke="#FCFCFB" stroke-width="2"/>
+<circle cx="376.0" cy="106.5" r="4" fill="#D4143F" stroke="#FCFCFB" stroke-width="2"/>
+<text x="385.0" y="110.5" font-size="12" font-weight="600" fill="#0B0B0B">299.1</text>
 <text x="488" y="92" font-size="13" font-weight="600" fill="#0B0B0B">Qwen3.8-27B GSQ IQ2_S</text>
 <line x1="488" y1="272.0" x2="816" y2="272.0" stroke="#C3C2B7" stroke-width="1"/><text x="480" y="276.0" font-size="11" text-anchor="end" fill="#898781">0</text>
 <line x1="488" y1="244.3" x2="816" y2="244.3" stroke="#E1E0D9" stroke-width="1"/><text x="480" y="248.3" font-size="11" text-anchor="end" fill="#898781">50</text>
@@ -27,11 +32,16 @@
 <line x1="488" y1="161.3" x2="816" y2="161.3" stroke="#E1E0D9" stroke-width="1"/><text x="480" y="165.3" font-size="11" text-anchor="end" fill="#898781">200</text>
 <line x1="488" y1="133.7" x2="816" y2="133.7" stroke="#E1E0D9" stroke-width="1"/><text x="480" y="137.7" font-size="11" text-anchor="end" fill="#898781">250</text>
 <line x1="488" y1="106.0" x2="816" y2="106.0" stroke="#E1E0D9" stroke-width="1"/><text x="480" y="110.0" font-size="11" text-anchor="end" fill="#898781">300</text>
-<text x="652.0" y="290" font-size="11" text-anchor="middle" fill="#898781">11-30</text>
-<circle cx="652.0" cy="166.3" r="4" fill="#2A78D6" stroke="#FCFCFB" stroke-width="2"/>
-<text x="661.0" y="170.3" font-size="12" font-weight="400" fill="#52514E">191</text>
-<circle cx="652.0" cy="112.6" r="4" fill="#D4143F" stroke="#FCFCFB" stroke-width="2"/>
-<text x="661.0" y="116.6" font-size="12" font-weight="600" fill="#0B0B0B">288.1</text>
+<text x="488.0" y="290" font-size="11" text-anchor="middle" fill="#898781">11-30</text>
+<text x="816.0" y="290" font-size="11" text-anchor="middle" fill="#898781">12-02</text>
+<polyline fill="none" stroke="#2A78D6" stroke-width="2" stroke-linejoin="round" stroke-dasharray="6 4" points="488.0,166.3 816.0,144.3"/>
+<circle cx="488.0" cy="166.3" r="4" fill="#2A78D6" stroke="#FCFCFB" stroke-width="2"/>
+<circle cx="816.0" cy="144.3" r="4" fill="#2A78D6" stroke="#FCFCFB" stroke-width="2"/>
+<text x="825.0" y="148.3" font-size="12" font-weight="400" fill="#52514E">230.85</text>
+<polyline fill="none" stroke="#D4143F" stroke-width="2" stroke-linejoin="round" points="488.0,112.6 816.0,112.2"/>
+<circle cx="488.0" cy="112.6" r="4" fill="#D4143F" stroke="#FCFCFB" stroke-width="2"/>
+<circle cx="816.0" cy="112.2" r="4" fill="#D4143F" stroke="#FCFCFB" stroke-width="2"/>
+<text x="825.0" y="116.2" font-size="12" font-weight="600" fill="#0B0B0B">288.8</text>
 <text x="48" y="322" font-size="13" font-weight="600" fill="#0B0B0B">Qwen3.8-27B GSQ IQ3_XXS</text>
 <line x1="48" y1="502.0" x2="376" y2="502.0" stroke="#C3C2B7" stroke-width="1"/><text x="40" y="506.0" font-size="11" text-anchor="end" fill="#898781">0</text>
 <line x1="48" y1="474.3" x2="376" y2="474.3" stroke="#E1E0D9" stroke-width="1"/><text x="40" y="478.3" font-size="11" text-anchor="end" fill="#898781">50</text>
@@ -40,11 +50,12 @@
 <line x1="48" y1="391.3" x2="376" y2="391.3" stroke="#E1E0D9" stroke-width="1"/><text x="40" y="395.3" font-size="11" text-anchor="end" fill="#898781">200</text>
 <line x1="48" y1="363.7" x2="376" y2="363.7" stroke="#E1E0D9" stroke-width="1"/><text x="40" y="367.7" font-size="11" text-anchor="end" fill="#898781">250</text>
 <line x1="48" y1="336.0" x2="376" y2="336.0" stroke="#E1E0D9" stroke-width="1"/><text x="40" y="340.0" font-size="11" text-anchor="end" fill="#898781">300</text>
-<text x="212.0" y="520" font-size="11" text-anchor="middle" fill="#898781">11-30</text>
-<circle cx="212.0" cy="393.8" r="4" fill="#2A78D6" stroke="#FCFCFB" stroke-width="2"/>
-<text x="221.0" y="397.8" font-size="12" font-weight="400" fill="#52514E">195.5</text>
-<circle cx="212.0" cy="343.2" r="4" fill="#D4143F" stroke="#FCFCFB" stroke-width="2"/>
-<text x="221.0" y="347.2" font-size="12" font-weight="600" fill="#0B0B0B">287</text>
+<text x="48.0" y="520" font-size="11" text-anchor="middle" fill="#898781">11-30</text>
+<text x="376.0" y="520" font-size="11" text-anchor="middle" fill="#898781">12-02</text>
+<circle cx="48.0" cy="393.8" r="4" fill="#2A78D6" stroke="#FCFCFB" stroke-width="2"/>
+<text x="57.0" y="397.8" font-size="12" font-weight="400" fill="#52514E">195.5</text>
+<circle cx="48.0" cy="343.2" r="4" fill="#D4143F" stroke="#FCFCFB" stroke-width="2"/>
+<text x="57.0" y="347.2" font-size="12" font-weight="600" fill="#0B0B0B">287</text>
 <text x="488" y="322" font-size="13" font-weight="600" fill="#0B0B0B">Qwen3.8-27B Huihui Q4_K_M</text>
 <line x1="488" y1="502.0" x2="816" y2="502.0" stroke="#C3C2B7" stroke-width="1"/><text x="480" y="506.0" font-size="11" text-anchor="end" fill="#898781">0</text>
 <line x1="488" y1="474.3" x2="816" y2="474.3" stroke="#E1E0D9" stroke-width="1"/><text x="480" y="478.3" font-size="11" text-anchor="end" fill="#898781">50</text>
@@ -53,9 +64,10 @@
 <line x1="488" y1="391.3" x2="816" y2="391.3" stroke="#E1E0D9" stroke-width="1"/><text x="480" y="395.3" font-size="11" text-anchor="end" fill="#898781">200</text>
 <line x1="488" y1="363.7" x2="816" y2="363.7" stroke="#E1E0D9" stroke-width="1"/><text x="480" y="367.7" font-size="11" text-anchor="end" fill="#898781">250</text>
 <line x1="488" y1="336.0" x2="816" y2="336.0" stroke="#E1E0D9" stroke-width="1"/><text x="480" y="340.0" font-size="11" text-anchor="end" fill="#898781">300</text>
-<text x="652.0" y="520" font-size="11" text-anchor="middle" fill="#898781">11-30</text>
-<circle cx="652.0" cy="386.6" r="4" fill="#2A78D6" stroke="#FCFCFB" stroke-width="2"/>
-<text x="661.0" y="390.6" font-size="12" font-weight="400" fill="#52514E">208.6</text>
-<circle cx="652.0" cy="347.7" r="4" fill="#D4143F" stroke="#FCFCFB" stroke-width="2"/>
-<text x="661.0" y="351.7" font-size="12" font-weight="600" fill="#0B0B0B">278.9</text>
+<text x="488.0" y="520" font-size="11" text-anchor="middle" fill="#898781">11-30</text>
+<text x="816.0" y="520" font-size="11" text-anchor="middle" fill="#898781">12-02</text>
+<circle cx="488.0" cy="386.6" r="4" fill="#2A78D6" stroke="#FCFCFB" stroke-width="2"/>
+<text x="497.0" y="390.6" font-size="12" font-weight="400" fill="#52514E">208.6</text>
+<circle cx="488.0" cy="347.7" r="4" fill="#D4143F" stroke="#FCFCFB" stroke-width="2"/>
+<text x="497.0" y="351.7" font-size="12" font-weight="600" fill="#0B0B0B">278.9</text>
 </svg>

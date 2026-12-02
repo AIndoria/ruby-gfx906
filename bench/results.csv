@@ -355,3 +355,14 @@ date,commit,model,metric,value,fork_value,kld_mean,ctx,power_w,notes
 2026-12-02,fe6aa0b,Inkling-UD-Q4_K_XL,prefill,391.6,,0.005855,6225,190,MoE MMQ (16 rows an item); same session 3 rotated rounds 392.9 391.5 390.3 vs items kernel 375.9 371.9 371.7; 32 rows 370 / 64 rows 331
 2026-12-02,7917b59,Caveling-2-Mini-Q4_K_M,kld,0.004590,,0.004590,0,190,first gate: upstream llama-perplexity 4x512 -ub 1 reference; same top 98.039 %; PPL 7.2229 vs 7.2288; prefill 0.004642 / 97.255 %
 2026-12-02,7917b59,Caveling-2-Mini-Q4_K_M,decode,66.5,,0.004590,0,190,single run; g9-gen --chat 180 tokens; server 66.4 / 66.1 tok/s
+2026-12-02,dcbc29d,UD-IQ3_XXS,decode,38.7,30.28,,0,190,v1.0 cool baseline same session; ruby tg128 38.7 38.8; fork llama-bench tg128 -r 3 30.28 +-0.05
+2026-12-02,dcbc29d,UD-IQ3_XXS,pp512,299.1,234.17,,0,190,v1.0 cool baseline; ruby --pp 512 299.1 298.7; fork llama-bench pp512 234.17 +-0.75
+2026-12-02,dcbc29d,UD-IQ3_XXS,decode_mtp,54.5,34.6,,0,190,v1.0 cool baseline MTP depth 1 prose 128 tokens accept 98.5 %; fork llama-server draft-mtp 34.6 34.1 (plain 29.9)
+2026-12-02,dcbc29d,UD-IQ3_XXS,decode_mtp,52.2,35.2,,0,190,v1.0 cool baseline code prompt MTP depth 1 accept 88.2 %; fork draft-mtp 35.2 35.1 (plain 29.8)
+2026-12-02,dcbc29d,GSQ-IQ2_S,decode,39.0,30.29,,0,190,v1.0 cool baseline; ruby 39.0 39.1; fork llama-bench tg128 30.29
+2026-12-02,dcbc29d,GSQ-IQ2_S,pp512,288.8,230.85,,0,190,v1.0 cool baseline; ruby --pp 512 288.8 288.6; fork pp512 230.85
+2026-12-02,dcbc29d,GSQ-IQ2_S,decode_mtp,47.6,,,0,190,v1.0 cool baseline MTP depth 1 prose (Q4_0 MTP file) accept 75.3 %; code 50.3 accept 87.0 %; fork MTP not run
+2026-12-02,dcbc29d,Inkling-UD-Q4_K_XL,decode,84.4,28.10,,0,190,v1.0 cool baseline; ruby tg128 84.4 83.9; upstream llama.cpp llama-bench tg128 -r 3 28.10 +-0.02
+2026-12-02,dcbc29d,Inkling-UD-Q4_K_XL,prefill,388.8,444.12,,1556,190,v1.0 cool baseline; ruby 1556-token prompt 388.8; upstream llama-bench pp1556 444.12 +-1.35 (upstream ahead)
+2026-12-02,3027f8a,Inkling-UD-Q4_K_XL,prefill,424.6,444.12,0.005916,1556,190,dense projections through MMQ + fp32 projections 4 rows a block; 3 rotated rounds 424.6 424.8 423.4; dense MMQ alone 409.3 409.1 408.1; main 386.5 386.9 387.2; upstream pp1556 from the 16:42 baseline
+2026-12-02,3027f8a,Inkling-UD-Q4_K_XL,prefill,439.6,,0.005916,6225,190,dense projections through MMQ + fp32 projections 4 rows a block; 3 rotated rounds 439.6 439.4 439.2; dense MMQ alone 423.2 422.6 423.4; main 395.9 395.5 395.1
