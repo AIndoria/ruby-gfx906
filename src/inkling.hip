@@ -221,6 +221,49 @@ __global__ void k_ctl_down(Ctl t, int n, int R, float eps, float * __restrict__ 
     }
 }
 
+// prefill k_ctl_down for R == 64, a block a (control blockIdx.x, 16 tokens from blockIdx.y 16): the 16 tokens' x / m and
+// the 64 rank rows' down weights (both halves) through LDS 32 columns at a time; a thread a token and 4 rank rows (j, j +
+// 16, ..), its token's norms summed by the 16 lanes of the token (column j, j + 16 of each step) and combined by shuffles.
+// k_ctl_down4 re-read every token's x and m once a rank row and redid both norms 64 times.
+__global__ void __launch_bounds__(256) k_ctl_down_g(Ctl t, int n, float eps, float * __restrict__ cg, int T) {
+    constexpr int R = 64, NC = 32;
+    __shared__ float xs[16][NC + 1], ms[16][NC + 1], w0[R][NC + 1], w1[R][NC + 1];
+    const int c = blockIdx.x, t0 = blockIdx.y * 16, tid = threadIdx.x, tk = tid >> 4, j = tid & 15;
+    const float * W = t.down[c];
+    float a0[4] = {}, a1[4] = {}, nx = 0.0f, nm = 0.0f;
+    for (int i0 = 0; i0 < n; i0 += NC) {
+        for (int e = tid; e < 16 * NC; e += 256) {
+            const int r = e / NC, i = e % NC, tt = t0 + r;
+            const bool ok = tt < T && i0 + i < n;
+            xs[r][i] = ok ? t.x[c][(int64_t) tt * n + i0 + i] : 0.0f;
+            ms[r][i] = ok ? t.m[c][(int64_t) tt * n + i0 + i] : 0.0f;
+        }
+        for (int e = tid; e < R * NC; e += 256) {
+            const int r = e / NC, i = e % NC;
+            const bool ok = i0 + i < n;
+            w0[r][i] = ok ? W[(int64_t) r * 2 * n + i0 + i] : 0.0f;
+            w1[r][i] = ok ? W[(int64_t) r * 2 * n + n + i0 + i] : 0.0f;
+        }
+        __syncthreads();
+        nx += xs[tk][j] * xs[tk][j] + xs[tk][j + 16] * xs[tk][j + 16];
+        nm += ms[tk][j] * ms[tk][j] + ms[tk][j + 16] * ms[tk][j + 16];
+#pragma unroll 8
+        for (int i = 0; i < NC; ++i) {
+            const float xv = xs[tk][i], mv = ms[tk][i];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) { a0[u] = fmaf(w0[j + 16 * u][i], xv, a0[u]); a1[u] = fmaf(w1[j + 16 * u][i], mv, a1[u]); }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int o = 1; o < 16; o <<= 1) { nx += __shfl_xor(nx, o, 64); nm += __shfl_xor(nm, o, 64); }
+    const int tt = t0 + tk;
+    if (tt >= T) return;
+    const float sx = rsqrtf(nx / n + eps), sm = rsqrtf(nm / n + eps);
+#pragma unroll
+    for (int u = 0; u < 4; ++u) cg[((int64_t) tt * 4 + c) * R + j + 16 * u] = a0[u] * sx + a1[u] * sm;
+}
+
 // prefill: k_ctl_down for up to 4 tokens a block (blockIdx.z = token group), the weight row read once for them
 __global__ void k_ctl_down4(Ctl t, int n, int R, float eps, float * __restrict__ cg, int T) {
     __shared__ float sh[4][4][4];
@@ -363,6 +406,47 @@ __global__ void k_mv_f32_multi(MvJobs J, int K) {
     float a = strided_dot(K, w, x);
     a = block_sum<256>(a, sh);
     if (threadIdx.x == 0) J.y[i][r] = a;
+}
+
+// prefill fp32 projections as a GEMM: y[t][n] = sum_k W[n][k] x[t][k] (W [N][K], x [T][K], y [T][N]); a block a tile of
+// 64 tokens x 64 rows, K in steps of 32 through LDS (both operands k-major), a thread 4 tokens x 4 rows; each sum in k
+// order (one FMA chain). k_mv_f32_blk8 read each weight row once a group of 8 tokens: here once a group of 64.
+__global__ void __launch_bounds__(256) k_gemm_f32(const float * __restrict__ W, const float * __restrict__ x, float * __restrict__ y,
+                                                  int K, int N, int T) {
+    __shared__ float4 xs[32][16 + 1], ws[32][16 + 1];   // [k][4 tokens / 4 rows]
+    const int n0 = blockIdx.x * 64, t0 = blockIdx.y * 64, tid = threadIdx.x, tr = tid >> 4, tc = tid & 15;
+    float acc[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;
+    float * xsf = (float *) xs, * wsf = (float *) ws;
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        for (int i = tid; i < 64 * 32; i += 256) {   // row r (token / weight row), column k: 32 consecutive k a row
+            const int r = i >> 5, k = i & 31, kk = k0 + k;
+            const int o = k * 68 + (r >> 2) * 4 + (r & 3);   // [k][r / 4] float4 (17 a k row), lane r & 3
+            xsf[o] = t0 + r < T && kk < K ? x[(int64_t) (t0 + r) * K + kk] : 0.0f;
+            wsf[o] = n0 + r < N && kk < K ? W[(int64_t) (n0 + r) * K + kk] : 0.0f;
+        }
+        __syncthreads();
+#pragma unroll 8
+        for (int k = 0; k < 32; ++k) {
+            const float4 a = xs[k][tr], b = ws[k][tc];
+            const float av[4] = {a.x, a.y, a.z, a.w}, bv[4] = {b.x, b.y, b.z, b.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[i][j] = fmaf(av[i], bv[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int tt = t0 + tr * 4 + i;
+        if (tt >= T) continue;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) if (n0 + tc * 4 + j < N) y[(int64_t) tt * N + n0 + tc * 4 + j] = acc[i][j];
+    }
 }
 
 // prefill: k_mv_f32_blk for up to 8 tokens a block (blockIdx.y = token group) and RB rows (blockIdx.x * RB ..): the
@@ -536,7 +620,7 @@ __global__ void __launch_bounds__(128) k_kv_n(const float * __restrict__ kp, con
 // sum_r bias[d][r] r_r, d < min(ext, pos + 1). tau = taus[pos] (taus null: 1).
 __global__ void __launch_bounds__(128) k_qr(float * __restrict__ q, const float * __restrict__ qs, float thr, const float * __restrict__ rr,
         const float * __restrict__ rs, int nr, float rthr, const float * __restrict__ taus, const float * __restrict__ bias, int ext, int pos0,
-        float * __restrict__ tbl, int H, const int * __restrict__ dpos) {
+        float * __restrict__ tbl, int H, const int * __restrict__ dpos, float * __restrict__ rvo = nullptr) {
     __shared__ float sh[2], rv[64];
     if (dpos) pos0 = *dpos;
     const int t = threadIdx.x, tok = blockIdx.y, pos = pos0 + tok;
@@ -552,6 +636,10 @@ __global__ void __launch_bounds__(128) k_qr(float * __restrict__ q, const float 
     const float v = t < nr ? rr[(int64_t) tok * H * nr + h * nr + t] * rs[h * nr + t] : 0.0f;
     const float ss = sum128(v * v, sh);
     if (t < nr) rv[t] = v * (rthr / fmaxf(sqrtf(ss), rthr) * tau);
+    if (rvo) {   // prefill: the table by k_rtbl
+        if (t < nr) rvo[((int64_t) tok * H + h) * nr + t] = rv[t];
+        return;
+    }
     __syncthreads();
     const int nd = min(ext, pos + 1);
     float * tb = tbl + ((int64_t) tok * H + h) * ext;
@@ -559,6 +647,36 @@ __global__ void __launch_bounds__(128) k_qr(float * __restrict__ q, const float 
         float a = 0.0f;
         for (int r = 0; r < nr; ++r) a += bias[(int64_t) d * nr + r] * rv[r];
         tb[d] = a;
+    }
+}
+
+// prefill: k_qr's table, tbl[t][h][d] = sum_r bias[d][r] rv[t][h][r] for d < min(ext, pos + 1), a block a (head, 8
+// tokens), a thread a distance d: its bias row (float4 loads) read once for the 8 tokens; each sum in r order (k_qr's)
+__global__ void __launch_bounds__(256) k_rtbl(const float * __restrict__ rv, const float * __restrict__ bias, int nr, int ext, int pos0, int T,
+                                              int H, float * __restrict__ tbl) {
+    __shared__ float r8[8][64];
+    const int h = blockIdx.x, t0 = blockIdx.y * 8, nt = min(8, T - t0);
+    for (int i = threadIdx.x; i < 8 * nr; i += 256) {
+        const int k = i / nr, r = i % nr;
+        r8[k][r] = k < nt ? rv[((int64_t) (t0 + k) * H + h) * nr + r] : 0.0f;
+    }
+    __syncthreads();
+    const int ndm = min(ext, pos0 + t0 + nt);
+    for (int d = threadIdx.x; d < ndm; d += 256) {
+        float a[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) a[k] = 0.0f;
+        const float4 * b4 = (const float4 *) (bias + (int64_t) d * nr);
+        for (int r4 = 0; r4 < nr / 4; ++r4) {
+            const float4 b = b4[r4];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                a[k] += b.x * r8[k][4 * r4]; a[k] += b.y * r8[k][4 * r4 + 1]; a[k] += b.z * r8[k][4 * r4 + 2]; a[k] += b.w * r8[k][4 * r4 + 3];
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < 8; ++k)
+            if (k < nt && d < min(ext, pos0 + t0 + k + 1)) tbl[((int64_t) (t0 + k) * H + h) * ext + d] = a[k];
     }
 }
 
@@ -1117,7 +1235,7 @@ Inkling::Inkling(const GGUFFile & f, const InklingConfig & c, const InkOptions &
     in3_.alloc((size_t) 3 * T * E * 4); xn3_.alloc((size_t) 3 * T * E * 4); ctl3_.alloc((size_t) 3 * T * E * 4);
     msg_.alloc((size_t) 4 * T * E * 4);
     kc_.alloc((size_t) T * CK * 4); vc_.alloc((size_t) T * CK * 4);
-    rr_.alloc((size_t) T * H * c.rel_length * 4); sink_.alloc((size_t) T * H * 4);
+    rr_.alloc((size_t) T * H * c.rel_length * 4); sink_.alloc((size_t) T * H * 4); rvb_.alloc((size_t) T * H * c.rel_length * 4);
     dk_.alloc((size_t) T * 4 * HK * 4); dv_.alloc((size_t) T * 4 * HK * 4);
     tbl_.alloc((size_t) T * H * std::max(c.rel_extent, c.n_swa) * 4);
     cg_.alloc((size_t) T * 4 * std::max(c.gate_rank, 1) * 4);   // up to 4 controls at once
@@ -1194,6 +1312,12 @@ void Inkling::attn_res(const std::vector<const float *> & states, const float * 
 
 void Inkling::mvd(const float * W, int K, int N, const float * x, float * out) {
     static const int rb = getenv("G9_INK_F32R") ? atoi(getenv("G9_INK_F32R")) : 4;   // rows a block (1: the old launch)
+    // G9_INK_F32G (default 1): 32+ tokens through k_gemm_f32 (changes the sums: KLD-gated); 0: k_mv_f32_blk8
+    static const bool gm = !getenv("G9_INK_F32G") || atoi(getenv("G9_INK_F32G")) != 0;
+    if (gm && nt_ >= 32 && K >= 256 && N >= 256) {   // narrow N: too few blocks (router 128, sink 24 slower than blk8)
+        k_gemm_f32<<<dim3((N + 63) / 64, (nt_ + 63) / 64), 256, 0, st_>>>(W, x, out, K, N, nt_);
+        return;
+    }
     if (K >= 1024 && nt_ > 1) {
         if (rb == 8) k_mv_f32_blk8<8><<<dim3((N + 7) / 8, (nt_ + 7) / 8), 256, 0, st_>>>(W, x, out, K, N, nt_);
         else if (rb == 4) k_mv_f32_blk8<4><<<dim3((N + 3) / 4, (nt_ + 7) / 8), 256, 0, st_>>>(W, x, out, K, N, nt_);
@@ -1215,7 +1339,10 @@ void Inkling::control(int nc, const float * const * x, const float * const * msg
     bool v4 = R % 4 == 0;
     for (int c = 0; c < nc; ++c) v4 = v4 && (uintptr_t) t.gain[c] % 16 == 0 && (uintptr_t) t.fgt[c] % 16 == 0;
     if (nt_ > 1 && v4) {
-        k_ctl_down4<<<dim3(R, nc, (nt_ + 3) / 4), 256, 0, st_>>>(t, E, R, 1e-6f, cg_.as<float>(), nt_);
+        // G9_INK_CTLG (default 1): R == 64 through k_ctl_down_g (changes the sums: KLD-gated); 0: k_ctl_down4
+        static const bool cgm = !getenv("G9_INK_CTLG") || atoi(getenv("G9_INK_CTLG")) != 0;
+        if (cgm && R == 64) k_ctl_down_g<<<dim3(nc, (nt_ + 15) / 16), 256, 0, st_>>>(t, E, 1e-6f, cg_.as<float>(), nt_);
+        else k_ctl_down4<<<dim3(R, nc, (nt_ + 3) / 4), 256, 0, st_>>>(t, E, R, 1e-6f, cg_.as<float>(), nt_);
         k_ctl_out8<<<dim3(nb(E), nc, (nt_ + 7) / 8), 256, 0, st_>>>(t, E, R, cg_.as<float>(), nt_);
         return;
     }
@@ -1563,8 +1690,14 @@ void Inkling::layer(int vi, const float * const * msgs) {
         kkv<<<2 * HK, 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK, dk, dv,
                                      cscale, c.qk_clip, c.eps, vs.k.as<__half>(), vs.v.as<__half>(), pos0, ring, vs.kv_rows, T, dpos_);
     }
+    // G9_INK_RTBL (default 1): prefill, the table by k_rtbl (k_qr's sums, 8 tokens a block); 0: k_qr's table
+    static const bool rtb = !getenv("G9_INK_RTBL") || atoi(getenv("G9_INK_RTBL")) != 0;
+    const bool rt = T > 1 && !fz && rtb && c.rel_length % 4 == 0 && c.rel_length <= 64 && (uintptr_t) V(p + "attn_rel_bias.weight") % 16 == 0;
     if (!fz) k_qr<<<dim3(2 * H, T), 128, 0, st_>>>(q, V(p + "attn_q_clip.weight"), c.qk_clip, rr, V(p + "attn_rel_clip.weight"), c.rel_length, c.rel_clip,
-                                          vs.swa ? nullptr : taus_.as<float>(), V(p + "attn_rel_bias.weight"), ext, pos0, tbl_.as<float>(), H, dpos_);
+                                          vs.swa ? nullptr : taus_.as<float>(), V(p + "attn_rel_bias.weight"), ext, pos0, tbl_.as<float>(), H, dpos_,
+                                          rt ? rvb_.as<float>() : nullptr);
+    if (rt) k_rtbl<<<dim3(H, (T + 7) / 8), 256, 0, st_>>>(rvb_.as<float>(), V(p + "attn_rel_bias.weight"), c.rel_length, ext, pos0, T, H,
+                                                     tbl_.as<float>());
     const DevMat & Wo = M(p + "attn_output.weight");
     const bool aq = fz && Wo.quant();   // k_attn writes the q8_1 input of attn_output too
     // SWA layers keep at most n_swa keys: split only when that is above the threshold

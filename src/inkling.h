@@ -91,6 +91,7 @@ private:
     bool all_ = false;
     std::vector<Visit> vis_;
     // scratch (device), each sized for T_ tokens
+    DevBuf rvb_;   // prefill: the clipped r of each (token, head) for k_rtbl
     DevBuf inp_, in3_, xn3_, q_, rr_, gate_, sink_, dk_, dv_, kc_, vc_, tbl_, att_, ao_, xm_;
     DevBuf logit_, route_, sel_, gu_, hh_, dn_, moe_, cg_, ctl_, msg_, pool_, q8_, ares_, q8h_, q8n_, ctl3_;
     DevBuf taus_;                    // tau of every position (full layers), host-computed once
