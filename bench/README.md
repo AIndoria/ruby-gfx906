@@ -473,7 +473,7 @@ At long context:
 
 | | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
 |---|--:|--:|--:|--:|---|
-| Decode | **84.4** | 28.1 | **3.00×** |  | 2026-12-02 · `dcbc29d` |
+| Decode | **84.4** | 28.1 | **3.00×** |  | 2026-12-02 · `1563495` |
 | kld | **0.005823** |  |  | 0.00582 | 2026-12-01 · `9eed694` |
 
 At long context:
@@ -483,13 +483,21 @@ At long context:
 | Decode at 6K | **72** |  |  | 0.00343 | 2026-12-02 · `6b23fdc` |
 | Decode at 12K | **68.4** |  |  | 0.00343 | 2026-12-02 · `d6d69f0` |
 | prefill at 0K | **200.3** |  |  | 0.00582 | 2026-12-01 · `f9d5097` |
-| prefill at 2K | **424.6** | 444.12 | 0.96× | 0.00592 | 2026-12-02 · `3027f8a` |
-| prefill at 6K | **439.6** |  |  | 0.00592 | 2026-12-02 · `3027f8a` |
+| prefill at 2K | **425** |  |  | 0.00592 | 2026-12-02 · `1563495` |
+| server_prompt at 2K | **643** |  |  |  | 2026-12-02 · `1563495` |
+| prefill at 6K | **577.2** |  |  | 0.00592 | 2026-12-02 · `1563495` |
 
-<details><summary>All 41 runs</summary>
+<details><summary>All 48 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-02 | `1563495` | server_prompt | 2K | 643 |  |  | g9-server chat request 1585-token prompt 2466 ms (3027f8a 412 tok/s); fit most that fits --ctx 396288 |
+| 2026-12-02 | `1563495` | Decode | empty | 84.4 | 28.1 |  | warm-GPU gate check (cool baseline dcbc29d 84.4) tg128 new 83.8 84.4 vs 3027f8a 82.0 84.0 (decode path unchanged: PFA=0 text identical) |
+| 2026-12-02 | `1563495` | prefill | 2K | 425 |  | 0.00592 | MoE grouping on device alone at chunk 128; 3 rotated rounds 425.2 425.8 424.1; 3027f8a 420.8 423.6 422.7; same KLD and text |
+| 2026-12-02 | `1563495` | prefill | 6K | 577.2 |  | 0.00592 | chunk sweep (before k_attn_pf) 1024 577.2 576.9 577.4; 2048 593.9 594.0 594.5; 512 558.5 558.5 558.3; 256 520.8 522.0 522.2; 128 440.4 440.6 440.1 |
+| 2026-12-02 | `1563495` | prefill | 2K | 565 |  | 0.00592 | chunk sweep (before k_attn_pf) G9_INK_UB 1024 565.3 564.3 565.2; 2048 587.2 587.7 586.1; 512 533.5 533.3 533.9 / 529.9 533.2 534.5; 256 500.3 499.2 500.6; 128 423.9 426.5 424.4; KLD identical at every size |
+| 2026-12-02 | `1563495` | prefill | 6K | 767.3 |  | 0.0057 | chunk 1024 + k_attn_pf + MoE on device; 3 rotated rounds 767.4 767.9 766.5; PFA off 577.7 577.6 577.7; before 578.0 577.8 576.9 |
+| 2026-12-02 | `1563495` | prefill | 2K | 655.7 | 444.12 | 0.0057 | chunk 1024 + k_attn_pf + MoE on device; 3 rotated rounds 654.7 655.0 657.5; same build PFA off 566.6 564.7 561.7; chunk-1024 build before 568.8 564.0 565.3; upstream pp1556 from the 16:42 baseline |
 | 2026-12-02 | `3027f8a` | prefill | 6K | 439.6 |  | 0.00592 | dense projections through MMQ + fp32 projections 4 rows a block; 3 rotated rounds 439.6 439.4 439.2; dense MMQ alone 423.2 422.6 423.4; main 395.9 395.5 395.1 |
 | 2026-12-02 | `3027f8a` | prefill | 2K | 424.6 | 444.12 | 0.00592 | dense projections through MMQ + fp32 projections 4 rows a block; 3 rotated rounds 424.6 424.8 423.4; dense MMQ alone 409.3 409.1 408.1; main 386.5 386.9 387.2; upstream pp1556 from the 16:42 baseline |
 | 2026-12-02 | `dcbc29d` | prefill | 2K | 388.8 | 444.12 |  | v1.0 cool baseline; ruby 1556-token prompt 388.8; upstream llama-bench pp1556 444.12 +-1.35 (upstream ahead) |
