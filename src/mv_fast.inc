@@ -237,6 +237,25 @@ template <> struct Fast<GGML_TYPE_IQ4_NL> {
     }
 };
 
+// ---- Q8_0 (32-weight blocks, g = 2): d@0, qs[32]@2; one "block" call = one 32-sub-block
+// generic: 4 vec_dot calls (iqs 0, 2, 4, 6), each 2 dp4a, d * dy * sumi summed in float
+template <> struct Fast<GGML_TYPE_Q8_0> {
+    static constexpr bool ok = true;
+    static constexpr int lds_words = 0;
+    static __device__ void init(uint32_t *) {}
+    template <int BO> static __device__ __forceinline__ float block(const uint32_t * w, const CAS int * yq, const uint32_t *) {
+        const float dw = h2f_bits(rd16(BO));
+        float s = 0.0f;
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            int sumi = __builtin_amdgcn_sdot4((int) rd32(BO + 2 + 8 * h), YQ(0, 2 * h), 0, false);
+            sumi = __builtin_amdgcn_sdot4((int) rd32(BO + 6 + 8 * h), YQ(0, 2 * h + 1), sumi, false);
+            s += dw * YD(0) * sumi;
+        }
+        return s;
+    }
+};
+
 // ---- multi-column bodies (ruby, MTP verify): each 4-weight group is decoded once (grid lookup, signs) and dotted
 // against all NT columns. Per column the integer sums and the float order (s += d * dy * sumi over the 8 sub-blocks,
 // then acc += s) are Fast<T>::block's, so every column is bit-identical to the one-column kernel.
