@@ -420,19 +420,22 @@ At long context:
 
 | | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
 |---|--:|--:|--:|--:|---|
-| Decode | **76.8** |  |  | 0.00484 | 2026-12-02 · `52871c7` |
+| Decode | **78.1** |  |  | 0.00563 | 2026-12-02 · `d6d69f0` |
 | kld | **0.004844** |  |  | 0.00484 | 2026-12-01 · `9eed694` |
 
 At long context:
 
 | | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
 |---|--:|--:|--:|--:|---|
+| Decode at 12K | **59.2** |  |  | 0.00563 | 2026-12-02 · `d6d69f0` |
 | prefill at 0K | **161.9** |  |  | 0.00484 | 2026-12-01 · `f9d5097` |
 
-<details><summary>All 23 runs</summary>
+<details><summary>All 25 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-02 | `d6d69f0` | Decode | 12K | 59.2 |  | 0.00563 | attention split 8 ways (split build before the host choice; same kernel); prompt 12449 tokens; 2 rounds 59.2 58.7 vs split off 56.8 55.4 (off ran first each round) |
+| 2026-12-02 | `d6d69f0` | Decode | empty | 78.1 |  | 0.00563 | grouped expert waves rule (3 waves a block for IQ gate_up); same session 3 rounds vs bin_q3 (52871c7 + q3); 78.1 78.3 77.9 vs 77.1 76.9 76.7; KLD 0.004844 -> 0.005633 same top 96.96 %; text identical |
 | 2026-12-02 | `52871c7` | Decode | empty | 76.8 |  | 0.00484 | expert sum in the depth mix (+ k_route); same session interleaved vs the f4a4378 build; 3 rounds 256 generated; measured as the gated build with G9_INK_RROUTE=0 (the kept path); 76.7 76.8 76.5; old 76.0 76.2 75.9 |
 | 2026-12-02 | `f4a4378` | Decode | empty | 75.9 |  | 0.00484 | small kernels + merged launches + post convs in the depth mix; same session interleaved with beb31a2 and each switch off; 2 rounds; 256 generated; --temp 0 text identical; 75.9 and 75.9; beb31a2 68.7 and 68.7; SMALL=0 71.9/72.4 FUSE=0 74.3/73.9 CONVF=0 75.0/74.8 |
 | 2026-12-02 | `beb31a2` | Decode | empty | 68.7 |  | 0.00484 | decode as one graph; previous binary (e62a45c) / G9_INK_GRAPH=0 / graph interleaved; 2 rounds; 256 generated; --temp 0 text identical; 68.6 and 68.8; previous 66.8 and 68.5; graph off 68.1 and 68.2 |
@@ -463,19 +466,24 @@ At long context:
 
 | | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
 |---|--:|--:|--:|--:|---|
-| Decode | **82.5** |  |  | 0.00582 | 2026-12-02 · `52871c7` |
+| Decode | **81.8** |  |  | 0.00582 | 2026-12-02 · `d6d69f0` |
 | kld | **0.005823** |  |  | 0.00582 | 2026-12-01 · `9eed694` |
 
 At long context:
 
 | | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
 |---|--:|--:|--:|--:|---|
+| Decode at 12K | **68.4** |  |  | 0.00343 | 2026-12-02 · `d6d69f0` |
 | prefill at 0K | **200.3** |  |  | 0.00582 | 2026-12-01 · `f9d5097` |
 
-<details><summary>All 25 runs</summary>
+<details><summary>All 29 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-02 | `d6d69f0` | Decode | empty | 81.8 |  | 0.00582 | (opt-in) parallel attention branches (k + v on a side stream): dropped; same session 3 rounds 82.4 81.8 81.8 vs off 83.8 84.5 84.4; GSQ 78.8 vs 78.3; rocprof trace hung with it on |
+| 2026-12-02 | `d6d69f0` | Decode | 2K | 73.6 |  | 0.00582 | (opt-in) 1557-token prompt; below the split threshold; 2 rounds 73.6 73.0; SMIN 512 74.4 74.3 but 12K 64.8 65.2 vs 65.7 65.9: not taken |
+| 2026-12-02 | `d6d69f0` | Decode | 12K | 68.4 |  | 0.00343 | attention split 8 ways past 2048 keys; prompt 12449 tokens decode 128; order new off off new: 68.4 / 62.4 61.5 / 65.5; 16K decode KLD 0.003335 -> 0.003428 |
+| 2026-12-02 | `d6d69f0` | Decode | empty | 83.6 |  | 0.00582 | short context; same session 3 rotated rounds 83.3 83.5 83.9 vs 52871c7 84.4 83.9 84.1 and bin_q3 84.1 84.3 84.0; -0.5 % not explained (unsplit attention ISA identical); KLD identical |
 | 2026-12-02 | `52871c7` | Decode | empty | 82.5 |  | 0.00582 | (opt-in) norm + router + top-K in one kernel: dropped; same session 82.5 82.4 82.4 vs 83.8 83.8 84.3 without it |
 | 2026-12-02 | `52871c7` | Decode | empty | 84.3 |  | 0.00582 | fast NVFP4 + Q8_0/NVFP4 next-superblock loads + expert sum in the depth mix; same session interleaved vs the f4a4378 build; 3 rounds 256 generated; measured as the gated build with G9_INK_RROUTE=0 (the kept path); 83.8 83.8 84.3; old 82.6 83.6 82.5 |
 | 2026-12-02 | `5c1b0aa` | Decode | empty | 83.6 |  | 0.00582 | (opt-in) same session vs maya-ik2 (playground settings; maya prompt ids.txt; Ruby its own prompt); 3 interleaved runs 256 generated; Ruby 83.6 82.7 84.4; maya 81.45 83.16 83.19; Ruby tree 49a8146 + uncommitted matvec work |
@@ -522,12 +530,13 @@ At long context:
 
 | | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
 |---|--:|--:|--:|--:|---|
-| Decode | **38.6** |  |  | 0.00052 | 2026-12-02 · `52871c7` |
+| Decode | **38.7** |  |  | 0.00052 | 2026-12-02 · `d6d69f0` |
 
-<details><summary>All 3 runs</summary>
+<details><summary>All 4 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-02 | `d6d69f0` | Decode | empty | 38.7 |  | 0.00052 | GDN head state rows loaded first; same session tg128 2 rounds 38.7 38.7 vs G9_GDN_PF=0 38.6 38.6 vs previous build 38.4 38.6; Huihui 35.4 35.3 vs 35.1 35.3; KLD identical |
 | 2026-12-02 | `52871c7` | Decode | empty | 38.6 |  | 0.00052 | (opt-in) gate of this tree vs the 49a8146 build; 38.6 38.6 vs 38.4 38.5; Huihui 35.2 35.4 vs 34.9 35.1 |
 | 2026-12-02 | `5c1b0aa` | Decode | empty | 38.1 |  | 0.00052 | (opt-in) GDN head split 4 ways: dropped; same session 1 way 38.6 and 38.6 vs 4 ways 38.1 and 38.1; Huihui 35.3 vs 34.8 |
 | 2026-12-02 | `5c1b0aa` | Decode | empty | 38.7 |  | 0.00052 | add-norm loads first; same session interleaved; tg128 2 rounds; 49a8146 and G9_NORM_PF=0 in the same session; 38.7 and 38.7; 49a8146 38.5 and 38.5; NORM_PF=0 38.5 and 38.6 |
