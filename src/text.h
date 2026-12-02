@@ -51,9 +51,12 @@ public:
     // <|content_text|> closed by <|end_message|> (control tokens: print them with piece(t, true)), and thinking is set by
     // the template's reasoning_effort (none .. max or 0 .. 0.99), not enable_thinking
     bool inkling_chat() const;
-    // such a reply (special tokens kept) split into reasoning and content; an open last block is fine (streaming).
-    // Other blocks (tool calls) stay in the content as text.
-    static common_chat_msg inkling_parse(const std::string & text);
+    // such a reply (special tokens kept) split into reasoning, content and, with tools, tool calls: the blocks
+    // <|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":{...}}<|end_message|> (name from the JSON,
+    // arguments = the raw args JSON). partial: the text is a streaming prefix; the result then only grows as the text
+    // does (common_chat_msg_diff needs that): a call shows once its name is read, its arguments as they come, a cut-off
+    // control token waits. Without tools a tool block stays in the content as text.
+    static common_chat_msg inkling_parse(const std::string & text, bool tools = false, bool partial = false);
 
 private:
     llama_model * model_ = nullptr;

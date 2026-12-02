@@ -747,6 +747,7 @@ int main(int argc, char ** argv) {
         std::vector<int32_t> toks;
         GenReq g;
         bool stream = false;
+        bool ink_tools = false;   // Inkling: read tool-call blocks (tools given, tool_choice not none)
         try {
             common_chat_templates_inputs in;
             std::vector<std::string> images;   // file bytes, in prompt order
@@ -783,6 +784,7 @@ int main(int argc, char ** argv) {
                 if (re.is_null() && !think) re = 0;
                 if (!re.is_null()) in.chat_template_kwargs["reasoning_effort"] = re.dump();
             }
+            ink_tools = ink_chat && !in.tools.empty() && in.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
             *cp = common_chat_templates_apply(tx.templates(), in);
             *pp = common_chat_parser_params(*cp);
             pp->parser = cp->parser;
@@ -824,8 +826,8 @@ int main(int argc, char ** argv) {
         }
         const std::string id = rand_id("chatcmpl-");
         const int64_t created = time(nullptr);
-        auto parse = [pp, ink_chat](const std::string & text, bool partial) {
-            if (ink_chat) return Text::inkling_parse(text);
+        auto parse = [pp, ink_chat, ink_tools](const std::string & text, bool partial) {
+            if (ink_chat) return Text::inkling_parse(text, ink_tools, partial);
             try { return common_chat_parse(common_chat_input(text), partial, *pp); }
             catch (const std::exception &) { common_chat_msg m; m.role = "assistant"; m.content = text; return m; }
         };

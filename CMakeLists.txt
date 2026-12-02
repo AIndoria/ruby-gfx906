@@ -75,3 +75,8 @@ g9_tool(g9-server g9text cpp-httplib)
 if (TARGET g9-server)
     target_include_directories(g9-server PRIVATE ${LCPP}/vendor ${LCPP}/vendor/cpp-httplib)
 endif()
+# CPU only (no GPU, no weights): Text::inkling_parse tool calls + the Inkling template's tool rendering
+add_executable(g9-inktools-test EXCLUDE_FROM_ALL tools/g9-inktools-test.cpp src/text.cpp)
+target_link_libraries(g9-inktools-test PRIVATE llama-common)
+target_include_directories(g9-inktools-test PRIVATE src)
+set_target_properties(g9-inktools-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)

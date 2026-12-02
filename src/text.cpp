@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <cstdlib>
 #include <cstdio>
+#include <cctype>
 #include "gguf.h"
 
 namespace g9 {
@@ -78,23 +79,121 @@ bool Text::inkling_chat() const {
     return s.find("<|content_thinking|>") != std::string::npos && s.find("reasoning_effort") != std::string::npos;
 }
 
-common_chat_msg Text::inkling_parse(const std::string & text) {
-    static const std::string H = "<|message_model|>", TH = "<|content_thinking|>", TX = "<|content_text|>", END = "<|end_message|>";
+// end of the JSON value at s[i] (after leading whitespace): one past it, npos if s ends first; *bad: it is malformed
+static size_t ink_json_end(const std::string & s, size_t i, bool * bad) {
+    *bad = false;
+    while (i < s.size() && isspace((unsigned char) s[i])) ++i;
+    if (i >= s.size()) return std::string::npos;
+    const char c = s[i];
+    if (c != '{' && c != '[' && c != '"') {   // a scalar ends at a delimiter, so not at the end of s
+        size_t j = i;
+        while (j < s.size() && (isalnum((unsigned char) s[j]) || s[j] == '-' || s[j] == '+' || s[j] == '.')) ++j;
+        if (j == i) *bad = true;
+        return j < s.size() || j == i ? j : std::string::npos;
+    }
+    int depth = 0;
+    bool str = false;
+    for (size_t j = i; j < s.size(); ++j) {
+        const char x = s[j];
+        if (str) {
+            if (x == '\\') ++j;
+            else if (x == '"') { str = false; if (depth == 0) return j + 1; }
+        } else if (x == '"') str = true;
+        else if (x == '{' || x == '[') ++depth;
+        else if (x == '}' || x == ']') { if (--depth <= 0) { if (depth < 0) *bad = true; return j + 1; } }
+    }
+    return std::string::npos;
+}
+
+// the JSON of one <|content_invoke_tool_json|> block, so far. The call is known once the JSON's "name" is
+// (the template writes {"name":"NAME","args":{...}}); from then on it only grows (streaming diffs need that): args
+// = the raw args text so far. Returns false while nothing can be said yet (partial) or when the block is no call.
+static bool ink_tool_call(const std::string & body, common_chat_tool_call & tc) {
+    size_t i = 0;
+    auto ws = [&]() { while (i < body.size() && isspace((unsigned char) body[i])) ++i; };
+    auto lit = [&](const char * t) {   // 1: matched, 0: body ended inside it, -1: mismatch
+        ws();
+        for (size_t k = 0; t[k]; ++k, ++i) {
+            if (i >= body.size()) return 0;
+            if (body[i] != t[k]) return -1;
+        }
+        return 1;
+    };
+    if (lit("{") != 1 || lit("\"name\"") != 1 || lit(":") != 1) return false;
+    ws();
+    bool bad = false;
+    const size_t ne = ink_json_end(body, i, &bad);
+    if (ne == std::string::npos || bad || body[i] != '"') return false;
+    try { tc.name = common_json::parse(body.substr(i, ne - i)).get<std::string>(); } catch (const std::exception &) { return false; }
+    i = ne;
+    tc.arguments.clear();
+    if (lit(",") != 1 || lit("\"args\"") != 1 || lit(":") != 1) return true;   // the name alone, so far
+    ws();
+    const size_t ae = ink_json_end(body, i, &bad);
+    tc.arguments = body.substr(i, ae == std::string::npos ? std::string::npos : ae - i);
+    return true;
+}
+
+// the whole block, closed, that ink_tool_call could not read (keys in another order, say): the call if the JSON has a
+// string "name" and an "args" object, else false
+static bool ink_tool_call_any(const std::string & body, common_chat_tool_call & tc) {
+    try {
+        const common_json j = common_json::parse(body);
+        if (!j.is_object() || !j.contains("name") || !j.at("name").is_string()) return false;
+        tc.name = j.at("name").get<std::string>();
+        tc.arguments = j.contains("args") ? j.at("args").dump() : "{}";
+        return true;
+    } catch (const std::exception &) { return false; }
+}
+
+common_chat_msg Text::inkling_parse(const std::string & text, bool tools, bool partial) {
+    static const std::string H = "<|message_model|>", TH = "<|content_thinking|>", TX = "<|content_text|>",
+                             TJ = "<|content_invoke_tool_json|>", END = "<|end_message|>";
     common_chat_msg m;
     m.role = "assistant";
-    std::string * cur = nullptr;   // the open block; none: text goes to the content
+    enum { OUT, HEAD, THINK, CONTENT, TOOL } st = OUT;
+    std::string label, body;   // HEAD: the text after the header; TOOL: the label and the JSON so far
+    auto sink = [&](const std::string & s) {
+        if (st == THINK) m.reasoning_content += s;
+        else if (st == HEAD) label += s;
+        else if (st == TOOL) body += s;
+        else m.content += s;
+    };
+    auto close_tool = [&](bool closed) {   // a tool block ends (or the text does, inside one)
+        common_chat_tool_call tc;
+        if (tools && (ink_tool_call(body, tc) || ((closed || !partial) && ink_tool_call_any(body, tc)))) m.tool_calls.push_back(tc);
+        else if (!partial || closed || !tools) m.content += label + TJ + body + (closed ? END : "");   // not a call: as text
+        label.clear(); body.clear();
+    };
     size_t i = 0;
     while (i < text.size()) {
         const size_t p = text.find("<|", i);
-        (cur ? *cur : m.content) += text.substr(i, p == std::string::npos ? std::string::npos : p - i);
-        if (p == std::string::npos) break;
+        if (p == std::string::npos) {   // partial: a last '<' may start a control token
+            sink(text.substr(i, text.size() - i - (partial && text.back() == '<' ? 1 : 0)));
+            break;
+        }
+        sink(text.substr(i, p - i));
         auto at = [&](const std::string & t) { return text.compare(p, t.size(), t) == 0; };
-        if (at(TH)) { cur = &m.reasoning_content; i = p + TH.size(); }
-        else if (at(TX)) { cur = &m.content; i = p + TX.size(); }
-        else if (at(END)) { cur = nullptr; i = p + END.size(); }
-        else if (at(H)) i = p + H.size();
-        else { (cur ? *cur : m.content) += "<|"; i = p + 2; }
+        if (at(TH) || at(TX) || at(TJ)) {
+            const bool tj = at(TJ);
+            if (st == TOOL) close_tool(true);   // a block token inside an open tool block: that block is over
+            if (!tj) { m.content += label; label.clear(); }   // a name before a thinking or text block: kept as text
+            i = p + (at(TH) ? TH.size() : at(TX) ? TX.size() : TJ.size());
+            st = at(TH) ? THINK : at(TX) ? CONTENT : TOOL;
+        } else if (at(END)) {
+            if (st == TOOL) close_tool(true);
+            else if (st == HEAD) { m.content += label; label.clear(); }
+            st = OUT; i = p + END.size();
+        } else if (at(H)) {
+            if (st == TOOL) close_tool(true);   // a header inside an open tool block: that block is over
+            else if (st == HEAD) { m.content += label; label.clear(); }
+            st = HEAD; i = p + H.size();
+        } else if (partial && text.find("|>", p) == std::string::npos) {
+            break;   // a control token cut off at the end: wait for the rest
+        } else { sink("<|"); i = p + 2; }
     }
+    if (st == TOOL) close_tool(false);
+    else if (st == HEAD && !partial) m.content += label;
     return m;
 }
 
