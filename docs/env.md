@@ -33,6 +33,7 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | `G9_NO_GLU` | unset | Turns off the fused gate + up + SwiGLU ROW kernel (separate gate / up matvecs plus a SiLU kernel). | A/B. | debug |
 | `G9_NO_FUSE` | unset | Turns off fusion: the fused GDN head (bf16 alpha / beta rows) and the other fused decode paths. | A/B, or a file whose fusion fails. | debug |
 | `G9_PAIR` | 1 | `mv_q8_pair`: two one-column fast matvecs (same type and layout) in one launch. `0`: two launches. | A/B. | stable |
+| `G9_IDS_S` | unset | Waves a block (1..8) of the grouped expert matvecs (MoE decode) instead of the G9_WAVES rule; changes the sums. `G9_IDS_LOG=1` prints their shapes and S. | Exploration. | debug |
 | `G9_NORM_BS` | `1024` | Block size of the fused add + RMS norm + q8 kernel: 256, 512 or 1024. | Tuning. | debug |
 | `G9_NORM_PF` | 1 | The fused add + RMS norm + q8 kernel (1024 threads) loads its strides before the sum of squares. `0`: the plain loop (same results). | A/B. | stable |
 
@@ -78,6 +79,7 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | `G9_INK_SMALL` | 1 | Inkling decode: k_ctl_out16 (16 outputs a 64-thread block) for the loop controls. `0`: k_ctl_out (same results). | A/B. | stable |
 | `G9_INK_FUSE` | 1 | Inkling decode merged launches: q + gate and k + v matvec pairs, k_kvqr, attention writing the q8_1 input of attn_output. `0`: separate launches (same results). | A/B. | stable |
 | `G9_INK_CONVF` | 1 | Inkling decode: post convs computed inside the next depth-mix dot kernel. `0`: separate k_conv launches (same results). | A/B. | stable |
+| `G9_INK_MOESF` | 1 | Inkling decode: the expert sum computed by the next depth-mix blocks with the post conv (no k_moe_sum launch). `0`: k_moe_sum (same results). | A/B. | stable |
 
 ## Generation tools (g9-gen, g9-server)
 

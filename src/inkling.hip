@@ -111,7 +111,10 @@ __device__ __forceinline__ float conv1(const float * __restrict__ x, const float
                                        const float * __restrict__ d, float scale);
 // a post conv folded into the depth mix (decode): the last state is out = res + conv(x) (k_conv's arithmetic, state
 // shifted), computed by the blocks of that state and written before its dot products. x null: none.
-struct ConvP { const float * x; const float * w; float * st; const float * res; float scale; };
+// dn set: x is first written as the expert sum of k_moe_sum (one token: x[i] = sum over slots z, in order, of
+// (mw[z] * sc[ids[z]]) * dn[z][i]) by the same thread, then the conv reads it.
+struct ConvP { const float * x; const float * w; float * st; const float * res; float scale;
+               const float * dn; const int * ids; const float * mw; const float * sc; int K; };
 __global__ void k_ares_dot(Ptrs st, const float * __restrict__ q, int nq, int n, float * __restrict__ part, ConvP cv) {
     __shared__ float sh[5][4];
     const int s = blockIdx.x, ch = blockIdx.y, CH = gridDim.y, t = blockIdx.z, i = ch * 256 + threadIdx.x;
@@ -119,6 +122,12 @@ __global__ void k_ares_dot(Ptrs st, const float * __restrict__ q, int nq, int n,
     if (i < n) {
         float v;
         if (cv.x && s == (int) gridDim.x - 1) {
+            if (cv.dn) {
+                float m = 0.0f;
+                for (int z = 0; z < cv.K; ++z) m += (cv.mw[z] * (cv.sc ? cv.sc[cv.ids[z]] : 1.0f)) * cv.dn[(int64_t) z * n + i];
+                const_cast<float *>(cv.x)[i] = m;
+                __threadfence_block();
+            }
             const float y = conv1(cv.x, cv.w, cv.st, n, i, nullptr, cv.scale);
             v = cv.res ? cv.res[i] + y : y;
             const_cast<float *>(st.p[s])[i] = v;
@@ -837,7 +846,11 @@ void Inkling::attn_res(const std::vector<const float *> & states, const float * 
     const int S = (int) states.size(), n = c_.n_embd, CH = (int) nb(n);
     ConvP cv{};
     if (pend_.out) {
-        if (nt_ == 1 && states.back() == pend_.out) { cv = ConvP{pend_.x, pend_.w, pend_.st, pend_.res, pend_.scale}; pend_ = PendConv{}; }
+        if (nt_ == 1 && states.back() == pend_.out) {
+            const PendMoe & m = pend_.m;
+            cv = ConvP{pend_.x, pend_.w, pend_.st, pend_.res, pend_.scale, m.dn, m.ids, m.w, m.sc, m.K};
+            pend_ = PendConv{};
+        }
         else flush();
     }
     k_ares_dot<<<dim3(S, CH, nt_), 256, 0, st_>>>(ps, q, nq, n, ares_.as<float>(), cv);
@@ -892,20 +905,31 @@ void Inkling::mvx(const DevMat & W, const float * x, float * out) {
     mv_q8(W, 0, q8_.p, K / QK8, out, W.L.N, nt_, st_);
 }
 
+void Inkling::moe_sum(const PendMoe & m) {
+    k_moe_sum<<<dim3(nb(c_.n_embd), 1), 256, 0, st_>>>(m.dn, m.K, c_.n_embd, m.ids, m.w, m.sc, nullptr, m.out);
+}
+
 void Inkling::flush() {
+    if (pmoe_.out) { moe_sum(pmoe_); pmoe_ = PendMoe{}; }
     if (!pend_.out) return;
     const PendConv p = pend_;
     pend_ = PendConv{};
+    if (p.m.out) moe_sum(p.m);
     k_conv<<<nb(c_.n_embd), 256, 0, st_>>>(p.x, p.w, p.st, c_.n_embd, nullptr, 1, p.scale, p.out, p.res, 1);
 }
 
 void Inkling::conv(const float * x, const float * w, float * st, int C, const float * dyn, int heads, float * out, const float * res) {
     const float scale = 1.0f / sqrtf((dyn ? 2.0f : 1.0f) * c_.l_cache + 1.0f);
+    const PendMoe pm = pmoe_;   // a pending expert sum: taken by this conv when it is its input, else launched
+    pmoe_ = PendMoe{};
     flush();
     if (convf_ && nt_ == 1 && !dyn && C == c_.n_embd) {   // decode: left for the next depth mix to compute (see flush)
         pend_ = PendConv{x, w, st, res, out, scale};
+        if (pm.out == x) pend_.m = pm;
+        else if (pm.out) moe_sum(pm);
         return;
     }
+    if (pm.out) moe_sum(pm);
     if (nt_ > 1 && !dyn) {   // prefill: the tokens in parallel, then the state shift
         k_conv_n<<<dim3(nb(C), nt_), 256, 0, st_>>>(x, w, st, C, scale, out, res);
         k_conv_shift<<<nb(C), 256, 0, st_>>>(x, nt_, st, C);
@@ -1014,7 +1038,9 @@ void Inkling::moe(int blk, const float * x, const void * xq, float * out) {
             fprintf(stderr, "check blk %d slot %d expert %d (%s): down max diff %g (max %g)\n", blk, z, hid[z], ggml_type_name(Wdn.L.type), md, mr);
         }
     }
-    k_moe_sum<<<dim3(nb(E), 1), 256, 0, st_>>>(dn_.as<float>(), K, E, ids, wts, sdn, nullptr, out);
+    const PendMoe m{dn_.as<float>(), ids, wts, sdn, K, out};
+    if (moesf_ && convf_ && nt_ == 1 && !check) pmoe_ = m;   // decode: left for the post conv (see conv)
+    else moe_sum(m);
 }
 
 // one visit: the stream curp_ in and out (pool rows). blocks_ / the pool are managed by forward().

@@ -256,6 +256,38 @@ template <> struct Fast<GGML_TYPE_Q8_0> {
     }
 };
 
+// ---- NVFP4 (64-weight blocks, g = 1): d[4] (ue4m3, one a 16 weights)@0, qs[32]@4
+// generic: 2 vec_dot calls (iqs 0, 4), each 2 16-sub-blocks: sum += (ue4m3(d[is]) * dy) * sumi; the ue4m3 values come
+// from an LDS table filled with ggml's own conversion (bit-identical), the fp4 values from tab16 (kvalues_fp4)
+template <> struct Fast<GGML_TYPE_NVFP4> {
+    static constexpr bool ok = true;
+    static constexpr int lds_words = 256;
+    static __device__ void init(uint32_t * lds) {
+        for (int i = threadIdx.x; i < 256; i += blockDim.x) lds[i] = __float_as_uint(ggml_cuda_ue4m3_to_fp32((uint8_t) i));
+    }
+    template <int BO> static __device__ __forceinline__ float block(const uint32_t * w, const CAS int * yq, const uint32_t * lds) {
+        const uint32_t t[4] = {0x03020100u, 0x0C080604u, 0xFDFEFF00u, 0xF4F8FAFCu};   // kvalues_fp4
+        float s = 0.0f;
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            float c = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int is = 2 * h + i, ib = is >> 1, i8 = (is & 1) * 4;
+                const uint32_t q0 = rd32(BO + 4 + 8 * is), q1 = rd32(BO + 8 + 8 * is);
+                int sumi = __builtin_amdgcn_sdot4(tab16(q0 & 0x0F0F0F0Fu, t), YQ(ib, i8 + 0), 0, false);
+                sumi = __builtin_amdgcn_sdot4(tab16((q0 >> 4) & 0x0F0F0F0Fu, t), YQ(ib, i8 + 2), sumi, false);
+                sumi = __builtin_amdgcn_sdot4(tab16(q1 & 0x0F0F0F0Fu, t), YQ(ib, i8 + 1), sumi, false);
+                sumi = __builtin_amdgcn_sdot4(tab16((q1 >> 4) & 0x0F0F0F0Fu, t), YQ(ib, i8 + 3), sumi, false);
+                const float d = __uint_as_float(lds[rd8(BO + is)]) * YD(ib);
+                c += d * (float) sumi;
+            }
+            s += c;
+        }
+        return s;
+    }
+};
+
 // ---- multi-column bodies (ruby, MTP verify): each 4-weight group is decoded once (grid lookup, signs) and dotted
 // against all NT columns. Per column the integer sums and the float order (s += d * dy * sumi over the 8 sub-blocks,
 // then acc += s) are Fast<T>::block's, so every column is bit-identical to the one-column kernel.
@@ -521,6 +553,23 @@ static __device__ __forceinline__ void fast_blocks(const uint8_t * sb, int lane,
     }
 }
 
+// a whole superblock already in registers: its G blocks' products in block order (as fast_blocks)
+template <ggml_type T, int NT, int V, int B, int G, int BS, int BPQ, int W>
+static __device__ __forceinline__ void fast_sb(const uint32_t * wv, const CAS int * y0, int64_t ystride, int64_t yoff, float (&acc)[NT],
+                                               const uint32_t * lds) {
+    if constexpr (B < G) {
+        fast_blk<T, NT, V, B * BS>(wv, y0 + (yoff + B * BPQ) * 9, ystride, lds, acc);
+        fast_sb<T, NT, V, B + 1, G, BS, BPQ, W>(wv, y0, ystride, yoff, acc, lds);
+    }
+}
+
+// one column, Q8_0 and NVFP4 (IQ4_NL measured slower with it: Inkling GSQ expert down 21.6 -> 23.9 us): the next superblock's words are loaded
+// before this one's products (two register sets), so a wave keeps a load in flight while it computes. The products
+// and their order are fast_blocks', so the output is unchanged. G9_FAST_PF=0 at build time: off.
+#ifndef G9_FAST_PF
+#define G9_FAST_PF 1
+#endif
+
 // the multi-column tail (a partial superblock group): one block's words at a time (dword layout of the tail), so the
 // tail does not set the kernel's VGPR count
 template <ggml_type T, int NT, int V, int B, int G, int BS, int BPQ, int W>
@@ -580,8 +629,23 @@ static __device__ __forceinline__ void mv_fast_body(const uint8_t * __restrict__
     float acc[NT];
 #pragma unroll
     for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
-    for (int j = wg; j < nsb_full; j += SG)
-        fast_blocks<T, NT, V, 0, G, BS, BPQ, W>(base + (size_t) j * W * 256, lane, y0, ystride, (int64_t) j * G * BPQ, acc, lds);
+    if constexpr (G9_FAST_PF && NT == 1 && (T == GGML_TYPE_Q8_0 || T == GGML_TYPE_NVFP4)) {
+        uint32_t wa[W], wb[W];
+        int j = wg;
+        if (j < nsb_full) load_words<W, 0, W>(base + (size_t) j * W * 256, lane, wa);
+        while (j < nsb_full) {
+            const int j1 = j + SG;
+            if (j1 < nsb_full) load_words<W, 0, W>(base + (size_t) j1 * W * 256, lane, wb);
+            fast_sb<T, NT, V, 0, G, BS, BPQ, W>(wa, y0, ystride, (int64_t) j * G * BPQ, acc, lds);
+            if (j1 >= nsb_full) break;
+            const int j2 = j1 + SG;
+            if (j2 < nsb_full) load_words<W, 0, W>(base + (size_t) j2 * W * 256, lane, wa);
+            fast_sb<T, NT, V, 0, G, BS, BPQ, W>(wb, y0, ystride, (int64_t) j1 * G * BPQ, acc, lds);
+            j = j2;
+        }
+    } else
+        for (int j = wg; j < nsb_full; j += SG)
+            fast_blocks<T, NT, V, 0, G, BS, BPQ, W>(base + (size_t) j * W * 256, lane, y0, ystride, (int64_t) j * G * BPQ, acc, lds);
     if (rem && wg == nsb_full % SG) {
         const int j = nsb_full;
         const uint8_t * sb = base + (size_t) j * W * 256;

@@ -98,8 +98,14 @@ private:
     bool fuse_ = !getenv("G9_INK_FUSE") || atoi(getenv("G9_INK_FUSE")) != 0;
     // decode post convs (attn / ffn, C = n_embd) left pending and computed inside the next depth mix's dot kernel (the
     // blocks of its last state, which is the conv output); anything else flushes it first. G9_INK_CONVF=0: off (A/B).
-    struct PendConv { const float * x = nullptr; const float * w = nullptr; float * st = nullptr; const float * res = nullptr; float * out = nullptr; float scale = 0.0f; };
+    // decode: the expert sum (k_moe_sum) left pending too; the next conv whose input it is takes it (computed in the
+    // same depth-mix blocks, k_moe_sum's arithmetic, before the conv); anything else launches it. G9_INK_MOESF=0: off.
+    struct PendMoe { const float * dn = nullptr; const int * ids = nullptr; const float * w = nullptr; const float * sc = nullptr; int K = 0; float * out = nullptr; };
+    struct PendConv { const float * x = nullptr; const float * w = nullptr; float * st = nullptr; const float * res = nullptr; float * out = nullptr; float scale = 0.0f; PendMoe m; };
     PendConv pend_;
+    PendMoe pmoe_;
+    bool moesf_ = !getenv("G9_INK_MOESF") || atoi(getenv("G9_INK_MOESF")) != 0;
+    void moe_sum(const PendMoe & m);
     bool convf_ = !getenv("G9_INK_CONVF") || atoi(getenv("G9_INK_CONVF")) != 0;
     hipGraph_t graph_ = nullptr;
     hipGraphExec_t gexec_ = nullptr;
