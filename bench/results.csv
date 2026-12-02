@@ -345,3 +345,7 @@ date,commit,model,metric,value,fork_value,kld_mean,ctx,power_w,notes
 2026-12-02,d6d69f0,Inkling-UD-Q4_K_XL,decode,73.6,,0.005823,1557,190,(opt-in) 1557-token prompt; below the split threshold; 2 rounds 73.6 73.0; SMIN 512 74.4 74.3 but 12K 64.8 65.2 vs 65.7 65.9: not taken
 2026-12-02,d6d69f0,Inkling-UD-Q4_K_XL,decode,81.8,,0.005823,0,190,(opt-in) parallel attention branches (k + v on a side stream): dropped; same session 3 rounds 82.4 81.8 81.8 vs off 83.8 84.5 84.4; GSQ 78.8 vs 78.3; rocprof trace hung with it on
 2026-12-02,d6d69f0,Qwen3.8-27B-UD-IQ3_XXS,decode,38.7,,0.000521,0,190,GDN head state rows loaded first; same session tg128 2 rounds 38.7 38.7 vs G9_GDN_PF=0 38.6 38.6 vs previous build 38.4 38.6; Huihui 35.4 35.3 vs 35.1 35.3; KLD identical
+2026-12-02,d6d69f0,Inkling-UD-Q4_K_XL,decode,83.1,,0.005823,0,190,maya-ik2 A/B on the same prompt ids (G9_DUMP_IDS); 3 rounds ruby 82.9 83.0 83.4 vs maya 81.70 83.22 83.12: tie (+0.5 %)
+2026-12-02,d6d69f0,Inkling-UD-Q4_K_XL,decode,71.3,,0.005823,6225,190,maya-ik2 A/B at a 6225-token prompt; 3 rounds ruby 71.4 71.3 71.1 vs maya 80.33 80.71 80.08: maya +13 % (fp8 KV and 64-key attention blocks)
+2026-12-02,6b23fdc,Inkling-UD-Q4_K_XL,decode,72.0,,0.003428,6225,190,head-major KV cache; same session 2 rotated rounds 72.0 72.0 vs d6d69f0 70.9 70.6; short 83.9 84.0 vs 83.6 82.7; KLD and text identical (UD GSQ 16K)
+2026-12-02,6b23fdc,Inkling-UD-Q4_K_XL,decode,83.9,,0.005823,0,190,after the reset/memset hardening rebuild; 2 runs 83.8 84.0; text identical to the head-major gate; KLD identical

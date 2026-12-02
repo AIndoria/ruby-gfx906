@@ -466,20 +466,25 @@ At long context:
 
 | | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
 |---|--:|--:|--:|--:|---|
-| Decode | **83.6** |  |  | 0.00582 | 2026-12-02 · `d6d69f0` |
+| Decode | **83.9** |  |  | 0.00582 | 2026-12-02 · `6b23fdc` |
 | kld | **0.005823** |  |  | 0.00582 | 2026-12-01 · `9eed694` |
 
 At long context:
 
 | | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
 |---|--:|--:|--:|--:|---|
+| Decode at 6K | **72** |  |  | 0.00343 | 2026-12-02 · `6b23fdc` |
 | Decode at 12K | **68.4** |  |  | 0.00343 | 2026-12-02 · `d6d69f0` |
 | prefill at 0K | **200.3** |  |  | 0.00582 | 2026-12-01 · `f9d5097` |
 
-<details><summary>All 29 runs</summary>
+<details><summary>All 33 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-02 | `6b23fdc` | Decode | empty | 83.9 |  | 0.00582 | after the reset/memset hardening rebuild; 2 runs 83.8 84.0; text identical to the head-major gate; KLD identical |
+| 2026-12-02 | `6b23fdc` | Decode | 6K | 72 |  | 0.00343 | head-major KV cache; same session 2 rotated rounds 72.0 72.0 vs d6d69f0 70.9 70.6; short 83.9 84.0 vs 83.6 82.7; KLD and text identical (UD GSQ 16K) |
+| 2026-12-02 | `d6d69f0` | Decode | 6K | 71.3 |  | 0.00582 | maya-ik2 A/B at a 6225-token prompt; 3 rounds ruby 71.4 71.3 71.1 vs maya 80.33 80.71 80.08: maya +13 % (fp8 KV and 64-key attention blocks) |
+| 2026-12-02 | `d6d69f0` | Decode | empty | 83.1 |  | 0.00582 | maya-ik2 A/B on the same prompt ids (G9_DUMP_IDS); 3 rounds ruby 82.9 83.0 83.4 vs maya 81.70 83.22 83.12: tie (+0.5 %) |
 | 2026-12-02 | `d6d69f0` | Decode | empty | 81.8 |  | 0.00582 | (opt-in) parallel attention branches (k + v on a side stream): dropped; same session 3 rounds 82.4 81.8 81.8 vs off 83.8 84.5 84.4; GSQ 78.8 vs 78.3; rocprof trace hung with it on |
 | 2026-12-02 | `d6d69f0` | Decode | 2K | 73.6 |  | 0.00582 | (opt-in) 1557-token prompt; below the split threshold; 2 rounds 73.6 73.0; SMIN 512 74.4 74.3 but 12K 64.8 65.2 vs 65.7 65.9: not taken |
 | 2026-12-02 | `d6d69f0` | Decode | 12K | 68.4 |  | 0.00343 | attention split 8 ways past 2048 keys; prompt 12449 tokens decode 128; order new off off new: 68.4 / 62.4 61.5 / 65.5; 16K decode KLD 0.003335 -> 0.003428 |
