@@ -51,6 +51,7 @@ private:
         DevBuf conv;          // fp32 [3 taps][k | v | attn out | ffn out channels]
     };
     void layer(int vi, const float * const * msgs);
+    void flush();                                           // launch a pending post conv (pend_)
     void run(const float * in, int nt, bool all);           // the forward pass on the embedded rows in (device), n_past_ unchanged        // curp_ <- visit vi on curp_ (msgs: 4 messages or null)
     float * pool_new();                                    // fresh [T][n_embd] rows for this chunk (stream / block states)
     void attn_res(const std::vector<const float *> & states, const float * q, int nq, float * out);   // out [nq][T][n]
@@ -95,6 +96,11 @@ private:
     // decode launches merged: q + gate and k + v pairs (mv_q8_pair), k_kv + k_qr (k_kvqr), the attn_output q8_1 written
     // by k_attn. G9_INK_FUSE=0: separate launches (A/B). All bit-identical.
     bool fuse_ = !getenv("G9_INK_FUSE") || atoi(getenv("G9_INK_FUSE")) != 0;
+    // decode post convs (attn / ffn, C = n_embd) left pending and computed inside the next depth mix's dot kernel (the
+    // blocks of its last state, which is the conv output); anything else flushes it first. G9_INK_CONVF=0: off (A/B).
+    struct PendConv { const float * x = nullptr; const float * w = nullptr; float * st = nullptr; const float * res = nullptr; float * out = nullptr; float scale = 0.0f; };
+    PendConv pend_;
+    bool convf_ = !getenv("G9_INK_CONVF") || atoi(getenv("G9_INK_CONVF")) != 0;
     hipGraph_t graph_ = nullptr;
     hipGraphExec_t gexec_ = nullptr;
 };

@@ -107,12 +107,23 @@ struct Ptrs { const float * p[MAXS]; };
 // attention residual over the depth: states s (S of them, [T][n]) each RMS-normed (no weight), for each of nq
 // queries q_j: softmax_s(q_j . norm(s) / sqrt(n)), out_j = sum_s p * norm(s).
 // Pass 1, blocks (state s, chunk ch of 256, token t): part[t][s][ch][0] = the chunk's sum of squares, [1 + j] = q_j . s.
-__global__ void k_ares_dot(Ptrs st, const float * __restrict__ q, int nq, int n, float * __restrict__ part) {
+__device__ __forceinline__ float conv1(const float * __restrict__ x, const float * __restrict__ w, float * __restrict__ st, int C, int c,
+                                       const float * __restrict__ d, float scale);
+// a post conv folded into the depth mix (decode): the last state is out = res + conv(x) (k_conv's arithmetic, state
+// shifted), computed by the blocks of that state and written before its dot products. x null: none.
+struct ConvP { const float * x; const float * w; float * st; const float * res; float scale; };
+__global__ void k_ares_dot(Ptrs st, const float * __restrict__ q, int nq, int n, float * __restrict__ part, ConvP cv) {
     __shared__ float sh[5][4];
     const int s = blockIdx.x, ch = blockIdx.y, CH = gridDim.y, t = blockIdx.z, i = ch * 256 + threadIdx.x;
     float a[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     if (i < n) {
-        const float v = st.p[s][(int64_t) t * n + i];
+        float v;
+        if (cv.x && s == (int) gridDim.x - 1) {
+            const float y = conv1(cv.x, cv.w, cv.st, n, i, nullptr, cv.scale);
+            v = cv.res ? cv.res[i] + y : y;
+            const_cast<float *>(st.p[s])[i] = v;
+        } else
+            v = st.p[s][(int64_t) t * n + i];
         a[0] = v * v;
 #pragma unroll
         for (int j = 0; j < 4; ++j) if (j < nq) a[1 + j] = q[(int64_t) j * n + i] * v;
@@ -814,7 +825,12 @@ void Inkling::attn_res(const std::vector<const float *> & states, const float * 
     Ptrs ps{};
     for (size_t i = 0; i < states.size(); ++i) ps.p[i] = states[i];
     const int S = (int) states.size(), n = c_.n_embd, CH = (int) nb(n);
-    k_ares_dot<<<dim3(S, CH, nt_), 256, 0, st_>>>(ps, q, nq, n, ares_.as<float>());
+    ConvP cv{};
+    if (pend_.out) {
+        if (nt_ == 1 && states.back() == pend_.out) { cv = ConvP{pend_.x, pend_.w, pend_.st, pend_.res, pend_.scale}; pend_ = PendConv{}; }
+        else flush();
+    }
+    k_ares_dot<<<dim3(S, CH, nt_), 256, 0, st_>>>(ps, q, nq, n, ares_.as<float>(), cv);
     k_ares_out<<<dim3(CH, nt_), 256, 0, st_>>>(ps, S, CH, ares_.as<float>(), nq, n, 1e-6f, out);
 }
 
@@ -866,8 +882,20 @@ void Inkling::mvx(const DevMat & W, const float * x, float * out) {
     mv_q8(W, 0, q8_.p, K / QK8, out, W.L.N, nt_, st_);
 }
 
+void Inkling::flush() {
+    if (!pend_.out) return;
+    const PendConv p = pend_;
+    pend_ = PendConv{};
+    k_conv<<<nb(c_.n_embd), 256, 0, st_>>>(p.x, p.w, p.st, c_.n_embd, nullptr, 1, p.scale, p.out, p.res, 1);
+}
+
 void Inkling::conv(const float * x, const float * w, float * st, int C, const float * dyn, int heads, float * out, const float * res) {
     const float scale = 1.0f / sqrtf((dyn ? 2.0f : 1.0f) * c_.l_cache + 1.0f);
+    flush();
+    if (convf_ && nt_ == 1 && !dyn && C == c_.n_embd) {   // decode: left for the next depth mix to compute (see flush)
+        pend_ = PendConv{x, w, st, res, out, scale};
+        return;
+    }
     if (nt_ > 1 && !dyn) {   // prefill: the tokens in parallel, then the state shift
         k_conv_n<<<dim3(nb(C), nt_), 256, 0, st_>>>(x, w, st, C, scale, out, res);
         k_conv_shift<<<nb(C), 256, 0, st_>>>(x, nt_, st, C);
@@ -991,6 +1019,7 @@ void Inkling::layer(int vi, const float * const * msgs) {
     // attention inputs
     const float * in[3] = {inp, inp, inp};
     float * in3 = in3_.as<float>();
+    if (b == 0) flush();
     if (b > 0) {
         const int nq = vs.swa ? 1 : 3;
         std::vector<const float *> st = blocks; st.push_back(inp);
@@ -1178,6 +1207,7 @@ void Inkling::run(const float * in, int nt, bool all) {
     rms_q8(1, xs, ow, inp_.as<float>(), q8n_.p);
     mvq(M("output.weight"), inp_.as<float>(), q8n_.p, logit_.as<float>());
     k_softcap<<<nb((int64_t) nt_ * c.n_vocab), 256, 0, st_>>>(logit_.as<float>(), (int64_t) nt_ * c.n_vocab, c.softcap);
+    flush();
 }
 
 void Inkling::logits_to_host(float * out) const {
