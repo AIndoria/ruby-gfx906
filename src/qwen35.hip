@@ -52,7 +52,7 @@ __global__ void k_rmsnorm(const float * __restrict__ x, const float * __restrict
 // xo = t + xi (t may be null: xo unused); y = xo * rsqrt(mean(xo^2) + eps) * w, written fp32 and as q8_1 (ggml-cuda
 // quantize_q8_1 math). Every block computes the full sum of squares in the same order (so all agree) and writes its
 // own BS elements; xi and xo are different buffers, so no block reads what another wrote.
-template <int BS>
+template <int BS, bool PF = true>
 __global__ void __launch_bounds__(BS) k_add_norm_q8(const float * __restrict__ xi, const float * __restrict__ t, float * __restrict__ xo,
                                                     const float * __restrict__ w, float * __restrict__ y, block_q8_1 * __restrict__ yq, int n, float eps) {
     __shared__ float sh[BS / 64];
@@ -61,7 +61,16 @@ __global__ void __launch_bounds__(BS) k_add_norm_q8(const float * __restrict__ x
         xi += ro; if (t) t += ro; xo += ro; y += ro; yq += ro / 32;
     }
     float s = 0.0f;
-    for (int i = threadIdx.x; i < n; i += BS) { const float v = t ? t[i] + xi[i] : xi[i]; s += v * v; }
+    if (PF) {   // the loads of U strides issued before the adds: the same sums in the same order (kernel lab 5)
+        constexpr int U = (8192 + BS - 1) / BS;
+        float a[U], b[U];
+#pragma unroll
+        for (int u = 0; u < U; ++u) { const int i = threadIdx.x + u * BS; a[u] = i < n ? xi[i] : 0.0f; b[u] = i < n && t ? t[i] : 0.0f; }
+#pragma unroll
+        for (int u = 0; u < U; ++u) if (threadIdx.x + u * BS < n) { const float v = t ? b[u] + a[u] : a[u]; s += v * v; }
+        for (int i = threadIdx.x + U * BS; i < n; i += BS) { const float v = t ? t[i] + xi[i] : xi[i]; s += v * v; }
+    } else
+        for (int i = threadIdx.x; i < n; i += BS) { const float v = t ? t[i] + xi[i] : xi[i]; s += v * v; }
     s = block_sum<BS>(s, sh);
     const float scale = rsqrtf(s / n + eps);
     const int i = blockIdx.x * BS + threadIdx.x;   // n % 32 == 0: whole 32-groups are in or out
@@ -1654,9 +1663,11 @@ void Qwen35::norm_q8(const float * add, const float * w, int nt) {
     const int E = c_.n_embd;
     float * xi = xres_[cur_].as<float>(), * xo = xres_[cur_ ^ 1].as<float>();
     static const int nbs = getenv("G9_NORM_BS") ? atoi(getenv("G9_NORM_BS")) : 1024;
+    static const bool npf = !getenv("G9_NORM_PF") || atoi(getenv("G9_NORM_PF")) != 0;   // 0: the plain sum loop (A/B)
     if (nbs == 256) k_add_norm_q8<256><<<dim3((E + 255) / 256, nt), 256, 0, st_>>>(xi, add, xo, w, xn_.as<float>(), (block_q8_1 *) q8_.p, E, c_.eps);
     else if (nbs == 512) k_add_norm_q8<512><<<dim3((E + 511) / 512, nt), 512, 0, st_>>>(xi, add, xo, w, xn_.as<float>(), (block_q8_1 *) q8_.p, E, c_.eps);
-    else k_add_norm_q8<1024><<<dim3((E + 1023) / 1024, nt), 1024, 0, st_>>>(xi, add, xo, w, xn_.as<float>(), (block_q8_1 *) q8_.p, E, c_.eps);
+    else if (npf) k_add_norm_q8<1024><<<dim3((E + 1023) / 1024, nt), 1024, 0, st_>>>(xi, add, xo, w, xn_.as<float>(), (block_q8_1 *) q8_.p, E, c_.eps);
+    else k_add_norm_q8<1024, false><<<dim3((E + 1023) / 1024, nt), 1024, 0, st_>>>(xi, add, xo, w, xn_.as<float>(), (block_q8_1 *) q8_.p, E, c_.eps);
     if (add) cur_ ^= 1;
     q8_src_ = xn_.as<float>();
 }

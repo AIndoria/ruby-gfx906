@@ -32,7 +32,9 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | `G9_WAVES` | `960` | Target waves per v4 matvec; sets the K-split of small matrices. | Tuning. | experimental |
 | `G9_NO_GLU` | unset | Turns off the fused gate + up + SwiGLU ROW kernel (separate gate / up matvecs plus a SiLU kernel). | A/B. | debug |
 | `G9_NO_FUSE` | unset | Turns off fusion: the fused GDN head (bf16 alpha / beta rows) and the other fused decode paths. | A/B, or a file whose fusion fails. | debug |
+| `G9_PAIR` | 1 | `mv_q8_pair`: two one-column fast matvecs (same type and layout) in one launch. `0`: two launches. | A/B. | stable |
 | `G9_NORM_BS` | `1024` | Block size of the fused add + RMS norm + q8 kernel: 256, 512 or 1024. | Tuning. | debug |
+| `G9_NORM_PF` | 1 | The fused add + RMS norm + q8 kernel (1024 threads) loads its strides before the sum of squares. `0`: the plain loop (same results). | A/B. | stable |
 
 ## Attention and KV cache
 
@@ -71,6 +73,11 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | `G9_INK_CHECK` | unset | On the first token of a sequence, runs each selected expert alone (`mv_q8`, one launch each) next to the grouped launch (`mv_q8_ids`) and prints the max difference of the gate_up and down outputs for every layer and slot. Syncs the host. | Checking the grouped expert kernels on a new file or type (expected: 0). | debug |
 | `G9_INK_UB` | 128 | The most tokens an Inkling forward takes: the prompt chunk in g9-gen and g9-server and the --prefill chunk in g9-kld. 1 = the prompt token by token through the decode path. | Comparing prefill with decode (they give the same logits). | tuning |
 | `G9_INK_MOE_LOOP` | unset | Inkling prefill: the experts one launch each (mv_q8 multi-column) instead of the grouped item launch. | Checking mv_q8_items on a new file or type (the KLD must not change). | debug |
+| `G9_INK_GRAPH` | 1 | Inkling decode (one token) as a captured hipGraph, replayed each token (the input row and position copied into a staging buffer first). `0`: plain launches. `G9_INK_CHECK` turns it off. | A/B. | stable |
+| `G9_INK_MVMULTI` | 1 | Inkling decode: the fp32 matvecs that share an input in one launch (k_mv_f32_multi). `0`: a launch each. | A/B. | stable |
+| `G9_INK_SMALL` | 1 | Inkling decode: k_ctl_out16 (16 outputs a 64-thread block) for the loop controls. `0`: k_ctl_out (same results). | A/B. | stable |
+| `G9_INK_FUSE` | 1 | Inkling decode merged launches: q + gate and k + v matvec pairs, k_kvqr, attention writing the q8_1 input of attn_output. `0`: separate launches (same results). | A/B. | stable |
+| `G9_INK_CONVF` | 1 | Inkling decode: post convs computed inside the next depth-mix dot kernel. `0`: separate k_conv launches (same results). | A/B. | stable |
 
 ## Generation tools (g9-gen, g9-server)
 
