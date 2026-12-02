@@ -420,7 +420,7 @@ At long context:
 
 | | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
 |---|--:|--:|--:|--:|---|
-| Decode | **68.7** |  |  | 0.00484 | 2026-12-02 · `beb31a2` |
+| Decode | **75.9** |  |  | 0.00484 | 2026-12-02 · `f4a4378` |
 | kld | **0.004844** |  |  | 0.00484 | 2026-12-01 · `9eed694` |
 
 At long context:
@@ -429,10 +429,11 @@ At long context:
 |---|--:|--:|--:|--:|---|
 | prefill at 0K | **161.9** |  |  | 0.00484 | 2026-12-01 · `f9d5097` |
 
-<details><summary>All 21 runs</summary>
+<details><summary>All 22 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-02 | `f4a4378` | Decode | empty | 75.9 |  | 0.00484 | small kernels + merged launches + post convs in the depth mix; same session interleaved with beb31a2 and each switch off; 2 rounds; 256 generated; --temp 0 text identical; 75.9 and 75.9; beb31a2 68.7 and 68.7; SMALL=0 71.9/72.4 FUSE=0 74.3/73.9 CONVF=0 75.0/74.8 |
 | 2026-12-02 | `beb31a2` | Decode | empty | 68.7 |  | 0.00484 | decode as one graph; previous binary (e62a45c) / G9_INK_GRAPH=0 / graph interleaved; 2 rounds; 256 generated; --temp 0 text identical; 68.6 and 68.8; previous 66.8 and 68.5; graph off 68.1 and 68.2 |
 | 2026-12-02 | `e62a45c` | Decode | empty | 67.7 |  | 0.00484 | fp32 projections in one launch; interleaved with the previous binary (ba41d3a build); 2 rounds; 256 generated; text identical; 68.2 and 67.2; previous 66.9 and 66.9 |
 | 2026-12-02 | `ba41d3a` | Decode | empty | 67.1 |  | 0.00484 | Fast Q8_0 matvec; interleaved with the previous binary (4fb35ef build); 2 rounds; 256 generated; text identical; previous 65.7 and 65.9 |
@@ -461,7 +462,7 @@ At long context:
 
 | | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
 |---|--:|--:|--:|--:|---|
-| Decode | **71.8** |  |  | 0.00582 | 2026-12-02 · `beb31a2` |
+| Decode | **83.4** |  |  | 0.00582 | 2026-12-02 · `f4a4378` |
 | kld | **0.005823** |  |  | 0.00582 | 2026-12-01 · `9eed694` |
 
 At long context:
@@ -470,10 +471,11 @@ At long context:
 |---|--:|--:|--:|--:|---|
 | prefill at 0K | **200.3** |  |  | 0.00582 | 2026-12-01 · `f9d5097` |
 
-<details><summary>All 21 runs</summary>
+<details><summary>All 22 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-02 | `f4a4378` | Decode | empty | 83.4 |  | 0.00582 | small kernels + merged launches + post convs in the depth mix; same session interleaved with beb31a2 and each switch off; 2 rounds; 256 generated; --temp 0 text identical; 83.3 and 83.4; beb31a2 72.3 and 72.1; SMALL=0 79.5/78.5 FUSE=0 79.2/78.3 CONVF=0 81.6/81.7; maya-ik2 81.8 and 83.1 on 12-01 |
 | 2026-12-02 | `beb31a2` | Decode | empty | 71.8 |  | 0.00582 | decode as one graph; previous binary (e62a45c) / G9_INK_GRAPH=0 / graph interleaved; 2 rounds; 256 generated; --temp 0 text identical; 71.7 and 71.9; previous 71.4 and 71.9; graph off 71.0 and 71.5 |
 | 2026-12-02 | `e62a45c` | Decode | empty | 71.9 |  | 0.00582 | fp32 projections in one launch; interleaved with the previous binary (ba41d3a build); 2 rounds; 256 generated; text identical; 71.9 and 71.9; previous 70.3 and 70.0 |
 | 2026-12-02 | `ba41d3a` | Decode | empty | 70.2 |  | 0.00582 | Fast Q8_0 matvec; interleaved with the previous binary (4fb35ef build); 2 rounds; 256 generated; text identical; 70.1 and 70.3; previous 57.3 and 57.4; maya-ik2 81.8 and 83.1 on 12-01 (playground settings) |
