@@ -23,8 +23,9 @@ struct FitPlan {
 // ckpt_per_slot: recurrent-state checkpoints a slot keeps in VRAM (g9-server); mtp_path: a separate MTP GGUF (--mtp-file)
 FitPlan fit_qwen(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path = "");
 
-// Inkling: n_ubatch the prefill chunk (InkOptions), ckpt the checkpoints kept in VRAM (g9-server)
-FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int ckpt);
+// Inkling: n_ubatch the prefill chunk (InkOptions), ckpt the checkpoints kept in VRAM (g9-server), kv_q8 the q8_0 KV
+// cache (G9_INK_KV=q8_0 counts too)
+FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int ckpt, bool kv_q8 = false);
 
 // The context to run with. ctx_given: the user passed --ctx (then too big is an error; the default is lowered to
 // what fits, with a note). Throws std::runtime_error with a readable message when nothing fits.

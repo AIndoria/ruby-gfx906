@@ -74,12 +74,12 @@ int main(int argc, char ** argv) {
     f.open(argv[1]);
     ModelConfig mc = load_config(f);
     if (mc.arch == Arch::INKLING) {   // Inkling 2 Mini: plain decode only (prompt token by token)
-        if (mtp_d || check_n || batch || depth || pp || !image.empty() || kv_q8) {
-            fprintf(stderr, "g9-gen: Inkling runs plain decode only (no --mtp, --check-n, --batch, --depth, --pp, --image, --kv)\n");
+        if (mtp_d || check_n || batch || depth || pp || !image.empty()) {
+            fprintf(stderr, "g9-gen: Inkling runs plain decode only (no --mtp, --check-n, --batch, --depth, --pp, --image)\n");
             return 1;
         }
         if ((int) toks.size() + n_gen > n_ctx) { fprintf(stderr, "prompt + n exceeds ctx %d\n", n_ctx); return 1; }
-        InkOptions io; io.n_ctx = n_ctx;   // the prompt in chunks of G9_INK_UB (128) tokens; 1: token by token
+        InkOptions io; io.n_ctx = n_ctx; io.kv_q8 = kv_q8;   // the prompt in chunks of G9_INK_UB (128) tokens; 1: token by token
         if (getenv("G9_INK_UB")) io.n_ubatch = atoi(getenv("G9_INK_UB"));
         try {
         Inkling m(f, mc.ink, io);

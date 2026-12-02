@@ -456,8 +456,24 @@ __device__ __forceinline__ float sum128(float v, float * sh) {
     return sh[0] + sh[1];
 }
 
+// q8_0 KV cache (G9_INK_KV=q8_0 / InkOptions::kv_q8): a K or V buffer holds int8 [n_head_kv][kv_rows][128] (element i
+// where the f16 cache has its half i), then f16 scales [n_head_kv][kv_rows][4], one a 32-dim block (scale i >> 5):
+// d = amax / 127, q = round(x / d) (ggml's q8_0 math, as Qwen's --kv q8_0). n: the int8 count, n_head_kv kv_rows 128.
+// Called by the 32 lanes of the block together (the D = 128 threads of a writer: a wave half a block).
+__device__ __forceinline__ void kv_put_q8(__half * c, int64_t i, float x, int64_t n) {
+    float am = fabsf(x);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor(am, o, 32));
+    const float d = am / 127.0f;
+    int8_t * qc = (int8_t *) c;
+    qc[i] = (int8_t) (am == 0.0f ? 0 : (int) roundf(x / d));
+    if ((i & 31) == 0) ((__half *) (qc + n))[i >> 5] = __float2half(d);
+}
+
 // K and V of T tokens, a block a (kv head, K or V), D = 128 threads, the tokens in order: conv (+ dynamic taps), then
 // K clip x thr / max(|x|, thr) or V rms norm, stored f16 into the cache row of position pos0 + t (ring: mod ring)
+// (Q8: quantized q8_0, kv_put_q8; kc / vc are then the int8 + scale buffers)
+template <bool Q8>
 __global__ void __launch_bounds__(128) k_kv(const float * __restrict__ kp, const float * __restrict__ vp, const float * __restrict__ wk,
         const float * __restrict__ wv, float * __restrict__ sk, float * __restrict__ sv, int HK, const float * __restrict__ dk,
         const float * __restrict__ dv, float scale, float thr, float eps, __half * __restrict__ kc, __half * __restrict__ vc, int pos0, int ring, int R, int T,
@@ -473,13 +489,15 @@ __global__ void __launch_bounds__(128) k_kv(const float * __restrict__ kp, const
         const float ss = sum128(y * y, sh);
         const int p = pos0 + t;
         const int64_t row = ((int64_t) (c / 128) * R + (ring ? p % ring : p)) * 128 + c % 128;   // head-major
-        if (isv) vc[row] = __float2half(y * rsqrtf(ss / 128 + eps));
+        if constexpr (Q8) kv_put_q8(isv ? vc : kc, row, isv ? y * rsqrtf(ss / 128 + eps) : y * (thr / fmaxf(sqrtf(ss), thr)), (int64_t) R * C);
+        else if (isv) vc[row] = __float2half(y * rsqrtf(ss / 128 + eps));
         else kc[row] = __float2half(y * (thr / fmaxf(sqrtf(ss), thr)));
         __syncthreads();   // sh is reused by the next token
     }
 }
 
 // prefill: k_kv with the tokens in parallel (blockIdx.y), the convs read-only (k_conv_shift afterwards)
+template <bool Q8>
 __global__ void __launch_bounds__(128) k_kv_n(const float * __restrict__ kp, const float * __restrict__ vp, const float * __restrict__ wk,
         const float * __restrict__ wv, const float * __restrict__ sk, const float * __restrict__ sv, int HK, const float * __restrict__ dk,
         const float * __restrict__ dv, float scale, float thr, float eps, __half * __restrict__ kc, __half * __restrict__ vc, int pos0, int ring, int R) {
@@ -491,7 +509,8 @@ __global__ void __launch_bounds__(128) k_kv_n(const float * __restrict__ kp, con
     const float ss = sum128(y * y, sh);
     const int p = pos0 + t;
     const int64_t row = ((int64_t) (c / 128) * R + (ring ? p % ring : p)) * 128 + c % 128;   // head-major
-    if (isv) vc[row] = __float2half(y * rsqrtf(ss / 128 + eps));
+    if constexpr (Q8) kv_put_q8(isv ? vc : kc, row, isv ? y * rsqrtf(ss / 128 + eps) : y * (thr / fmaxf(sqrtf(ss), thr)), (int64_t) R * C);
+    else if (isv) vc[row] = __float2half(y * rsqrtf(ss / 128 + eps));
     else kc[row] = __float2half(y * (thr / fmaxf(sqrtf(ss), thr)));
 }
 
@@ -527,6 +546,7 @@ __global__ void __launch_bounds__(128) k_qr(float * __restrict__ q, const float 
 }
 
 // decode: k_kv (blocks < 2 HK) and k_qr (the 2 H blocks after them) in one launch; the bodies are theirs (bit-identical)
+template <bool Q8>
 __global__ void __launch_bounds__(128) k_kvqr(const float * __restrict__ kp, const float * __restrict__ vp, const float * __restrict__ wk,
         const float * __restrict__ wv, float * __restrict__ sk, float * __restrict__ sv, int HK, const float * __restrict__ dk,
         const float * __restrict__ dv, float scale, float thr, float eps, __half * __restrict__ kc, __half * __restrict__ vc, int pos0, int ring, int R, int T,
@@ -546,7 +566,8 @@ __global__ void __launch_bounds__(128) k_kvqr(const float * __restrict__ kp, con
             const float ss = sum128(y * y, sh);
             const int p = pos0 + t;
             const int64_t row = ((int64_t) (c / 128) * R + (ring ? p % ring : p)) * 128 + c % 128;   // head-major
-            if (isv) vc[row] = __float2half(y * rsqrtf(ss / 128 + eps));
+            if constexpr (Q8) kv_put_q8(isv ? vc : kc, row, isv ? y * rsqrtf(ss / 128 + eps) : y * (thr / fmaxf(sqrtf(ss), thr)), (int64_t) R * C);
+            else if (isv) vc[row] = __float2half(y * rsqrtf(ss / 128 + eps));
             else kc[row] = __float2half(y * (thr / fmaxf(sqrtf(ss), thr)));
             __syncthreads();   // sh is reused by the next token
         }
@@ -584,7 +605,11 @@ __global__ void __launch_bounds__(128) k_kvqr(const float * __restrict__ kp, con
 // Split (decode, gridDim.z = nsp > 1, more than smin keys): block z takes a 64-aligned chunk of the keys, writes its
 // (max, sum, acc) to pbuf, and the last block of the head (counter cnt[h], reset by it) merges them with the sink.
 // SP false: the unsplit kernel only (SWA layers, prefill), the code of the kernel before the split.
-template <bool SP>
+// KQ: the cache. 0 f16 (the code before the q8_0 option). 1, 2: q8_0 (kv_put_q8): a lane's 32 dims are one block, its
+// K and V int8 (2 16-byte loads each) and both scales loaded at the top of the step; V dequantized (e x d_v x int8).
+// q.k: 1 the int8 K in f32 (x d_k after the 32 FMAs); 2 q quantized q8_0 too (a lane's 32 dims, once a block) and
+// q.k = d_q d_k sum sdot4 (llama.cpp's q8_0 attention, and Qwen's KD path, do the same).
+template <bool SP, int KQ>
 __global__ void __launch_bounds__(256) k_attn(const float * __restrict__ q, const __half * __restrict__ kc, const __half * __restrict__ vc,
         int HK, int gqa, int pos0, int nswa, int ring, int R, const float * __restrict__ tbl, int ext, const float * __restrict__ sink,
         float scale, const float * __restrict__ gate, float * __restrict__ o, const int * __restrict__ dpos, Q8B * __restrict__ oq,
@@ -605,17 +630,58 @@ __global__ void __launch_bounds__(256) k_attn(const float * __restrict__ q, cons
     float qr[DL], acc[DL];
 #pragma unroll
     for (int i = 0; i < DL; ++i) { qr[i] = q[h * D + part * DL + i]; acc[i] = 0.0f; }
+    int qi[KQ == 2 ? DL / 4 : 1];   // KQ 2: this lane's q, q8_0 (amax / 127, round(x / d), as kv_put_q8)
+    float qd = 0.0f;
+    if constexpr (KQ == 2) {
+        float am = 0.0f;
+#pragma unroll
+        for (int i = 0; i < DL; ++i) am = fmaxf(am, fabsf(qr[i]));
+        qd = am / 127.0f;
+#pragma unroll
+        for (int j = 0; j < DL / 4; ++j) {
+            int v = 0;
+#pragma unroll
+            for (int e = 0; e < 4; ++e) v |= ((am == 0.0f ? 0 : (int) roundf(qr[4 * j + e] / qd)) & 0xFF) << (8 * e);
+            qi[j] = v;
+        }
+    }
+    // KQ > 0: the int8 rows (element index = the f16 one), the scales after the n = HK R D int8 (scale index row >> 5)
+    const int8_t * kq8 = (const int8_t *) kc, * vq8 = (const int8_t *) vc;
+    const __half * ksc = (const __half *) (kq8 + (int64_t) HK * R * D), * vsc = (const __half *) (vq8 + (int64_t) HK * R * D);
     float m = -INFINITY, z = 0.0f;
     for (int kp = ks + w * 16 + g; kp <= ke; kp += 64) {
         const int64_t row = ((int64_t) hk * R + (ring ? kp % ring : kp)) * D + part * DL;
-        const uint4 * kr = (const uint4 *) (kc + row);
         float s = 0.0f;
+        uint4 vw[KQ ? 2 : 1];
+        float dv = 0.0f;
+        if constexpr (KQ == 0) {
+            const uint4 * kr = (const uint4 *) (kc + row);
 #pragma unroll
-        for (int c = 0; c < 4; ++c) {
-            const uint4 u = kr[c];
-            const __half2 * hh = (const __half2 *) &u;
+            for (int c = 0; c < 4; ++c) {
+                const uint4 u = kr[c];
+                const __half2 * hh = (const __half2 *) &u;
 #pragma unroll
-            for (int t = 0; t < 4; ++t) { const float2 f = __half22float2(hh[t]); s += qr[c * 8 + 2 * t] * f.x + qr[c * 8 + 2 * t + 1] * f.y; }
+                for (int t = 0; t < 4; ++t) { const float2 f = __half22float2(hh[t]); s += qr[c * 8 + 2 * t] * f.x + qr[c * 8 + 2 * t + 1] * f.y; }
+            }
+        } else {
+            // the step's loads first (K, V, both scales: 68 bytes a lane in flight; f16 issues 64 of K, then V later)
+            const uint4 * kr = (const uint4 *) (kq8 + row), * vr = (const uint4 *) (vq8 + row);
+            uint4 kw[2];
+            kw[0] = kr[0]; kw[1] = kr[1]; vw[0] = vr[0]; vw[1] = vr[1];
+            const float dk = __half2float(ksc[row >> 5]);
+            dv = __half2float(vsc[row >> 5]);
+            if constexpr (KQ == 2) {
+                const int * k4 = (const int *) kw;
+                int si = 0;
+#pragma unroll
+                for (int j = 0; j < DL / 4; ++j) si = __builtin_amdgcn_sdot4(qi[j], k4[j], si, false);
+                s = (float) si * (dk * qd);
+            } else {
+                const int8_t * k8 = (const int8_t *) kw;
+#pragma unroll
+                for (int i = 0; i < DL; ++i) s += qr[i] * (float) k8[i];
+                s *= dk;
+            }
         }
         s += __shfl_xor(s, 1, 64);
         s += __shfl_xor(s, 2, 64);
@@ -624,17 +690,24 @@ __global__ void __launch_bounds__(256) k_attn(const float * __restrict__ q, cons
         if (dist < ext) s += tbl[(int64_t) h * ext + dist];
         const float mn = fmaxf(m, s), cf = expf(m - mn), e = expf(s - mn);
         z = z * cf + e; m = mn;
-        const uint4 * vr = (const uint4 *) (vc + row);
+        if constexpr (KQ == 0) {
+            const uint4 * vr = (const uint4 *) (vc + row);
 #pragma unroll
-        for (int c = 0; c < 4; ++c) {
-            const uint4 u = vr[c];
-            const __half2 * hh = (const __half2 *) &u;
+            for (int c = 0; c < 4; ++c) {
+                const uint4 u = vr[c];
+                const __half2 * hh = (const __half2 *) &u;
 #pragma unroll
-            for (int t = 0; t < 4; ++t) {
-                const float2 f = __half22float2(hh[t]);
-                acc[c * 8 + 2 * t] = acc[c * 8 + 2 * t] * cf + e * f.x;
-                acc[c * 8 + 2 * t + 1] = acc[c * 8 + 2 * t + 1] * cf + e * f.y;
+                for (int t = 0; t < 4; ++t) {
+                    const float2 f = __half22float2(hh[t]);
+                    acc[c * 8 + 2 * t] = acc[c * 8 + 2 * t] * cf + e * f.x;
+                    acc[c * 8 + 2 * t + 1] = acc[c * 8 + 2 * t + 1] * cf + e * f.y;
+                }
             }
+        } else {
+            const int8_t * v8 = (const int8_t *) vw;
+            const float ev = e * dv;
+#pragma unroll
+            for (int i = 0; i < DL; ++i) acc[i] = acc[i] * cf + ev * (float) v8[i];
         }
     }
     // merge the 16 groups of the wave (lanes with the same part)
@@ -711,6 +784,10 @@ __global__ void __launch_bounds__(256) k_attn(const float * __restrict__ q, cons
         if (oq) q8_store(val, oq + (int64_t) tok * (H * D / 32), h * D + d);
     }
 }
+
+// k_attn for the cache type (kvq_: 0 f16, 1 / 2 q8_0)
+template <bool SP>
+static decltype(&k_attn<SP, 0>) attn_kernel(int kq) { return kq == 2 ? k_attn<SP, 2> : kq == 1 ? k_attn<SP, 1> : k_attn<SP, 0>; }
 
 // router, token blockIdx.x: s = sigmoid(l); the K largest s + b (ties: lower id), in that order; weights
 // s / (sum + 1e-20) * scale. A block of 256 (n <= 256): each expert counts the keys ranked above it.
@@ -821,13 +898,26 @@ Inkling::Inkling(const GGUFFile & f, const InklingConfig & c, const InkOptions &
     for (int b = 0; b < c.n_block; ++b)
         if (c.n_head_kv[b] != HK || c.n_head[b] != c.n_head[0]) throw std::runtime_error("inkling: per-block head counts differ");
     const int CK = HK * D, E = c.n_embd;
+    if (o.kv_q8 || ink_kv_q8_env()) {
+        if (D != 128) throw std::runtime_error("inkling: q8_0 KV needs head_dim 128");
+        const char * kd = getenv("G9_INK_KV_DOT");
+        // measured (UD, same session 3 rounds): f32 q.k short 83.3 83.9 / 12K 69.4 70.0 69.2, sdot4 81.8 81.7 / 68.9 68.6 68.3
+        // (f16 83.3 / 67.4 avg); KLD 4ch 0.006276 vs 0.005826, 16K 0.003967 vs 0.004110: f32 the default
+        kvq_ = kd && !strcmp(kd, "int8") ? 2 : 1;
+        fprintf(stderr, "inkling: KV cache q8_0 (q.k %s)\n", kvq_ == 2 ? "int8 sdot4, q quantized" : "f32");
+    }
     vis_.resize(order.size());
     for (size_t i = 0; i < order.size(); ++i) {
         Visit & v = vis_[i];
         v.block = order[i]; v.swa = c.is_swa[v.block];
         v.kv_rows = v.swa ? std::min(o.n_ctx, c.n_swa + T_) : o.n_ctx;   // a chunk's keys must not overwrite ones it reads
         // head-major [n_head_kv][kv_rows][head_dim]: a head's keys contiguous (decode attention streams them)
-        v.k.alloc((size_t) v.kv_rows * CK * 2); v.v.alloc((size_t) v.kv_rows * CK * 2);
+        if (kvq_) {   // q8_0: the int8 rows, then a f16 scale a 32 values (136 bytes a head's row, f16 256)
+            const size_t b = (size_t) v.kv_rows * CK + (size_t) v.kv_rows * HK * (D / 32) * 2;
+            v.k.alloc(b); v.v.alloc(b);
+        } else {
+            v.k.alloc((size_t) v.kv_rows * CK * 2); v.v.alloc((size_t) v.kv_rows * CK * 2);
+        }
         v.conv.alloc((size_t) 3 * (2 * CK + 2 * E) * 4);
     }
     const int H = c.n_head[0], CQ = H * D, F = c.expert_ff, KU = c.n_expert_used, T = T_;
@@ -1180,29 +1270,33 @@ void Inkling::layer(int vi, const float * const * msgs) {
     const int pos0 = n_past_;
     const int ext = vs.swa ? c.n_swa : c.rel_extent;
     if (!vs.swa && pos0 + T > vs.kv_rows) throw std::runtime_error("inkling: context full");
-    // K / V: conv (+ dynamic taps), K clip / V rms norm, into the f16 cache; q clip (x tau); r clip (x tau) + the table
+    // K / V: conv (+ dynamic taps), K clip / V rms norm, into the f16 (or q8_0) cache; q clip (x tau); r clip (x tau) + the table
     const float cscale = 1.0f / sqrtf((dk ? 2.0f : 1.0f) * c.l_cache + 1.0f);
     const int ring = vs.swa ? vs.kv_rows : 0;
     if (T > 1) {   // prefill: the tokens in parallel, then the state shifts
-        k_kv_n<<<dim3(2 * HK, T), 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
-                                                 dk, dv, cscale, c.qk_clip, c.eps, vs.k.as<__half>(), vs.v.as<__half>(), pos0, ring, vs.kv_rows);
+        auto * kkv = kvq_ ? k_kv_n<true> : k_kv_n<false>;
+        kkv<<<dim3(2 * HK, T), 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
+                                              dk, dv, cscale, c.qk_clip, c.eps, vs.k.as<__half>(), vs.v.as<__half>(), pos0, ring, vs.kv_rows);
         k_conv_shift<<<nb(CK), 256, 0, st_>>>(kc_.as<float>(), T, sk, CK);
         k_conv_shift<<<nb(CK), 256, 0, st_>>>(vc_.as<float>(), T, sv, CK);
-    } else if (fz)
-        k_kvqr<<<2 * HK + 2 * H, 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
+    } else if (fz) {
+        auto * kkv = kvq_ ? k_kvqr<true> : k_kvqr<false>;
+        kkv<<<2 * HK + 2 * H, 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
             dk, dv, cscale, c.qk_clip, c.eps, vs.k.as<__half>(), vs.v.as<__half>(), pos0, ring, vs.kv_rows, T, dpos_, q, V(p + "attn_q_clip.weight"), rr,
             V(p + "attn_rel_clip.weight"), c.rel_length, c.rel_clip, vs.swa ? nullptr : taus_.as<float>(), V(p + "attn_rel_bias.weight"), ext,
             tbl_.as<float>(), H);
-    else
-        k_kv<<<2 * HK, 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK, dk, dv,
-                                      cscale, c.qk_clip, c.eps, vs.k.as<__half>(), vs.v.as<__half>(), pos0, ring, vs.kv_rows, T, dpos_);
+    } else {
+        auto * kkv = kvq_ ? k_kv<true> : k_kv<false>;
+        kkv<<<2 * HK, 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK, dk, dv,
+                                     cscale, c.qk_clip, c.eps, vs.k.as<__half>(), vs.v.as<__half>(), pos0, ring, vs.kv_rows, T, dpos_);
+    }
     if (!fz) k_qr<<<dim3(2 * H, T), 128, 0, st_>>>(q, V(p + "attn_q_clip.weight"), c.qk_clip, rr, V(p + "attn_rel_clip.weight"), c.rel_length, c.rel_clip,
                                           vs.swa ? nullptr : taus_.as<float>(), V(p + "attn_rel_bias.weight"), ext, pos0, tbl_.as<float>(), H, dpos_);
     const DevMat & Wo = M(p + "attn_output.weight");
     const bool aq = fz && Wo.quant();   // k_attn writes the q8_1 input of attn_output too
     // SWA layers keep at most n_swa keys: split only when that is above the threshold
     const int nsp = T == 1 && asplit_ && (!vs.swa || c.n_swa > att_smin_) ? att_sp_ : 1;
-    auto * katt = nsp > 1 ? k_attn<true> : k_attn<false>;
+    auto * katt = nsp > 1 ? attn_kernel<true>(kvq_) : attn_kernel<false>(kvq_);
     katt<<<dim3(H, T, nsp), 256, 0, st_>>>(q, vs.k.as<__half>(), vs.v.as<__half>(), HK, H / HK, pos0, vs.swa ? c.n_swa : 0, ring, vs.kv_rows,
                                         tbl_.as<float>(), ext, sink_.as<float>(), 1.0f / sqrtf((float) D), gate_.as<float>(), att_.as<float>(), dpos_,
                                         aq ? (Q8B *) q8_.p : nullptr, att_smin_, apart_.as<float>(), (unsigned *) acnt_.p);

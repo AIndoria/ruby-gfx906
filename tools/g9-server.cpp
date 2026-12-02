@@ -544,11 +544,11 @@ private:
 // Inkling 2 Mini: one sequence, requests in turn (the HTTP thread runs its request under the lock)
 class InkEngine : public GenEngine {
 public:
-    InkEngine(const std::string & path, int n_ctx) : n_ctx_(n_ctx) {
+    InkEngine(const std::string & path, int n_ctx, bool kv_q8) : n_ctx_(n_ctx) {
         tx = std::make_unique<Text>(path);
         f_.open(path);
         mc_ = load_config(f_);
-        InkOptions o; o.n_ctx = n_ctx;
+        InkOptions o; o.n_ctx = n_ctx; o.kv_q8 = kv_q8;
         if (getenv("G9_INK_UB")) o.n_ubatch = atoi(getenv("G9_INK_UB"));
         m_ = std::make_unique<Inkling>(f_, mc_.ink, o);
         ck_ = std::make_unique<CheckpointStore>(m_->state_regions(), 4, (size_t) 4 << 30);
@@ -695,8 +695,7 @@ int main(int argc, char ** argv) {
         if (arch == Arch::INKLING) {
             if (n_slots > 1 || !mmproj.empty()) throw std::runtime_error("Inkling: no --slots > 1 or --mmproj");
             if (mtp_d > 0) { fprintf(stderr, "g9-server: no MTP head: --mtp off\n"); mtp_d = 0; }
-            if (kv_q8) { fprintf(stderr, "g9-server: Inkling keeps an f16 KV cache: --kv q8_0 ignored\n"); kv_q8 = false; }
-            n_ctx = fit_ctx(fit_ink(ff, mc.ink, getenv("G9_INK_UB") ? atoi(getenv("G9_INK_UB")) : InkOptions().n_ubatch, 4),
+            n_ctx = fit_ctx(fit_ink(ff, mc.ink, getenv("G9_INK_UB") ? atoi(getenv("G9_INK_UB")) : InkOptions().n_ubatch, 4, kv_q8),
                             n_ctx, ctx_given, 1, argv[1]);
         }
         if (mc.arch == Arch::QWEN35)
@@ -704,7 +703,7 @@ int main(int argc, char ** argv) {
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     std::unique_ptr<GenEngine> engp;
     try {
-        if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx);
+        if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_q8);
         else engp = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax);
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     GenEngine & eng = *engp;

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 
 namespace g9 {
@@ -67,7 +68,7 @@ FitPlan fit_qwen(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool k
     return p;
 }
 
-FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int ckpt) {
+FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int ckpt, bool kv_q8) {
     FitPlan p;
     // weights as Inkling's constructor loads them: the dense attention / expert matrices and output repacked, the
     // rest fp32 arrays, the embedding on the host
@@ -88,7 +89,9 @@ FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int c
         const int k = (b >= c.loop_start && b < c.loop_end) ? c.loop_count : 1;
         (c.is_swa[b] ? n_swa : n_full) += k;
     }
-    const size_t row = (size_t) 2 * HK * D * 2;   // f16 K and V
+    const char * ke = getenv("G9_INK_KV");
+    kv_q8 = kv_q8 || (ke && !strcmp(ke, "q8_0"));   // as Inkling's constructor (ink_kv_q8_env)
+    const size_t row = kv_q8 ? (size_t) 2 * HK * (D + D / 32 * 2) : (size_t) 2 * HK * D * 2;   // K and V: f16, or q8_0 (int8 + f16 scale a 32)
     p.per_token = (size_t) n_full * row;
     const size_t ring = (size_t) n_swa * (c.n_swa + T) * row, conv = (size_t) (n_full + n_swa) * 3 * (2 * HK * D + 2 * E) * 4;
     p.per_slot = ring + conv + (size_t) std::max(0, ckpt) * (ring + conv);

@@ -18,7 +18,11 @@ namespace g9 {
 struct InkOptions {
     int n_ctx = 4096;
     int n_ubatch = 128;   // the most tokens forward() takes at once
+    bool kv_q8 = false;   // q8_0 KV cache (also G9_INK_KV=q8_0); default f16
 };
+
+// G9_INK_KV=q8_0: the q8_0 KV cache without --kv (g9-kld, scripts); read by the constructor and fit_ink
+inline bool ink_kv_q8_env() { const char * e = getenv("G9_INK_KV"); return e && std::string(e) == "q8_0"; }
 
 class Inkling {
 public:
@@ -47,7 +51,8 @@ private:
         int block = 0;
         bool swa = false;
         int kv_rows = 0;      // ring of n_swa + n_ubatch rows (swa) or n_ctx rows
-        DevBuf k, v;          // f16 [n_head_kv][kv_rows][head_dim] (head-major)
+        DevBuf k, v;          // f16 [n_head_kv][kv_rows][head_dim] (head-major); q8_0: int8 in that order, then f16
+                              // scales [n_head_kv][kv_rows][head_dim / 32] (kv_put_q8 in inkling.hip)
         DevBuf conv;          // fp32 [3 taps][k | v | attn out | ffn out channels]
     };
     void layer(int vi, const float * const * msgs);
@@ -88,6 +93,9 @@ private:
     int att_sp_ = getenv("G9_ATT_SPLIT") ? atoi(getenv("G9_ATT_SPLIT")) : 8;
     int att_smin_ = getenv("G9_ATT_SMIN") ? atoi(getenv("G9_ATT_SMIN")) : 2048;
     bool asplit_ = false;   // this decode step splits (chosen on the host from n_past_: short contexts run the unsplit kernel)
+    // KV cache: 0 f16; q8_0 (InkOptions::kv_q8 / G9_INK_KV=q8_0): 1 (q.k in f32 on the int8 K, the default), or 2 with
+    // G9_INK_KV_DOT=int8 (q quantized too, sdot4). k_attn's KQ.
+    int kvq_ = 0;
     DevBuf yg_, rows_;               // prefill MoE: inputs gathered by expert; row -> token, row -> expert, slot -> row
     std::vector<int> hids_, hrow_tok_;
     int pool_n_ = 0, pool_rows_ = 0, rows_max_ = 0;

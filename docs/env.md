@@ -85,6 +85,8 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | `G9_INK_MOESF` | 1 | Inkling decode: the expert sum computed by the next depth-mix blocks with the post conv (no k_moe_sum launch). Needs `G9_INK_CONVF` on (off with it). `0`: k_moe_sum (same results). | A/B. | stable |
 | `G9_ATT_SPLIT` | 8 | Inkling decode attention: blocks a head once the context passes `G9_ATT_SMIN` keys (default 2048; chosen on the host, a second decode graph); the last block merges. Changes the sums past the threshold (KLD at 16K 0.003335 -> 0.003428); shorter contexts run the unsplit kernel. UD decode at 12K +7 %. `1`: off. | A/B. | stable |
 | `G9_ATT_SMIN` | 2048 | Inkling decode: the key count past which `G9_ATT_SPLIT` splits a head (full-attention layers; SWA layers only when the window is larger). Decode only (one token a forward). | Tuning the split threshold. | tuning |
+| `G9_INK_KV` | f16 | Inkling: `q8_0` stores the KV cache as q8_0 (int8 + an f16 scale a 32 values: ~0.53x the f16 bytes). Same as `--kv q8_0` in g9-gen / g9-server. KLD UD 4ch 0.006276 (f16 0.005823), 16K 0.003967 (f16 0.003428), GSQ 16K 0.003618 (int8 q.k). UD decode 12K +3 % (69.5 vs 67.4 avg), short unchanged. | Long contexts, or more context in the same VRAM. | opt-in |
+| `G9_INK_KV_DOT` | f32 | With the q8_0 Inkling KV cache: `int8` quantizes q too and sums with sdot4 (KLD 4ch 0.005826, 16K 0.004110; short decode -2 %, 12K +2 %). Default: q.k in f32 on the int8 K. | A/B. | tuning |
 
 ## Generation tools (g9-gen, g9-server)
 
