@@ -477,10 +477,12 @@ At long context:
 | Decode at 12K | **68.4** |  |  | 0.00343 | 2026-12-02 · `d6d69f0` |
 | prefill at 0K | **200.3** |  |  | 0.00582 | 2026-12-01 · `f9d5097` |
 
-<details><summary>All 33 runs</summary>
+<details><summary>All 35 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-02 | `85e2f18` | Decode | empty | 83.6 |  | 0.00628 | (opt-in) q8_0 KV short context; 3 rounds 64.9 83.3 83.9 (round 1 outlier) vs f16 83.2 83.3 83.5; int8 q.k 73.0 81.8 81.7; KLD 4ch 0.006276 vs f16 0.005823 |
+| 2026-12-02 | `85e2f18` | Decode | 12K | 69.5 |  | 0.00397 | (opt-in) q8_0 KV (--kv q8_0; f32 q.k); same session 3 rotated rounds 69.4 70.0 69.2 vs f16 67.6 67.7 66.9 and 6b23fdc 68.4 67.4 66.3; int8 q.k 68.9 68.6 68.3; download running on CPU |
 | 2026-12-02 | `6b23fdc` | Decode | empty | 83.9 |  | 0.00582 | after the reset/memset hardening rebuild; 2 runs 83.8 84.0; text identical to the head-major gate; KLD identical |
 | 2026-12-02 | `6b23fdc` | Decode | 6K | 72 |  | 0.00343 | head-major KV cache; same session 2 rotated rounds 72.0 72.0 vs d6d69f0 70.9 70.6; short 83.9 84.0 vs 83.6 82.7; KLD and text identical (UD GSQ 16K) |
 | 2026-12-02 | `d6d69f0` | Decode | 6K | 71.3 |  | 0.00582 | maya-ik2 A/B at a 6225-token prompt; 3 rounds ruby 71.4 71.3 71.1 vs maya 80.33 80.71 80.08: maya +13 % (fp8 KV and 64-key attention blocks) |
