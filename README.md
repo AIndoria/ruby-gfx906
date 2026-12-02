@@ -32,8 +32,8 @@ against a llama.cpp reference before it ships.
 
 ## Status
 
-Pre-release. v1.0 is the first public release. Qwen3.8-27B (text and images) is done and Inkling 2 Mini is in
-progress; follow along in the [progress thread](https://github.com/G0ldd1/mi50-playground/discussions/3).
+Pre-release. v1.0 is the first public release. Qwen3.8-27B (text and images) and Inkling 2 Mini are done; the
+release checks are running. Follow along in the [progress thread](https://github.com/G0ldd1/mi50-playground/discussions/3).
 
 | | v1.0 scope |
 |---|---|
@@ -47,9 +47,12 @@ progress; follow along in the [progress thread](https://github.com/G0ldd1/mi50-p
 
 - **Done:** Qwen3.8-27B (decode, prefill, MTP, four files), image input, context up to 262K with f16 or q8_0 KV,
   a new long-context attention kernel, Docker and a fit check
-- **Now:** Inkling 2 Mini speed (Caveling 2 Mini runs: KLD 0.0046, same top 98 %)
+- **Done for Inkling 2 Mini:** decode and prefill kernels, a captured decode graph, split attention past 2K keys,
+  an optional q8_0 KV cache, MoE prefill on int8 MMQ, chat with thinking and tool calls, and the Caveling 2 Mini
+  fine-tune (KLD 0.0046, same top 98 %)
 - **Before v1.0:** a long-context quality check (KLD at 128K+), a sustained-load test, then the public release
-- **After v1.0:** a speed and quality table for popular Qwen and Inkling fine-tunes; Qwen 4 when it ships
+- **After v1.0:** Qwen3.6-35B-A3B (MoE: groundwork for Qwen 4), the Qwen3.5-9B family, a speed and quality table
+  for popular Qwen and Inkling fine-tunes; Qwen 4 when it ships
 - **v1.1:** Qwen's main decode kernel handles several tokens per weight read (cheaper MTP), n-gram drafting,
   the image encoder on the GPU
 

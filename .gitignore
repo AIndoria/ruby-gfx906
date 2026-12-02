@@ -39,3 +39,6 @@ CLAUDE.local.md
 NIGHT.md
 *.claude.md
 .rocprofv3/
+
+# per-machine dev settings (scripts/run.sh, scripts/build.sh)
+scripts/local.env

@@ -1,9 +1,12 @@
 #!/bin/bash
-# scripts/build.sh [targets...]: configure + build in the rocm-gfx906 image (cmake/ninja), at most 8 jobs.
+# scripts/build.sh [targets...]: configure + build in a ROCm gfx906 container (cmake / ninja), at most 8 jobs.
+# Same settings as scripts/run.sh (G9_IMAGE, G9_MOUNT, scripts/local.env).
 set -e
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
-docker run --rm --user "$(id -u):$(id -g)" -v /home/user/LLMs:/home/user/LLMs -w "$ROOT" rocm-gfx906:latest bash -c "
+[ -f scripts/local.env ] && . scripts/local.env
+MNT=${G9_MOUNT:-$(dirname "$ROOT")}
+docker run --rm --user "$(id -u):$(id -g)" -v "$MNT:$MNT" -w "$ROOT" ${G9_IMAGE:-mixa3607/rocm-gfx906:7.14-complete} bash -c "
   set -e
   if [ ! -f build/build.ninja ]; then
     cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=/opt/rocm/llvm/bin/clang \
