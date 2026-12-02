@@ -462,7 +462,7 @@ At long context:
 
 | | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
 |---|--:|--:|--:|--:|---|
-| Decode | **83.4** |  |  | 0.00582 | 2026-12-02 · `f4a4378` |
+| Decode | **83.6** |  |  | 0.00582 | 2026-12-02 · `5c1b0aa` |
 | kld | **0.005823** |  |  | 0.00582 | 2026-12-01 · `9eed694` |
 
 At long context:
@@ -471,10 +471,11 @@ At long context:
 |---|--:|--:|--:|--:|---|
 | prefill at 0K | **200.3** |  |  | 0.00582 | 2026-12-01 · `f9d5097` |
 
-<details><summary>All 22 runs</summary>
+<details><summary>All 23 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-02 | `5c1b0aa` | Decode | empty | 83.6 |  | 0.00582 | (opt-in) same session vs maya-ik2 (playground settings; maya prompt ids.txt; Ruby its own prompt); 3 interleaved runs 256 generated; Ruby 83.6 82.7 84.4; maya 81.45 83.16 83.19; Ruby tree 49a8146 + uncommitted matvec work |
 | 2026-12-02 | `f4a4378` | Decode | empty | 83.4 |  | 0.00582 | small kernels + merged launches + post convs in the depth mix; same session interleaved with beb31a2 and each switch off; 2 rounds; 256 generated; --temp 0 text identical; 83.3 and 83.4; beb31a2 72.3 and 72.1; SMALL=0 79.5/78.5 FUSE=0 79.2/78.3 CONVF=0 81.6/81.7; maya-ik2 81.8 and 83.1 on 12-01 |
 | 2026-12-02 | `beb31a2` | Decode | empty | 71.8 |  | 0.00582 | decode as one graph; previous binary (e62a45c) / G9_INK_GRAPH=0 / graph interleaved; 2 rounds; 256 generated; --temp 0 text identical; 71.7 and 71.9; previous 71.4 and 71.9; graph off 71.0 and 71.5 |
 | 2026-12-02 | `e62a45c` | Decode | empty | 71.9 |  | 0.00582 | fp32 projections in one launch; interleaved with the previous binary (ba41d3a build); 2 rounds; 256 generated; text identical; 71.9 and 71.9; previous 70.3 and 70.0 |
@@ -497,6 +498,35 @@ At long context:
 | 2026-12-01 | `3fb32bc` | Decode | empty | 44.9 |  | 0.00567 | run 2 of 2; upstream llama.cpp a866b4a tg128 same session 28.15 |
 | 2026-12-01 | `3fb32bc` | Decode | empty | 44.8 |  | 0.00567 | run 1 of 2; g9-gen 7-token prompt greedy 128; fork cannot load this arch: upstream llama.cpp a866b4a tg128 same session 28.09 |
 | 2026-12-01 | `9fd62cc` | kld | empty | 0.0053 |  | 0.0053 | plain decode graph; 4 x 512 vs llama.cpp -ub 1 (upstream a866b4a); same top 96.667 %; llama.cpp batched -ub 512 vs the same reference 0.005460 / 97.059 %; gate PASS |
+
+</details>
+
+### Huihui-Qwen3.8-27B-Q4_K_M
+
+| | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
+|---|--:|--:|--:|--:|---|
+| Decode | **35.3** |  |  | 0.00045 | 2026-12-02 · `5c1b0aa` |
+
+<details><summary>All 1 runs</summary>
+
+| Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
+|---|---|---|---|--:|--:|--:|---|
+| 2026-12-02 | `5c1b0aa` | Decode | empty | 35.3 |  | 0.00045 | add-norm loads first; same session interleaved; tg128 2 rounds; 49a8146 and G9_NORM_PF=0 in the same session; 35.3 and 35.2; 49a8146 35.1 and 34.5; NORM_PF=0 35.2 and 35.1 |
+
+</details>
+
+### Qwen3.8-27B-UD-IQ3_XXS
+
+| | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
+|---|--:|--:|--:|--:|---|
+| Decode | **38.1** |  |  | 0.00052 | 2026-12-02 · `5c1b0aa` |
+
+<details><summary>All 2 runs</summary>
+
+| Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
+|---|---|---|---|--:|--:|--:|---|
+| 2026-12-02 | `5c1b0aa` | Decode | empty | 38.1 |  | 0.00052 | (opt-in) GDN head split 4 ways: dropped; same session 1 way 38.6 and 38.6 vs 4 ways 38.1 and 38.1; Huihui 35.3 vs 34.8 |
+| 2026-12-02 | `5c1b0aa` | Decode | empty | 38.7 |  | 0.00052 | add-norm loads first; same session interleaved; tg128 2 rounds; 49a8146 and G9_NORM_PF=0 in the same session; 38.7 and 38.7; 49a8146 38.5 and 38.5; NORM_PF=0 38.5 and 38.6 |
 
 </details>
 
