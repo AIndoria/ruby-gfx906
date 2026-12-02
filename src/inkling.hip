@@ -802,6 +802,131 @@ __global__ void __launch_bounds__(256) k_attn(const float * __restrict__ q, cons
     }
 }
 
+// prefill attention, a block a (kv head blockIdx.x, TQ tokens from blockIdx.y TQ): its G q heads share the key tiles
+// (KT keys of K and V, f16, through LDS); q.k by fdot2 (q rounded to f16), each (token, head) an online softmax over the
+// tiles; LPT = 256 / TQ lanes a token (KT / LPT keys a lane for the scores, D / LPT dims a lane for the values). Logits
+// q.k scale + tbl[t][h][dist] (dist < ext), keys kp0 .. pos as k_attn, the sink logit, o = attention * sigmoid(gate).
+typedef _Float16 h2t __attribute__((ext_vector_type(2)));
+template <int TQ, int KT>
+__global__ void __launch_bounds__(256) k_attn_pf(const float * __restrict__ q, const __half * __restrict__ kc, const __half * __restrict__ vc,
+        int H, int T, int pos0, int nswa, int ring, int R, const float * __restrict__ tbl, int ext, const float * __restrict__ sink,
+        float scale, const float * __restrict__ gate, float * __restrict__ o) {
+    constexpr int G = 3, D = 128, LPT = 256 / TQ, KPL = KT / LPT, DPL = D / LPT, QS = D / 2 + 1, PS = KT + 1;
+    static_assert(KPL >= 1 && KT % LPT == 0 && DPL % 2 == 0 && LPT <= 64, "k_attn_pf shape");
+    __shared__ h2t Qs[TQ * G][QS];
+    __shared__ h2t Ks[KT][QS];
+    __shared__ h2t Vs[KT][D / 2];
+    __shared__ float Ps[TQ * G][PS];
+    const int hk = blockIdx.x, t0 = blockIdx.y * TQ, tid = threadIdx.x, tq = tid / LPT, ln = tid % LPT;
+    for (int i = tid; i < TQ * G * D / 2; i += 256) {
+        const int r = i / (D / 2), d2 = i % (D / 2), tt = t0 + r / G, h = hk * G + r % G;
+        float2 v = make_float2(0.0f, 0.0f);
+        if (tt < T) v = *(const float2 *) (q + ((int64_t) tt * H + h) * D + 2 * d2);
+        Qs[r][d2] = h2t{(_Float16) v.x, (_Float16) v.y};
+    }
+    const int t = t0 + tq;
+    const bool act = t < T;
+    const int pos = pos0 + t, kp0 = nswa ? max(0, pos - nswa + 1) : 0;
+    const int kend = pos0 + min(T, t0 + TQ) - 1, kb0 = nswa ? max(0, pos0 + t0 - nswa + 1) : 0;
+    float m[G], l[G], acc[G][DPL];
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        m[g] = -INFINITY; l[g] = 0.0f;
+#pragma unroll
+        for (int i = 0; i < DPL; ++i) acc[g][i] = 0.0f;
+    }
+    for (int kb = kb0; kb <= kend; kb += KT) {
+        __syncthreads();
+        for (int i = tid; i < KT * 16; i += 256) {   // a row: 16 uint4 (128 f16)
+            const int r = i >> 4, c = i & 15, kp = kb + r;
+            uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
+            if (kp <= kend) {
+                const int64_t row = ((int64_t) hk * R + (ring ? kp % ring : kp)) * D;
+                kv = ((const uint4 *) (kc + row))[c]; vv = ((const uint4 *) (vc + row))[c];
+            }
+            const h2t * kh = (const h2t *) &kv;
+#pragma unroll
+            for (int e = 0; e < 4; ++e) Ks[r][c * 4 + e] = kh[e];
+            *(uint4 *) &Vs[r][c * 4] = vv;
+        }
+        __syncthreads();
+        float s[G][KPL];
+#pragma unroll
+        for (int g = 0; g < G; ++g)
+#pragma unroll
+            for (int j = 0; j < KPL; ++j) s[g][j] = 0.0f;
+#pragma unroll 8
+        for (int d2 = 0; d2 < D / 2; ++d2) {
+            h2t qv[G];
+#pragma unroll
+            for (int g = 0; g < G; ++g) qv[g] = Qs[tq * G + g][d2];
+#pragma unroll
+            for (int j = 0; j < KPL; ++j) {
+                const h2t kv = Ks[ln + j * LPT][d2];
+#pragma unroll
+                for (int g = 0; g < G; ++g) s[g][j] = __builtin_amdgcn_fdot2(qv[g], kv, s[g][j], false);
+            }
+        }
+        float mt[G];
+#pragma unroll
+        for (int g = 0; g < G; ++g) mt[g] = -INFINITY;
+#pragma unroll
+        for (int j = 0; j < KPL; ++j) {
+            const int kp = kb + ln + j * LPT, dist = pos - kp;
+            const bool ok = act && kp >= kp0 && kp <= pos;
+#pragma unroll
+            for (int g = 0; g < G; ++g) {
+                float v = s[g][j] * scale;
+                if (ok && dist < ext) v += tbl[((int64_t) t * H + hk * G + g) * ext + dist];
+                s[g][j] = ok ? v : -INFINITY;
+                mt[g] = fmaxf(mt[g], s[g][j]);
+            }
+        }
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+#pragma unroll
+            for (int o2 = 1; o2 < LPT; o2 <<= 1) mt[g] = fmaxf(mt[g], __shfl_xor(mt[g], o2, 64));
+            const float mn = fmaxf(m[g], mt[g]);
+            const float cf = mn == -INFINITY ? 1.0f : expf(m[g] - mn);
+            l[g] *= cf;
+#pragma unroll
+            for (int i = 0; i < DPL; ++i) acc[g][i] *= cf;
+            m[g] = mn;
+#pragma unroll
+            for (int j = 0; j < KPL; ++j) {
+                const float p = s[g][j] == -INFINITY ? 0.0f : expf(s[g][j] - mn);
+                l[g] += p;
+                Ps[tq * G + g][ln + j * LPT] = p;
+            }
+        }
+        __syncthreads();
+#pragma unroll 4
+        for (int k = 0; k < KT; ++k) {
+            float vf[DPL];
+#pragma unroll
+            for (int i = 0; i < DPL / 2; ++i) { const h2t v2 = Vs[k][ln * (DPL / 2) + i]; vf[2 * i] = (float) v2.x; vf[2 * i + 1] = (float) v2.y; }
+#pragma unroll
+            for (int g = 0; g < G; ++g) {
+                const float p = Ps[tq * G + g][k];
+#pragma unroll
+                for (int i = 0; i < DPL; ++i) acc[g][i] = fmaf(p, vf[i], acc[g][i]);
+            }
+        }
+    }
+    if (!act) return;
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+#pragma unroll
+        for (int o2 = 1; o2 < LPT; o2 <<= 1) l[g] += __shfl_xor(l[g], o2, 64);
+        const int h = hk * G + g;
+        const float sk = sink[(int64_t) t * H + h], M = fmaxf(m[g], sk), cm = expf(m[g] - M);
+        const float c = cm / (l[g] * cm + expf(sk - M));
+        const int64_t b = ((int64_t) t * H + h) * D + ln * DPL;
+#pragma unroll
+        for (int i = 0; i < DPL; ++i) o[b + i] = acc[g][i] * c * (1.0f / (1.0f + expf(-gate[b + i])));
+    }
+}
+
 // k_attn for the cache type (kvq_: 0 f16, 1 / 2 q8_0)
 template <bool SP>
 static decltype(&k_attn<SP, 0>) attn_kernel(int kq) { return kq == 2 ? k_attn<SP, 2> : kq == 1 ? k_attn<SP, 1> : k_attn<SP, 0>; }
@@ -844,9 +969,9 @@ __global__ void __launch_bounds__(256) k_route(const float * __restrict__ lg, co
 // SiTU for row z = blockIdx.y: h = cg tanh(g / cg) sigmoid(g) * cu tanh(u / cu), g and u (rows [0, F) and [F, 2F)
 // of the row's gate_up output) times its expert's scale (sc[ex[z]], none: 1), written as q8_1 rows of F (h: fp32 too)
 __global__ void k_situ(const float * __restrict__ gu, int F, const int * __restrict__ ex, const float * __restrict__ sc, float cg, float cu,
-                       float * __restrict__ h, Q8B * __restrict__ hq) {
+                       float * __restrict__ h, Q8B * __restrict__ hq, const int * __restrict__ nrp = nullptr) {
     const int i = blockIdx.x * 256 + threadIdx.x, z = blockIdx.y;
-    if (i >= F) return;   // F % 32 == 0
+    if (i >= F || (nrp && z >= *nrp)) return;   // F % 32 == 0; nrp: rows past the device-built row count
     const float s = sc ? sc[ex[z]] : 1.0f;
     const float g = gu[(int64_t) z * 2 * F + i] * s, u = gu[(int64_t) z * 2 * F + F + i] * s;
     const float v = cg * tanhf(g / cg) / (1.0f + expf(-g)) * cu * tanhf(u / cu);
@@ -871,10 +996,54 @@ __global__ void k_moe_sum(const float * __restrict__ dn, int K, int n, const int
 }
 
 // prefill MoE: dst row r = src row tok[r] (q8_1 rows of nw 4-byte words)
-__global__ void k_gather(const uint32_t * __restrict__ src, const int * __restrict__ tok, int nw, uint32_t * __restrict__ dst) {
+__global__ void k_gather(const uint32_t * __restrict__ src, const int * __restrict__ tok, int nw, uint32_t * __restrict__ dst,
+                         const int * __restrict__ nrp = nullptr) {
+    if (nrp && (int) blockIdx.x >= *nrp) return;
     const uint32_t * s = src + (int64_t) tok[blockIdx.x] * nw;
     uint32_t * d = dst + (int64_t) blockIdx.x * nw;
     for (int i = threadIdx.x; i < nw; i += 256) d[i] = s[i];
+}
+
+// prefill MoE on the device: the ns (token, slot) pairs (ids, K a token) grouped by expert into rows, each expert's rows
+// padded to 8 (pad rows: token 0, outputs unused); MMQ items of up to mg / md rows (e | rows << 16, r0) in expert
+// order, then (0, 0) items (rows 0: the kernel returns) up to gmax / dmax; cnt = rows, gate_up items, down items. The
+// rows of an expert are in atomic order (a row's values do not depend on its place: the same results as the host build).
+__global__ void __launch_bounds__(1024) k_moe_group(const int * __restrict__ ids, int ns, int K, int ne, int mg, int md, int gmax, int dmax,
+        int * __restrict__ rtok, int * __restrict__ rexp, int * __restrict__ srow, int2 * __restrict__ igu, int2 * __restrict__ idn,
+        int * __restrict__ cnt) {
+    __shared__ int c[256], off[257], og[257], od[257];
+    const int tid = threadIdx.x;
+    for (int e = tid; e < ne; e += 1024) c[e] = 0;
+    __syncthreads();
+    for (int i = tid; i < ns; i += 1024) atomicAdd(&c[ids[i]], 1);
+    __syncthreads();
+    if (tid == 0) {
+        int r = 0, g = 0, d = 0;
+        for (int e = 0; e < ne; ++e) {
+            off[e] = r; og[e] = g; od[e] = d;
+            const int p = (c[e] + 7) & ~7;
+            r += p; g += (p + mg - 1) / mg; d += (p + md - 1) / md;
+        }
+        off[ne] = r; og[ne] = g; od[ne] = d;
+        cnt[0] = r; cnt[1] = g; cnt[2] = d;
+    }
+    __syncthreads();
+    const int nr = off[ne];
+    for (int r = tid; r < nr; r += 1024) {   // every row: its expert (the last e with off[e] <= r), token 0 until filled
+        int lo = 0, hi = ne;
+        while (hi - lo > 1) { const int m = (lo + hi) >> 1; if (off[m] <= r) lo = m; else hi = m; }
+        rtok[r] = 0; rexp[r] = lo;
+    }
+    for (int e = tid; e < ne; e += 1024) {
+        for (int r = off[e], k = og[e]; r < off[e + 1]; r += mg, ++k) igu[k] = make_int2(e | min(mg, off[e + 1] - r) << 16, r);
+        for (int r = off[e], k = od[e]; r < off[e + 1]; r += md, ++k) idn[k] = make_int2(e | min(md, off[e + 1] - r) << 16, r);
+    }
+    for (int k = og[ne] + tid; k < gmax; k += 1024) igu[k] = make_int2(0, 0);
+    for (int k = od[ne] + tid; k < dmax; k += 1024) idn[k] = make_int2(0, 0);
+    __syncthreads();
+    for (int e = tid; e < ne; e += 1024) c[e] = off[e];   // c: the next free row of each expert
+    __syncthreads();
+    for (int i = tid; i < ns; i += 1024) { const int r = atomicAdd(&c[ids[i]], 1); rtok[r] = i / K; srow[i] = r; }
 }
 
 __global__ void k_softcap(float * __restrict__ x, int64_t n, float cap) {
@@ -954,14 +1123,14 @@ Inkling::Inkling(const GGUFFile & f, const InklingConfig & c, const InkOptions &
     cg_.alloc((size_t) T * 4 * std::max(c.gate_rank, 1) * 4);   // up to 4 controls at once
     gu_.alloc((size_t) rows_max_ * 2 * F * 4);
     route_.alloc((size_t) T * c.n_expert * 4); sel_.alloc((size_t) T * 64 * 4);
-    logit_.alloc((size_t) T * c.n_vocab * 4);
+    logit_.alloc((size_t) (o.all_logits ? T : 1) * c.n_vocab * 4);   // forward(all) needs a row a token; else the last token's
     pool_rows_ = 2 * c.n_eval + 8;   // per visit: its input and its post-attention stream; prelude h, bank outputs, output
     pool_.alloc((size_t) pool_rows_ * T * E * 4);
     ares_.alloc((size_t) T * MAXS * nb(E) * 5 * 4);
     q8_.alloc(q8_bytes((int64_t) T * mx) + 64);
     q8n_.alloc(3 * q8_bytes((int64_t) T * E) + 64);
     yg_.alloc(q8_bytes((int64_t) rows_max_ * E) + 64);
-    rows_.alloc((size_t) (6 * rows_max_ + T * KU) * 4);
+    rows_.alloc((size_t) (6 * rows_max_ + T * KU + 16) * 4);   // + the device-built counts (moe, G9_INK_MOE_DEV)
     // tau of each position (full layers): 1 + alpha log(max(1, (pos + 1) / floor)), the host float math decode used
     std::vector<float> tau(o.n_ctx);
     for (int p = 0; p < o.n_ctx; ++p) tau[p] = 1.0f + c.log_scale_alpha * logf(fmaxf(1.0f, (float) (p + 1) / (float) c.log_scale_floor));
@@ -1151,9 +1320,6 @@ void Inkling::moe(int blk, const float * x, const void * xq, float * out) {
         // prefill: the ids to the host, the T K (token, slot) pairs grouped by expert into rows; each expert's
         // matrices run once on all its rows
         const int ns = T * K;
-        hids_.resize(ns);
-        G9_CK(hipMemcpyAsync(hids_.data(), ids, (size_t) ns * 4, hipMemcpyDeviceToHost, st_));
-        G9_CK(hipStreamSynchronize(st_));
         // rows grouped by expert, each expert's rows padded to a multiple of 8 (pad rows: token 0, outputs unused) so
         // one launch a matrix runs every (expert, 8-row tile) item; per-expert launches if a type has no item kernel
         const int ng = mv_q8_items_nt(Wgu), nd = mv_q8_items_nt(Wdn);
@@ -1166,6 +1332,27 @@ void Inkling::moe(int blk, const float * x, const void * xq, float * out) {
         const int mg = mmq && items ? mv_mmq_cols(Wgu) : 0, md = mmq && items ? mv_mmq_cols(Wdn) : 0;
         static bool mmq_said = false;
         if ((mg || md) && !mmq_said) { mmq_said = true; fprintf(stderr, "inkling: MoE MMQ on (gate_up %d, down %d columns an item)\n", mg, md); }
+        // G9_INK_MOE_DEV (default 1): with MMQ for both matrices the rows and items are built on the device (k_moe_group)
+        // and the kernels launched for the most rows / items the chunk can have, the ones past the built counts returning:
+        // no ids readback and stream sync a layer (the GPU sat idle ~26 % of a 1.5K prefill). Same rows a token, same items.
+        static const bool mdev = (!getenv("G9_INK_MOE_DEV") || atoi(getenv("G9_INK_MOE_DEV")) != 0) && !getenv("G9_INK_MMQ_CHECK");
+        if (mdev && mg && md) {
+            const int nz = std::min(c.n_expert, ns), nrmax = std::min(rows_max_, ns + 7 * nz);
+            const int gmax = std::min(nrmax / 8, (nrmax + mg - 1) / mg + nz), dmax = std::min(nrmax / 8, (nrmax + md - 1) / md + nz);
+            int * d = rows_.as<int>();
+            int * rtok = d, * rexp = d + rows_max_, * srow = rexp + rows_max_, * igu = srow + ns, * idn = igu + 2 * rows_max_;
+            int * cn = d + 6 * rows_max_ + T_ * K;
+            k_moe_group<<<1, 1024, 0, st_>>>(ids, ns, K, c.n_expert, mg, md, gmax, dmax, rtok, rexp, srow, (int2 *) igu, (int2 *) idn, cn);
+            k_gather<<<nrmax, 256, 0, st_>>>((const uint32_t *) xq, rtok, (int) (q8_bytes(E) / 4), (uint32_t *) yg_.p, cn);
+            mv_mmq_items(Wgu, igu, gmax, yg_.p, E / QK8, gu_.as<float>(), 2 * F, st_);
+            k_situ<<<dim3(nb(F), nrmax), 256, 0, st_>>>(gu_.as<float>(), F, rexp, sgu, c.situ_beta, c.situ_linear_beta, nullptr, (Q8B *) q8h_.p, cn);
+            mv_mmq_items(Wdn, idn, dmax, q8h_.p, F / QK8, dn_.as<float>(), E, st_);
+            k_moe_sum<<<dim3(nb(E), T), 256, 0, st_>>>(dn_.as<float>(), K, E, ids, wts, sdn, srow, out);
+            return;
+        }
+        hids_.resize(ns);
+        G9_CK(hipMemcpyAsync(hids_.data(), ids, (size_t) ns * 4, hipMemcpyDeviceToHost, st_));
+        G9_CK(hipStreamSynchronize(st_));
         std::vector<int> cnt(c.n_expert, 0), off(c.n_expert + 1, 0);
         for (int i = 0; i < ns; ++i) ++cnt[hids_[i]];
         for (int e = 0; e < c.n_expert; ++e) off[e + 1] = off[e] + (cnt[e] + PAD - 1) / PAD * PAD;
@@ -1382,10 +1569,20 @@ void Inkling::layer(int vi, const float * const * msgs) {
     const bool aq = fz && Wo.quant();   // k_attn writes the q8_1 input of attn_output too
     // SWA layers keep at most n_swa keys: split only when that is above the threshold
     const int nsp = T == 1 && asplit_ && (!vs.swa || c.n_swa > att_smin_) ? att_sp_ : 1;
+    // prefill, f16 cache, 3 q heads a kv head: k_attn_pf (a block 8 tokens of a kv head, 32-key tiles through LDS; q.k in
+    // f16 dot2). Measured (attnlab, 128 / 512 tokens): 2.3x / 3.5x the k_attn grid (H, T) on SWA layers, 2.4x / 3.9x on
+    // full ones at 6K. Changes the sums (q rounded to f16): KLD-gated. G9_INK_PFA=0: k_attn.
+    static const bool pfa = !getenv("G9_INK_PFA") || atoi(getenv("G9_INK_PFA")) != 0;
+    if (T > 1 && pfa && kvq_ == 0 && !aq && H == 3 * HK) {
+        k_attn_pf<8, 32><<<dim3(HK, (T + 7) / 8), 256, 0, st_>>>(q, vs.k.as<__half>(), vs.v.as<__half>(), H, T, pos0, vs.swa ? c.n_swa : 0, ring,
+                                                         vs.kv_rows, tbl_.as<float>(), ext, sink_.as<float>(), 1.0f / sqrtf((float) D),
+                                                         gate_.as<float>(), att_.as<float>());
+    } else {
     auto * katt = nsp > 1 ? attn_kernel<true>(kvq_) : attn_kernel<false>(kvq_);
     katt<<<dim3(H, T, nsp), 256, 0, st_>>>(q, vs.k.as<__half>(), vs.v.as<__half>(), HK, H / HK, pos0, vs.swa ? c.n_swa : 0, ring, vs.kv_rows,
                                         tbl_.as<float>(), ext, sink_.as<float>(), 1.0f / sqrtf((float) D), gate_.as<float>(), att_.as<float>(), dpos_,
                                         aq ? (Q8B *) q8_.p : nullptr, att_smin_, apart_.as<float>(), (unsigned *) acnt_.p);
+    }
     if (aq) mv_q8(Wo, 0, q8_.p, Wo.L.K / QK8, ao_.as<float>(), Wo.L.N, 1, st_);
     else mvx(Wo, att_.as<float>(), ao_.as<float>());
     // post conv + residual: a block's first layer restarts the stream (its input joins the blocks)
@@ -1414,6 +1611,7 @@ void Inkling::layer(int vi, const float * const * msgs) {
 }
 
 const float * Inkling::forward(const int * toks, int nt, bool all) {
+    if (all && nt > 1 && !o_.all_logits) throw std::runtime_error("inkling: forward(all) of several tokens needs InkOptions.all_logits");
     const InklingConfig & c = c_;
     const int E = c.n_embd;
     if (nt < 1 || nt > T_) throw std::runtime_error("inkling: forward of 1 .. n_ubatch tokens");

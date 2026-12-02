@@ -79,7 +79,7 @@ int main(int argc, char ** argv) {
             return 1;
         }
         if ((int) toks.size() + n_gen > n_ctx) { fprintf(stderr, "prompt + n exceeds ctx %d\n", n_ctx); return 1; }
-        InkOptions io; io.n_ctx = n_ctx; io.kv_q8 = kv_q8;   // the prompt in chunks of G9_INK_UB (128) tokens; 1: token by token
+        InkOptions io; io.n_ctx = n_ctx; io.kv_q8 = kv_q8;   // the prompt in chunks of G9_INK_UB (1024) tokens; 1: token by token
         if (getenv("G9_INK_UB")) io.n_ubatch = atoi(getenv("G9_INK_UB"));
         try {
         Inkling m(f, mc.ink, io);

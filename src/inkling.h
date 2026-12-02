@@ -17,7 +17,8 @@ namespace g9 {
 
 struct InkOptions {
     int n_ctx = 4096;
-    int n_ubatch = 128;   // the most tokens forward() takes at once
+    int n_ubatch = 1024;   // the most tokens forward() takes at once (G9_INK_UB in the tools)
+    bool all_logits = false;   // forward(all) of more than one token (g9-kld): a logits row a chunk token; otherwise one row
     bool kv_q8 = false;   // q8_0 KV cache (also G9_INK_KV=q8_0); default f16
 };
 

@@ -100,6 +100,7 @@ __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(G9_MMQ_
     static_assert(SBQ == 2 && W * 4 == G * BS, "MMQ: a superblock is 64 weights, whole words");
     const int2 it = items[blockIdx.y];
     const int e = it.x & 0xFFFF, nr = it.x >> 16, r0 = it.y;
+    if (nr == 0) return;   // a (0, 0) filler item: item lists built on the device, launched with an upper-bound count
     const int lane = threadIdx.x;
     const uint8_t * base = W0 + (size_t) e * mat_bytes + (size_t) blockIdx.x * rg_bytes;
     const CAS int * y0 = (const CAS int *) (y + (int64_t) r0 * ys);

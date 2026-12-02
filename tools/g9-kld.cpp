@@ -44,7 +44,7 @@ int main(int argc, char ** argv) {
         QwenOptions o; o.n_ctx = (int) n_ctx; o.load_mtp = false; o.prefill_chunk = pf ? 512 : 0;
         qm.reset(new Qwen35(f, mc.qwen, o));
     } else {
-        InkOptions o; o.n_ctx = (int) n_ctx;   // --prefill: chunks of G9_INK_UB (128) tokens through Inkling::forward
+        InkOptions o; o.n_ctx = (int) n_ctx; o.all_logits = true;   // --prefill: chunks of G9_INK_UB (1024) tokens through Inkling::forward
         if (getenv("G9_INK_UB")) o.n_ubatch = atoi(getenv("G9_INK_UB"));
         im.reset(new Inkling(f, mc.ink, o));
     }
