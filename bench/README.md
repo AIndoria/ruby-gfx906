@@ -47,7 +47,7 @@ At long context:
 | Decode at 32K | **34.1** |  |  | 0.00052 | 2026-12-01 · `d6b9440` |
 | Decode at 128K | **25.8** |  |  | 0.00052 | 2026-12-01 · `d6b9440` |
 | Decode at 258K | **19.9** |  |  | 0.00052 | 2026-12-01 · `d6b9440` |
-| Prefill, 8K tokens at 9K | **311.4** |  |  | 0.00049 | 2026-12-03 · `492fc22` |
+| Prefill, 8K tokens at 9K | **301** |  |  | 0.00049 | 2026-12-03 · `3a65b9b` |
 | Decode, q8_0 KV at 32K | **34.5** |  |  | 0.00057 | 2026-12-01 · `d6b9440` |
 | kld at 32K | **0.000681** |  |  | 0.00068 | 2026-12-03 · `a1e11d0` |
 | Decode, q8_0 KV at 128K | **27.2** |  |  | 0.00057 | 2026-12-01 · `d6b9440` |
@@ -55,10 +55,11 @@ At long context:
 | Decode, q8_0 KV at 258K | **21.7** |  |  | 0.00057 | 2026-12-01 · `d6b9440` |
 | Decode with MTP, q8_0 KV at 258K | **21.8** |  |  | 0.00054 | 2026-12-01 · `31ee774` |
 
-<details><summary>All 150 runs</summary>
+<details><summary>All 151 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-03 | `3a65b9b` | Prefill, 8K tokens | 9K | 301 |  | 0.00049 | default G9_PCHUNK 1024 run 2 mean of 2 rotated rounds (301.2 300.9); 2048 308.7 (311.7 305.7) +2.5 %; 4096 312.5 (312.4 312.6) +3.8 %; run 3 282.7 / 288.1 / 292.0; default unchanged (Vision allocates after model); warm |
 | 2026-12-03 | `061cc14` | Prefill, 512 tokens | empty | 335.4 |  | 0.00049 | LDS-staged k_q8w; same binary 3 rotated rounds 336.2 335.2 335.4; G9_Q8W_STG=0 329.9 329.5 329.4; dequant 205 -> 149 ms (G9_GEMM_PROF); junction 33-35 C at start (30 s idle); prefill KLD identical |
 | 2026-12-03 | `492fc22` | Prefill, 8K tokens | 9K | 311.4 |  | 0.00049 | int8 GEMM loads + grid; 2 rotated rounds by run index new 313.7 291.1 277.5 / 309.0 286.9 272.7; both off 286.1 263.6 250.9 / 285.1 261.0 248.5; warm (junction 51-54 C at start) |
 | 2026-12-03 | `492fc22` | Prefill, 512 tokens | empty | 329.6 |  | 0.00049 | int8 GEMM slice loads in flight + token-tile-first grid; same binary 3 rotated rounds 329.8 329.2 329.6; G9_MMQ_SWZ=0 316.5 316.1 316.2; both off 299.8 300.1 300.1; junction 33-35 C at start (30 s idle not the cool protocol); prefill KLD identical (4ch 0.000492) |
