@@ -25,7 +25,7 @@ the mean KL divergence of Ruby's output against a llama.cpp reference (lower is 
 |---|--:|--:|--:|--:|---|
 | Decode with MTP depth 1 (prose) | **54.5** | 34.6 | **1.58×** |  | 2026-12-02 · `dcbc29d` |
 | Decode | **38.9** |  |  | 0.00068 | 2026-12-03 · `a1e11d0` |
-| Prefill, 512 tokens | **329.6** |  |  | 0.00049 | 2026-12-03 · `492fc22` |
+| Prefill, 512 tokens | **335.4** |  |  | 0.00049 | 2026-12-03 · `061cc14` |
 | Prefill, 8K tokens (sustained) | **254.9** | 191 | **1.33×** |  | 2026-11-30 · `a24bca4` |
 | Decode after an image prompt | **38.1** | 29.8 | **1.28×** | 0.00344 | 2026-12-01 · `6c0fc45` |
 | Image input KLD vs llama.cpp (lower is better) | **0.003437** |  |  | 0.00344 | 2026-12-01 · `6c0fc45` |
@@ -55,10 +55,11 @@ At long context:
 | Decode, q8_0 KV at 258K | **21.7** |  |  | 0.00057 | 2026-12-01 · `d6b9440` |
 | Decode with MTP, q8_0 KV at 258K | **21.8** |  |  | 0.00054 | 2026-12-01 · `31ee774` |
 
-<details><summary>All 149 runs</summary>
+<details><summary>All 150 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-03 | `061cc14` | Prefill, 512 tokens | empty | 335.4 |  | 0.00049 | LDS-staged k_q8w; same binary 3 rotated rounds 336.2 335.2 335.4; G9_Q8W_STG=0 329.9 329.5 329.4; dequant 205 -> 149 ms (G9_GEMM_PROF); junction 33-35 C at start (30 s idle); prefill KLD identical |
 | 2026-12-03 | `492fc22` | Prefill, 8K tokens | 9K | 311.4 |  | 0.00049 | int8 GEMM loads + grid; 2 rotated rounds by run index new 313.7 291.1 277.5 / 309.0 286.9 272.7; both off 286.1 263.6 250.9 / 285.1 261.0 248.5; warm (junction 51-54 C at start) |
 | 2026-12-03 | `492fc22` | Prefill, 512 tokens | empty | 329.6 |  | 0.00049 | int8 GEMM slice loads in flight + token-tile-first grid; same binary 3 rotated rounds 329.8 329.2 329.6; G9_MMQ_SWZ=0 316.5 316.1 316.2; both off 299.8 300.1 300.1; junction 33-35 C at start (30 s idle not the cool protocol); prefill KLD identical (4ch 0.000492) |
 | 2026-12-03 | `a1e11d0` | mtp_verify_ms | empty | 32.4 |  |  | v1.1 groundwork: G9_MTP_PROF verify body ms a cycle depth 1 32.45 32.39; depth 2 41.56 41.44; depth 3 49.17 49.09; cycle totals 36.1 / 47.4 / 57.8 ms |
