@@ -522,9 +522,12 @@ static void dispatch_f(const DevMat & W, int64_t m, const float * x, int64_t xs,
 void mv_q8(const DevMat & W, int64_t m, const void * y, int64_t ys, float * out, int64_t os, int nt, hipStream_t s, int ks, int64_t ps) {
     const block_q8_1 * yb = (const block_q8_1 *) y;
     if (W.L.row) {   // ks is always 1 here (mv_splits)
-        const int cmax = (W.L.K / 32 + 255) / 256 <= 2 || row_w512_cols((int) W.L.K, 4) ? 4 : 2;   // row_launch1: chunks a thread x columns <= 8
+        const int cpt = (W.L.K / 32 + 255) / 256, cmax = cpt <= 2 || row_w512_cols((int) W.L.K, 4) ? 4 : 2;   // row_launch1: chunks a thread x columns <= 8 (512-thread blocks: 2)
+        // (ruby v1.1) 3 chunks a thread: an odd count takes 3 columns first (MTP d2 verify): row_launch reads the
+        // weights once for them where a 3-column kernel fits (row_c3), else row_launch1 (512 threads) or 2 + 1. G9_ROW_C3N3=0: 2 + 1.
+        static const bool c3n3_off = row_env_off("G9_ROW_C3N3");
         while (nt > 0) {
-            const int c = nt >= cmax ? cmax : nt;
+            const int c = cpt == 3 && !c3n3_off && (nt == 3 || nt >= 5) ? 3 : nt >= cmax ? cmax : nt;
             if (c == 4) dispatch_row<4>(W, m, yb, ys, out, os, s);
             else if (c == 3) dispatch_row<3>(W, m, yb, ys, out, os, s);
             else if (c == 2) dispatch_row<2>(W, m, yb, ys, out, os, s);
