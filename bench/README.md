@@ -24,8 +24,8 @@ the mean KL divergence of Ruby's output against a llama.cpp reference (lower is 
 | | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
 |---|--:|--:|--:|--:|---|
 | Decode with MTP depth 1 (prose) | **54.5** | 34.6 | **1.58×** |  | 2026-12-02 · `dcbc29d` |
-| Decode | **38.7** | 30.28 | **1.28×** |  | 2026-12-02 · `dcbc29d` |
-| Prefill, 512 tokens | **299.1** | 234.17 | **1.28×** |  | 2026-12-02 · `dcbc29d` |
+| Decode | **38.9** |  |  | 0.00068 | 2026-12-03 · `a1e11d0` |
+| Prefill, 512 tokens | **300.8** |  |  | 0.00064 | 2026-12-03 · `a1e11d0` |
 | Prefill, 8K tokens (sustained) | **254.9** | 191 | **1.33×** |  | 2026-11-30 · `a24bca4` |
 | Decode after an image prompt | **38.1** | 29.8 | **1.28×** | 0.00344 | 2026-12-01 · `6c0fc45` |
 | Image input KLD vs llama.cpp (lower is better) | **0.003437** |  |  | 0.00344 | 2026-12-01 · `6c0fc45` |
@@ -35,6 +35,7 @@ the mean KL divergence of Ruby's output against a llama.cpp reference (lower is 
 | MTP depth 1 verify a cycle, ms (lower is better) | **32.42** |  |  | 0.00055 | 2026-11-30 · `3bb62bf` |
 | pp24 | **61.1** |  |  |  | 2026-11-30 · `ab8ae71` |
 | pp8 | **62.5** |  |  |  | 2026-11-30 · `ab8ae71` |
+| server_decode | **30** |  |  |  | 2026-12-03 · `a1e11d0` |
 
 At long context:
 
@@ -46,16 +47,27 @@ At long context:
 | Decode at 32K | **34.1** |  |  | 0.00052 | 2026-12-01 · `d6b9440` |
 | Decode at 128K | **25.8** |  |  | 0.00052 | 2026-12-01 · `d6b9440` |
 | Decode at 258K | **19.9** |  |  | 0.00052 | 2026-12-01 · `d6b9440` |
+| Prefill, 8K tokens at 9K | **306.8** |  |  | 0.00064 | 2026-12-03 · `a1e11d0` |
 | Decode, q8_0 KV at 32K | **34.5** |  |  | 0.00057 | 2026-12-01 · `d6b9440` |
+| kld at 32K | **0.000681** |  |  | 0.00068 | 2026-12-03 · `a1e11d0` |
 | Decode, q8_0 KV at 128K | **27.2** |  |  | 0.00057 | 2026-12-01 · `d6b9440` |
 | Decode with MTP, q8_0 KV at 128K | **28.4** |  |  | 0.00054 | 2026-12-01 · `31ee774` |
 | Decode, q8_0 KV at 258K | **21.7** |  |  | 0.00057 | 2026-12-01 · `d6b9440` |
 | Decode with MTP, q8_0 KV at 258K | **21.8** |  |  | 0.00054 | 2026-12-01 · `31ee774` |
 
-<details><summary>All 138 runs</summary>
+<details><summary>All 147 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-03 | `a1e11d0` | mtp_verify_ms | empty | 32.4 |  |  | v1.1 groundwork: G9_MTP_PROF verify body ms a cycle depth 1 32.45 32.39; depth 2 41.56 41.44; depth 3 49.17 49.09; cycle totals 36.1 / 47.4 / 57.8 ms |
+| 2026-12-03 | `a1e11d0` | Decode with MTP | empty | 47.6 |  |  | v1.1 groundwork: lighthouse prompt 256 tokens; MTP depth 1 47.5 47.6 (accept 71.8 % 1.72 tokens a cycle); depth 2 45.7 45.7; depth 3 42.5 42.6; plain 38.3 38.8; 30 s idle between runs (not the cool protocol) |
+| 2026-12-03 | `a1e11d0` | server_decode | empty | 30 |  |  | sustained 30 min server run: 105 requests 0 failed; cool first 3 requests 38.83 38.66 38.42; warm median last 10 min 30.0 (min 29.9 max 30.7); drop 22.5 %; max junction 86 C; min sclk 923 MHz |
+| 2026-12-03 | `a1e11d0` | kld | 32K | 0.000681 |  | 0.00068 | 32K KLD 1 chunk of 32768 (positions 16384-32767 scored) vs fork reference PPL 2.4475; decode; same top 99.182 %; prefill 0.000639 / 99.231 % |
+| 2026-12-03 | `a1e11d0` | Prefill, 8K tokens | 9K | 306.8 |  | 0.00064 | G9_PCHUNK=4096 runs 306.8 312.3 287.1 after 60 s idle (not the cool protocol and not a same-session A/B with the default: no verdict) |
+| 2026-12-03 | `a1e11d0` | Decode | empty | 38.9 |  | 0.00068 | cool GPU: junction 30 C at start after 5 min idle; single run tg128 short prompt |
+| 2026-12-03 | `a1e11d0` | Prefill, 512 tokens | empty | 300.8 |  | 0.00064 | cool GPU: junction 30 C at start after 5 min idle; --pp 512 runs 300.8 299.5 |
+| 2026-12-02 | `a1e11d0` | Prefill, 8K tokens | 9K | 291 |  | 0.00064 | prefill plan step 0 (warm GPU and drifting down within each set); default 291.0 293.2 268.9; SYNC 283.5 263.6 252.9; PCHUNK 2048 287.0 264.6 251.3; PROF 31627 ms = GEMM 24314 + dequant 1961 |
+| 2026-12-02 | `a1e11d0` | Prefill, 512 tokens | empty | 300.7 |  | 0.00064 | prefill plan step 0 (warm GPU); default 300.7 299.3; G9_GEMM_SYNC=1 296.8 295.9; G9_GEMM_PROF=1 1731 ms total = GEMM 1347 + dequant 207 |
 | 2026-12-02 | `dcbc29d` | Decode with MTP | empty | 52.2 | 35.2 |  | v1.0 cool baseline code prompt MTP depth 1 accept 88.2 %; fork draft-mtp 35.2 35.1 (plain 29.8) |
 | 2026-12-02 | `dcbc29d` | Decode with MTP | empty | 54.5 | 34.6 |  | v1.0 cool baseline MTP depth 1 prose 128 tokens accept 98.5 %; fork llama-server draft-mtp 34.6 34.1 (plain 29.9) |
 | 2026-12-02 | `dcbc29d` | Prefill, 512 tokens | empty | 299.1 | 234.17 |  | v1.0 cool baseline; ruby --pp 512 299.1 298.7; fork llama-bench pp512 234.17 +-0.75 |
@@ -436,11 +448,13 @@ At long context:
 |---|--:|--:|--:|--:|---|
 | Decode at 12K | **59.2** |  |  | 0.00563 | 2026-12-02 · `d6d69f0` |
 | prefill at 0K | **161.9** |  |  | 0.00484 | 2026-12-01 · `f9d5097` |
+| kld at 32K | **0.002362** |  |  | 0.00236 | 2026-12-03 · `a1e11d0` |
 
-<details><summary>All 25 runs</summary>
+<details><summary>All 26 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-03 | `a1e11d0` | kld | 32K | 0.002362 |  | 0.00236 | 32K KLD 1 chunk vs upstream -ub 1 reference PPL 2.4950; decode; same top 98.663 %; prefill 0.002303 / 98.535 % |
 | 2026-12-02 | `d6d69f0` | Decode | 12K | 59.2 |  | 0.00563 | attention split 8 ways (split build before the host choice; same kernel); prompt 12449 tokens; 2 rounds 59.2 58.7 vs split off 56.8 55.4 (off ran first each round) |
 | 2026-12-02 | `d6d69f0` | Decode | empty | 78.1 |  | 0.00563 | grouped expert waves rule (3 waves a block for IQ gate_up); same session 3 rounds vs bin_q3 (52871c7 + q3); 78.1 78.3 77.9 vs 77.1 76.9 76.7; KLD 0.004844 -> 0.005633 same top 96.96 %; text identical |
 | 2026-12-02 | `52871c7` | Decode | empty | 76.8 |  | 0.00484 | expert sum in the depth mix (+ k_route); same session interleaved vs the f4a4378 build; 3 rounds 256 generated; measured as the gated build with G9_INK_RROUTE=0 (the kept path); 76.7 76.8 76.5; old 76.0 76.2 75.9 |
@@ -473,27 +487,37 @@ At long context:
 
 | | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
 |---|--:|--:|--:|--:|---|
-| Decode | **83.7** | 28.1 | **2.98×** | 0.00589 | 2026-12-02 · `a1e11d0` |
+| Decode | **84.6** |  |  | 0.00589 | 2026-12-03 · `a1e11d0` |
 | kld | **0.005892** |  |  | 0.00589 | 2026-12-02 · `a1e11d0` |
+| server_decode | **79** |  |  |  | 2026-12-03 · `a1e11d0` |
 
 At long context:
 
 | | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
 |---|--:|--:|--:|--:|---|
 | Decode at 1K | **78.9** |  |  | 0.00589 | 2026-12-02 · `a1e11d0` |
-| Decode at 2K | **78.5** |  |  | 0.00589 | 2026-12-02 · `a1e11d0` |
-| Decode at 6K | **76.9** |  |  | 0.00589 | 2026-12-02 · `a1e11d0` |
+| Decode at 2K | **78.9** |  |  | 0.00589 | 2026-12-03 · `a1e11d0` |
+| Decode at 6K | **76.9** |  |  | 0.00589 | 2026-12-03 · `a1e11d0` |
 | Decode at 12K | **75.3** |  |  | 0.00344 | 2026-12-02 · `a1e11d0` |
 | prefill at 0K | **200.3** |  |  | 0.00582 | 2026-12-01 · `f9d5097` |
 | prefill at 2K | **693.4** |  |  | 0.00541 | 2026-12-02 · `6162615` |
+| prefill at 2K | **670.7** |  |  | 0.00541 | 2026-12-03 · `a1e11d0` |
 | server_prompt at 2K | **685** |  |  |  | 2026-12-02 · `6162615` |
 | server_decode at 2K | **79** |  |  |  | 2026-12-02 · `a1e11d0` |
-| prefill at 6K | **822.3** |  |  | 0.00541 | 2026-12-02 · `6162615` |
+| prefill at 6K | **855.7** |  |  | 0.00541 | 2026-12-03 · `a1e11d0` |
+| kld at 32K | **0.002329** |  |  | 0.00233 | 2026-12-03 · `a1e11d0` |
 
-<details><summary>All 60 runs</summary>
+<details><summary>All 67 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-03 | `a1e11d0` | server_decode | empty | 79 |  |  | sustained 30 min server run: 302 requests 0 failed; cool first 3 requests 82.45 82.43 82.64; warm median last 10 min 79.0 (min 78.3 max 80.2); drop 4.2 %; max junction 88 C; min sclk 923 MHz |
+| 2026-12-03 | `a1e11d0` | kld | 32K | 0.002329 |  | 0.00233 | 32K KLD 1 chunk vs upstream -ub 1 reference PPL 2.4645; decode; same top 98.627 %; prefill 0.002568 / 98.675 % |
+| 2026-12-03 | `a1e11d0` | prefill | 6K | 855.7 |  | 0.00541 | cool GPU: junction 29 C at start; single run; DA=0 run 855.9 |
+| 2026-12-03 | `a1e11d0` | prefill | 2K | 670.7 |  | 0.00541 | cool GPU: junction 29 C at start; single run (g9-gen prompt of the 1.5K decode run) |
+| 2026-12-03 | `a1e11d0` | Decode | 6K | 76.9 |  | 0.00589 | cool GPU: junction 29 C at start after 5 min idle; single run tg128; G9_INK_DA=0 72.1 (single cool run at junction 30 C) |
+| 2026-12-03 | `a1e11d0` | Decode | 2K | 78.9 |  | 0.00589 | cool GPU: junction 29 C at start after 5 min idle; single run tg128 after the 1.5K prompt |
+| 2026-12-03 | `a1e11d0` | Decode | empty | 84.6 |  | 0.00589 | cool GPU: junction 29 C at start after 15 min idle (first run of the cool set); single run tg128 short prompt |
 | 2026-12-02 | `a1e11d0` | server_decode | 2K | 79 |  |  | g9-server chat request 300 tokens after a 1585-token prompt; warm GPU after hours of runs (not a cool number) |
 | 2026-12-02 | `a1e11d0` | kld | empty | 0.005892 |  | 0.00589 | decode KLD 4ch final (DA=0 0.005823); same top 97.16 % |
 | 2026-12-02 | `a1e11d0` | Decode | 12K | 75.3 |  | 0.00344 | k_attn_dec (build with a graph a split level); 12.4K prompt tg128 75.1 75.5 75.2; DA=0 69.7 69.0 69.2; KLD = UD 16K decode; warm GPU after hours of runs (not a cool number) |

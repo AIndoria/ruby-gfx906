@@ -385,3 +385,20 @@ date,commit,model,metric,value,fork_value,kld_mean,ctx,power_w,notes
 2026-12-02,a1e11d0,Inkling-UD-Q4_K_XL,decode,75.3,,0.003436,12449,190,k_attn_dec (build with a graph a split level); 12.4K prompt tg128 75.1 75.5 75.2; DA=0 69.7 69.0 69.2; KLD = UD 16K decode; warm GPU after hours of runs (not a cool number)
 2026-12-02,a1e11d0,Inkling-UD-Q4_K_XL,kld,0.005892,,0.005892,0,190,decode KLD 4ch final (DA=0 0.005823); same top 97.16 %
 2026-12-02,a1e11d0,Inkling-UD-Q4_K_XL,server_decode,79.0,,,1585,190,g9-server chat request 300 tokens after a 1585-token prompt; warm GPU after hours of runs (not a cool number)
+2026-12-03,a1e11d0,Inkling-UD-Q4_K_XL,decode,84.6,,0.005892,0,190,cool GPU: junction 29 C at start after 15 min idle (first run of the cool set); single run tg128 short prompt
+2026-12-03,a1e11d0,Inkling-UD-Q4_K_XL,decode,78.9,,0.005892,1557,190,cool GPU: junction 29 C at start after 5 min idle; single run tg128 after the 1.5K prompt
+2026-12-03,a1e11d0,Inkling-UD-Q4_K_XL,decode,76.9,,0.005892,6225,190,cool GPU: junction 29 C at start after 5 min idle; single run tg128; G9_INK_DA=0 72.1 (single cool run at junction 30 C)
+2026-12-03,a1e11d0,Inkling-UD-Q4_K_XL,prefill,670.7,,0.005414,1557,190,cool GPU: junction 29 C at start; single run (g9-gen prompt of the 1.5K decode run)
+2026-12-03,a1e11d0,Inkling-UD-Q4_K_XL,prefill,855.7,,0.005414,6225,190,cool GPU: junction 29 C at start; single run; DA=0 run 855.9
+2026-12-03,a1e11d0,UD-IQ3_XXS,pp512,300.8,,0.000639,0,190,cool GPU: junction 30 C at start after 5 min idle; --pp 512 runs 300.8 299.5
+2026-12-03,a1e11d0,UD-IQ3_XXS,decode,38.9,,0.000681,0,190,cool GPU: junction 30 C at start after 5 min idle; single run tg128 short prompt
+2026-12-02,a1e11d0,UD-IQ3_XXS,pp512,300.7,,0.000639,0,190,prefill plan step 0 (warm GPU); default 300.7 299.3; G9_GEMM_SYNC=1 296.8 295.9; G9_GEMM_PROF=1 1731 ms total = GEMM 1347 + dequant 207
+2026-12-02,a1e11d0,UD-IQ3_XXS,pp8192,291.0,,0.000639,9216,190,prefill plan step 0 (warm GPU and drifting down within each set); default 291.0 293.2 268.9; SYNC 283.5 263.6 252.9; PCHUNK 2048 287.0 264.6 251.3; PROF 31627 ms = GEMM 24314 + dequant 1961
+2026-12-03,a1e11d0,UD-IQ3_XXS,pp8192,306.8,,0.000639,9216,190,G9_PCHUNK=4096 runs 306.8 312.3 287.1 after 60 s idle (not the cool protocol and not a same-session A/B with the default: no verdict)
+2026-12-03,a1e11d0,UD-IQ3_XXS,kld,0.000681,,0.000681,32768,190,32K KLD 1 chunk of 32768 (positions 16384-32767 scored) vs fork reference PPL 2.4475; decode; same top 99.182 %; prefill 0.000639 / 99.231 %
+2026-12-03,a1e11d0,Inkling-UD-Q4_K_XL,kld,0.002329,,0.002329,32768,190,32K KLD 1 chunk vs upstream -ub 1 reference PPL 2.4645; decode; same top 98.627 %; prefill 0.002568 / 98.675 %
+2026-12-03,a1e11d0,Inkling-GSQ-IQ3_S,kld,0.002362,,0.002362,32768,190,32K KLD 1 chunk vs upstream -ub 1 reference PPL 2.4950; decode; same top 98.663 %; prefill 0.002303 / 98.535 %
+2026-12-03,a1e11d0,UD-IQ3_XXS,server_decode,30.0,,,0,190,sustained 30 min server run: 105 requests 0 failed; cool first 3 requests 38.83 38.66 38.42; warm median last 10 min 30.0 (min 29.9 max 30.7); drop 22.5 %; max junction 86 C; min sclk 923 MHz
+2026-12-03,a1e11d0,Inkling-UD-Q4_K_XL,server_decode,79.0,,,0,190,sustained 30 min server run: 302 requests 0 failed; cool first 3 requests 82.45 82.43 82.64; warm median last 10 min 79.0 (min 78.3 max 80.2); drop 4.2 %; max junction 88 C; min sclk 923 MHz
+2026-12-03,a1e11d0,UD-IQ3_XXS,decode_mtp,47.6,,,0,190,v1.1 groundwork: lighthouse prompt 256 tokens; MTP depth 1 47.5 47.6 (accept 71.8 % 1.72 tokens a cycle); depth 2 45.7 45.7; depth 3 42.5 42.6; plain 38.3 38.8; 30 s idle between runs (not the cool protocol)
+2026-12-03,a1e11d0,UD-IQ3_XXS,mtp_verify_ms,32.4,,,0,190,v1.1 groundwork: G9_MTP_PROF verify body ms a cycle depth 1 32.45 32.39; depth 2 41.56 41.44; depth 3 49.17 49.09; cycle totals 36.1 / 47.4 / 57.8 ms
