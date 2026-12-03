@@ -29,7 +29,9 @@ int FitPlan::max_ctx(int n_slots) const {
 
 static size_t mat_bytes(const TensorInfo & t) {
     size_t b;
-    if (t.n_dims >= 2 && t.name.find("ssm_conv1d") == std::string::npos) b = pick_layout(t.type, t.ne[0], t.ne[1], t.ne[2] * t.ne[3]).bytes;
+    const ggml_type raw = gdn_ab_raw(t.type, t.name, t.ne[1], t.ne[2] * t.ne[3]);   // as Weights::load
+    if (raw != GGML_TYPE_COUNT && t.n_dims >= 2) b = row_layout(raw, t.ne[0], t.ne[1], 1).bytes;
+    else if (t.n_dims >= 2 && t.name.find("ssm_conv1d") == std::string::npos) b = pick_layout(t.type, t.ne[0], t.ne[1], t.ne[2] * t.ne[3]).bytes;
     else b = (size_t) t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3] * 4;
     return ((b + 255) & ~(size_t) 255) + 256;
 }

@@ -4,6 +4,7 @@
 #include <cstring>
 #include <omp.h>
 #include <cmath>
+#include <cstdlib>
 
 namespace g9 {
 
@@ -55,6 +56,12 @@ V4Layout row_layout(ggml_type t, int64_t K, int64_t N, int64_t n_mat) {
     L.mat_bytes = L.row_bytes * N;
     L.bytes = L.mat_bytes * n_mat;
     return L;
+}
+
+ggml_type gdn_ab_raw(ggml_type t, const std::string & name, int64_t N, int64_t n_mat) {
+    if (N > 64 || n_mat != 1 || t == GGML_TYPE_Q8_0 || getenv("G9_NO_FUSE")) return GGML_TYPE_COUNT;
+    if (name.find("ssm_alpha") == std::string::npos && name.find("ssm_beta") == std::string::npos) return GGML_TYPE_COUNT;
+    return t == GGML_TYPE_BF16 ? GGML_TYPE_BF16 : GGML_TYPE_F32;
 }
 
 bool r4_type(ggml_type t) { return t == GGML_TYPE_IQ3_XXS || t == GGML_TYPE_IQ3_S || t == GGML_TYPE_IQ2_XXS || t == GGML_TYPE_IQ2_XS || t == GGML_TYPE_IQ2_S; }

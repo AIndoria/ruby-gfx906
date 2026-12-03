@@ -11,7 +11,7 @@ static size_t align256(size_t n) { return (n + 255) & ~(size_t) 255; }
 void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo &)> & is_mat,
                    const std::function<bool(const TensorInfo &)> & skip, bool verbose) {
     auto t0 = std::chrono::steady_clock::now();
-    struct Item { const TensorInfo * t; bool mat; V4Layout L; size_t off, bytes; };
+    struct Item { const TensorInfo * t; bool mat; V4Layout L; size_t off, bytes; bool deq = false; };
     std::vector<Item> items;
     size_t total = 0, stage = 0;
     for (auto & t : f.tensors()) {
@@ -19,10 +19,9 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
         Item it{&t, is_mat(t), {}, 0, 0};
         if (it.mat) {
             it.L = pick_layout(t.type, t.ne[0], t.ne[1], t.ne[2] * t.ne[3]);
-            // bf16 GDN alpha / beta (the GSQ files): raw rows for the fused k_gdn_head (qwen35.hip), as q8_0 in pick_layout
-            if (t.type == GGML_TYPE_BF16 && t.ne[1] <= 64 && t.ne[2] * t.ne[3] == 1 && !getenv("G9_NO_FUSE") &&
-                (t.name.find("ssm_alpha") != std::string::npos || t.name.find("ssm_beta") != std::string::npos))
-                it.L = row_layout(t.type, t.ne[0], t.ne[1], 1);
+            // GDN alpha / beta: raw bf16 / fp32 rows for the fused k_gdn_head (qwen35.hip; gdn_ab_raw in repack.h)
+            const ggml_type raw = gdn_ab_raw(t.type, t.name, t.ne[1], t.ne[2] * t.ne[3]);
+            if (raw != GGML_TYPE_COUNT) { it.L = row_layout(raw, t.ne[0], t.ne[1], 1); it.deq = raw != t.type; }
             it.bytes = it.L.bytes;
         } else {
             it.bytes = (size_t) t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3] * 4;
@@ -39,7 +38,8 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
     for (auto & it : items) {
         const TensorInfo & t = *it.t;
         if (it.mat) {
-            v4_pack(it.L, f.data(t), h);
+            if (it.deq) ggml_get_type_traits(t.type)->to_float(f.data(t), (float *) h, t.ne[0] * t.ne[1]);
+            else v4_pack(it.L, f.data(t), h);
         } else {
             const int64_t n = t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3];
             if (t.type == GGML_TYPE_F32) memcpy(h, f.data(t), n * 4);

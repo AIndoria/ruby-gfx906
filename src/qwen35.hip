@@ -191,13 +191,14 @@ __global__ void k_gated_norm(const float * __restrict__ x, const float * __restr
 // The whole GDN mixer after the qkv / z matvecs, one block (512 threads) per v head h (replaces the alpha / beta
 // matvecs, conv, l2norm, gates, step, gated norm and the q8 of ssm_out's input: 8 launches -> 1):
 //  1. alpha_h, beta_h: q8_0 rows (ROW layout, 34-byte blocks) . q8_1 xn, vec_dot_q8_0_q8_1 math, fixed-order sums;
-//     BF: bf16 rows (the GSQ files) . fp32 xn, as the f32 matvec of the unfused path;
+//     BF 1: bf16 rows (the GSQ files) . fp32 xn, as the f32 matvec of the unfused path; BF 2: fp32 rows (any other
+//     type, dequantised at load: gdn_ab_raw), the same loop;
 //     g = softplus(alpha + dt) * a, b = sigmoid(beta) (k_gdn_gates formulas)
 //  2. conv + silu of the head's q / k (k head hk = h % Hk) and v channels; state ping-pong (read sin, write sout) so
 //     blocks sharing hk never race; q / k state is written by the block with h < Hk
 //  3. l2norm q, k (k_l2norm formula); 4. the step (k_gdn_step math and lane order); 5. rms norm * w * silu(z)
 //     (k_gated_norm), written fp32 and q8_1 (ggml quantize math)
-template <int SV, bool BF, bool PF = true>
+template <int SV, int BF, bool PF = true>
 __global__ void __launch_bounds__(512) k_gdn_head(const block_q8_1 * __restrict__ xq, const float * __restrict__ xf, const uint8_t * __restrict__ wa,
         const uint8_t * __restrict__ wb, int nbE, int64_t rowb, const float * __restrict__ dt, const float * __restrict__ sa,
         const float * __restrict__ qkv, const float * __restrict__ sin, float * __restrict__ sout, const float * __restrict__ cw,
@@ -221,7 +222,10 @@ __global__ void __launch_bounds__(512) k_gdn_head(const block_q8_1 * __restrict_
     {
         const int i = t & 255;
         float p = 0.0f;
-        if constexpr (BF) {
+        if constexpr (BF == 2) {   // fp32 rows (any other type, dequantised at load) . fp32 xn, the bf16 order
+            const float * w = (const float *) ((t < 256 ? wa : wb) + (int64_t) h * rowb);
+            for (int j = 2 * i; j < 32 * nbE; j += 512) { const float2 u = *(const float2 *) (w + j); p += u.x * xf[j] + u.y * xf[j + 1]; }
+        } else if constexpr (BF) {
             const uint8_t * w = (t < 256 ? wa : wb) + (int64_t) h * rowb;
             for (int j = 2 * i; j < 32 * nbE; j += 512) {
                 const uint32_t u = *(const uint32_t *) (w + 2 * j);
@@ -353,7 +357,7 @@ __global__ void __launch_bounds__(512) k_gdn_head(const block_q8_1 * __restrict_
 // window likewise. Saves each token's normalised k (blocks h < Hk), v and (g, beta) for the commit.
 //   qkv [nt][conv_dim], z / y / yq [nt][H SV], ks [nt][Hk][SV], vs [nt][H][SV], gs [nt][H][2]
 // PF (prefill, ruby): nothing is saved; at the end the state is written back to S and the conv window to sout.
-template <int SV, bool BF, bool PF = false>
+template <int SV, int BF, bool PF = false>
 __global__ void __launch_bounds__(512) k_gdn_head_n(int nt, const block_q8_1 * __restrict__ xq, const float * __restrict__ xf,
         const uint8_t * __restrict__ wa, const uint8_t * __restrict__ wb, int nbE, int64_t rowb, const float * __restrict__ dt,
         const float * __restrict__ sa, const float * __restrict__ qkv, int conv_dim, const float * __restrict__ sin,
@@ -380,7 +384,11 @@ __global__ void __launch_bounds__(512) k_gdn_head_n(int nt, const block_q8_1 * _
         {
             const int i = t & 255;
             float p = 0.0f;
-            if constexpr (BF) {
+            if constexpr (BF == 2) {
+                const float * w = (const float *) ((t < 256 ? wa : wb) + (int64_t) h * rowb);
+                const float * x = xf + (int64_t) tk * 32 * nbE;
+                for (int jj = 2 * i; jj < 32 * nbE; jj += 512) { const float2 u = *(const float2 *) (w + jj); p += u.x * x[jj] + u.y * x[jj + 1]; }
+            } else if constexpr (BF) {
                 const uint8_t * w = (t < 256 ? wa : wb) + (int64_t) h * rowb;
                 const float * x = xf + (int64_t) tk * 32 * nbE;
                 for (int jj = 2 * i; jj < 32 * nbE; jj += 512) {
@@ -515,7 +523,7 @@ __global__ void __launch_bounds__(512) k_gdn_head_n(int nt, const block_q8_1 * _
 //   qs / ks [nt][Hk][SV] (normalised q, k), vs [nt][H][SV], gs [nt][H][2] (g, beta), so [nt][H][SV] (scaled output)
 // pre: block (h, tk) runs steps 1-3 of k_gdn_head_n for token tk (the conv window comes from qkv rows tk - KC + 1 ..
 // tk, or the stored window before row 0); block (h, nt - 1) also writes the new window to sout.
-template <int SV, bool BF>
+template <int SV, int BF>
 __global__ void __launch_bounds__(512) k_gdn_pf_pre(int nt, const block_q8_1 * __restrict__ xq, const float * __restrict__ xf,
         const uint8_t * __restrict__ wa, const uint8_t * __restrict__ wb, int nbE, int64_t rowb, const float * __restrict__ dt,
         const float * __restrict__ sa, const float * __restrict__ qkv, int conv_dim, const float * __restrict__ sin,
@@ -529,7 +537,11 @@ __global__ void __launch_bounds__(512) k_gdn_pf_pre(int nt, const block_q8_1 * _
     {
         const int i = t & 255;
         float p = 0.0f;
-        if constexpr (BF) {
+        if constexpr (BF == 2) {
+            const float * w = (const float *) ((t < 256 ? wa : wb) + (int64_t) h * rowb);
+            const float * x = xf + (int64_t) tk * 32 * nbE;
+            for (int jj = 2 * i; jj < 32 * nbE; jj += 512) { const float2 u = *(const float2 *) (w + jj); p += u.x * x[jj] + u.y * x[jj + 1]; }
+        } else if constexpr (BF) {
             const uint8_t * w = (t < 256 ? wa : wb) + (int64_t) h * rowb;
             const float * x = xf + (int64_t) tk * 32 * nbE;
             for (int jj = 2 * i; jj < 32 * nbE; jj += 512) {
@@ -1742,14 +1754,15 @@ void Qwen35::layer_gdn(int il) {
     mv(L(il, "attn_qkv.weight"), xn_.as<float>(), E, qkv_.as<float>());
     mv(L(il, "attn_gate.weight"), xn_.as<float>(), E, z_.as<float>());
     const DevMat & Wa = M(L(il, "ssm_alpha.weight")), & Wb = M(L(il, "ssm_beta.weight"));
-    const bool fq8 = Wa.L.type == GGML_TYPE_Q8_0 && Wb.L.type == GGML_TYPE_Q8_0, fbf = Wa.L.type == GGML_TYPE_BF16 && Wb.L.type == GGML_TYPE_BF16;
-    if (fuse_ && Wa.L.row && Wb.L.row && (fq8 || fbf) && SV == 128 && c.ssm_conv <= 8) {
+    const bool fq8 = Wa.L.type == GGML_TYPE_Q8_0 && Wb.L.type == GGML_TYPE_Q8_0, fbf = Wa.L.type == GGML_TYPE_BF16 && Wb.L.type == GGML_TYPE_BF16,
+               ff32 = Wa.L.type == GGML_TYPE_F32 && Wb.L.type == GGML_TYPE_F32;
+    if (fuse_ && Wa.L.row && Wb.L.row && (fq8 || fbf || ff32) && SV == 128 && c.ssm_conv <= 8) {
         const size_t half = (size_t) c.conv_dim() * (c.ssm_conv - 1);
         float * cs = conv_[il].as<float>();
         const int p = n_past_ & 1;
         static const bool gpf = !getenv("G9_GDN_PF") || atoi(getenv("G9_GDN_PF")) != 0;   // 0: state loaded in step 4 (A/B)
-        auto * kern = gpf ? (fbf ? k_gdn_head<128, true, true> : k_gdn_head<128, false, true>)
-                          : (fbf ? k_gdn_head<128, true, false> : k_gdn_head<128, false, false>);
+        auto * kern = gpf ? ((ff32 ? k_gdn_head<128, 2, true> : fbf ? k_gdn_head<128, 1, true> : k_gdn_head<128, 0, true>))
+                          : ((ff32 ? k_gdn_head<128, 2, false> : fbf ? k_gdn_head<128, 1, false> : k_gdn_head<128, 0, false>));
         kern<<<H, 512, 0, st_>>>((const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0), E / 32, (int64_t) Wa.L.row_bytes,
             Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkv_.as<float>(), cs + p * half, cs + (p ^ 1) * half,
             Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), ssm_[il].as<float>(), z_.as<float>(),
@@ -1885,12 +1898,13 @@ void Qwen35::layer_gdn_n(int il, int nt) {
     mv(L(il, "attn_qkv.weight"), xn_.as<float>(), E, qkvs, nt);
     mv(L(il, "attn_gate.weight"), xn_.as<float>(), E, z_.as<float>(), nt);
     const DevMat & Wa = M(L(il, "ssm_alpha.weight")), & Wb = M(L(il, "ssm_beta.weight"));
-    const bool fq8 = Wa.L.type == GGML_TYPE_Q8_0 && Wb.L.type == GGML_TYPE_Q8_0, fbf = Wa.L.type == GGML_TYPE_BF16 && Wb.L.type == GGML_TYPE_BF16;
-    if (!(fuse_ && Wa.L.row && Wb.L.row && (fq8 || fbf) && SV == 128 && c.ssm_conv <= 8))
-        throw std::runtime_error("qwen35: forward_n needs the fused GDN head (q8_0 / bf16 ROW alpha, beta)");
+    const bool fq8 = Wa.L.type == GGML_TYPE_Q8_0 && Wb.L.type == GGML_TYPE_Q8_0, fbf = Wa.L.type == GGML_TYPE_BF16 && Wb.L.type == GGML_TYPE_BF16,
+               ff32 = Wa.L.type == GGML_TYPE_F32 && Wb.L.type == GGML_TYPE_F32;
+    if (!(fuse_ && Wa.L.row && Wb.L.row && (fq8 || fbf || ff32) && SV == 128 && c.ssm_conv <= 8))
+        throw std::runtime_error("qwen35: forward_n needs the fused GDN head (ROW alpha, beta)");
     const size_t half = (size_t) c.conv_dim() * (c.ssm_conv - 1);
     const int NM = NMAX;
-    auto * kern = fbf ? k_gdn_head_n<128, true> : k_gdn_head_n<128, false>;
+    auto * kern = (ff32 ? k_gdn_head_n<128, 2> : fbf ? k_gdn_head_n<128, 1> : k_gdn_head_n<128, 0>);
     kern<<<H, 512, 0, st_>>>(nt, (const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0), E / 32, (int64_t) Wa.L.row_bytes,
         Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkvs, c.conv_dim(), conv_[il].as<float>() + (n_past_ & 1) * half,
         Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), ssm_[il].as<float>(), z_.as<float>(),
@@ -1905,9 +1919,10 @@ void Qwen35::layer_gdn_pf(int il, int nt) {
     const int E = c.n_embd, H = c.ssm_v_heads, Hk = c.ssm_k_heads, SV = c.ssm_state;
     mvm({{L(il, "attn_qkv.weight"), qkv_.as<float>()}, {L(il, "attn_gate.weight"), z_.as<float>()}}, xn_.as<float>(), E, nt);
     const DevMat & Wa = M(L(il, "ssm_alpha.weight")), & Wb = M(L(il, "ssm_beta.weight"));
-    const bool fq8 = Wa.L.type == GGML_TYPE_Q8_0 && Wb.L.type == GGML_TYPE_Q8_0, fbf = Wa.L.type == GGML_TYPE_BF16 && Wb.L.type == GGML_TYPE_BF16;
-    if (!(fuse_ && Wa.L.row && Wb.L.row && (fq8 || fbf) && SV == 128 && c.ssm_conv <= 8))
-        throw std::runtime_error("qwen35: prefill needs the fused GDN head (q8_0 / bf16 ROW alpha, beta)");
+    const bool fq8 = Wa.L.type == GGML_TYPE_Q8_0 && Wb.L.type == GGML_TYPE_Q8_0, fbf = Wa.L.type == GGML_TYPE_BF16 && Wb.L.type == GGML_TYPE_BF16,
+               ff32 = Wa.L.type == GGML_TYPE_F32 && Wb.L.type == GGML_TYPE_F32;
+    if (!(fuse_ && Wa.L.row && Wb.L.row && (fq8 || fbf || ff32) && SV == 128 && c.ssm_conv <= 8))
+        throw std::runtime_error("qwen35: prefill needs the fused GDN head (ROW alpha, beta)");
     const size_t half = (size_t) c.conv_dim() * (c.ssm_conv - 1);
     const int pin = n_past_ & 1, pout = (n_past_ + nt) & 1;
     float * cs = conv_[il].as<float>();
@@ -1917,7 +1932,7 @@ void Qwen35::layer_gdn_pf(int il, int nt) {
         const int HS = H * SV, KD = c.key_dim();
         float * qs = gpf_.as<float>(), * ks = qs + (size_t) nt * KD, * vs = ks + (size_t) nt * KD, * gs = vs + (size_t) nt * HS,
               * so = gs + (size_t) nt * H * 2;
-        auto * pre = fbf ? k_gdn_pf_pre<128, true> : k_gdn_pf_pre<128, false>;
+        auto * pre = (ff32 ? k_gdn_pf_pre<128, 2> : fbf ? k_gdn_pf_pre<128, 1> : k_gdn_pf_pre<128, 0>);
         pre<<<dim3(H, nt), 512, 0, st_>>>(nt, (const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0), E / 32,
             (int64_t) Wa.L.row_bytes, Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkv_.as<float>(), c.conv_dim(), cs + pin * half,
             Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, KD, qs, ks, vs, gs, Hk, H, c.eps, cs + (pin ^ 1) * half);
@@ -1925,7 +1940,7 @@ void Qwen35::layer_gdn_pf(int il, int nt) {
         k_gdn_pf_post<128><<<dim3(H, nt), 128, 0, st_>>>(so, z_.as<float>(), Vv(L(il, "ssm_norm.weight")), gn_.as<float>(),
             (block_q8_1 *) q8b_.p, H, c.eps);
     } else {
-    auto * kern = fbf ? k_gdn_head_n<128, true, true> : k_gdn_head_n<128, false, true>;
+    auto * kern = (ff32 ? k_gdn_head_n<128, 2, true> : fbf ? k_gdn_head_n<128, 1, true> : k_gdn_head_n<128, 0, true>);
     kern<<<H, 512, 0, st_>>>(nt, (const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0), E / 32, (int64_t) Wa.L.row_bytes,
         Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkv_.as<float>(), c.conv_dim(), cs + pin * half,
         Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), ssm_[il].as<float>(), z_.as<float>(),
@@ -2132,13 +2147,14 @@ void Qwen35::layer_gdn_b(int il, const int * slots, int B) {
     mv(L(il, "attn_qkv.weight"), xn_.as<float>(), E, qkv_.as<float>(), B);
     mv(L(il, "attn_gate.weight"), xn_.as<float>(), E, z_.as<float>(), B);
     const DevMat & Wa = M(L(il, "ssm_alpha.weight")), & Wb = M(L(il, "ssm_beta.weight"));
-    const bool fq8 = Wa.L.type == GGML_TYPE_Q8_0 && Wb.L.type == GGML_TYPE_Q8_0, fbf = Wa.L.type == GGML_TYPE_BF16 && Wb.L.type == GGML_TYPE_BF16;
-    if (!(fuse_ && Wa.L.row && Wb.L.row && (fq8 || fbf) && SV == 128 && c.ssm_conv <= 8))
-        throw std::runtime_error("qwen35: decode_batch needs the fused GDN head (q8_0 / bf16 ROW alpha, beta)");
+    const bool fq8 = Wa.L.type == GGML_TYPE_Q8_0 && Wb.L.type == GGML_TYPE_Q8_0, fbf = Wa.L.type == GGML_TYPE_BF16 && Wb.L.type == GGML_TYPE_BF16,
+               ff32 = Wa.L.type == GGML_TYPE_F32 && Wb.L.type == GGML_TYPE_F32;
+    if (!(fuse_ && Wa.L.row && Wb.L.row && (fq8 || fbf || ff32) && SV == 128 && c.ssm_conv <= 8))
+        throw std::runtime_error("qwen35: decode_batch needs the fused GDN head (ROW alpha, beta)");
     const size_t half = (size_t) CD * (c.ssm_conv - 1);
     static const bool gpf = !getenv("G9_GDN_PF") || atoi(getenv("G9_GDN_PF")) != 0;   // 0: state loaded in step 4 (A/B)
-    auto * kern = gpf ? (fbf ? k_gdn_head<128, true, true> : k_gdn_head<128, false, true>)
-                      : (fbf ? k_gdn_head<128, true, false> : k_gdn_head<128, false, false>);
+    auto * kern = gpf ? ((ff32 ? k_gdn_head<128, 2, true> : fbf ? k_gdn_head<128, 1, true> : k_gdn_head<128, 0, true>))
+                      : ((ff32 ? k_gdn_head<128, 2, false> : fbf ? k_gdn_head<128, 1, false> : k_gdn_head<128, 0, false>));
     for (int b = 0; b < B; ++b) {   // each column on its slot's state (decode()'s kernel and arithmetic)
         const int s = slots[b], p = st_np(s) & 1;
         float * cs = st_conv(s)[il].as<float>();
