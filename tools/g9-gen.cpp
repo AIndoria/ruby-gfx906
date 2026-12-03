@@ -318,7 +318,8 @@ int main(int argc, char ** argv) {
         m.reset();
         size_t s = 0; int it = 0, bad = 0, cols = 0; double md = 0;
         while (s < toks.size()) {
-            const int n = (int) std::min<size_t>(4, toks.size() - s);
+            static const int ck = getenv("G9_CHECKN_CHUNK") ? std::max(1, std::min(NM, atoi(getenv("G9_CHECKN_CHUNK")))) : 4;
+            const int n = (int) std::min<size_t>(ck, toks.size() - s);   // G9_CHECKN_CHUNK=3: the 3-column kernels
             m.forward_n(&toks[s], n);
             G9_CK(hipStreamSynchronize(m.stream()));
             for (int i = 0; i < n; ++i) {
