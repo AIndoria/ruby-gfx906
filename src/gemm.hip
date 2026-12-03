@@ -629,16 +629,58 @@ static __device__ __forceinline__ void dq8_r4(const uint8_t * b, int kind, int s
 
 // one 32-weight sub-block a thread (consecutive threads: consecutive sub-blocks of a row). wq [N][K]; ws [N][K/32 * SP];
 // wm [N][K/16] (nullptr: none)
-template <ggml_type T>
 // V3 (wsi != nullptr): wsi int8 [N][K/16] sub-scales and wsd [N][K/256] superblock D instead of ws
+// STG (ruby): the block's ggml blocks (R4: superblocks) are first staged in LDS, one load a word (the 8 threads of a
+// superblock each read all of it before, and v4 went through a 64-bit division a word into a scratch array), then
+// decoded from LDS. Same bytes, same decode. ROW needs row_bytes % 4 == 0 (dq8 checks).
+template <ggml_type T, bool STG>
 __global__ void __launch_bounds__(256) k_q8w(const uint8_t * __restrict__ mat, DqP p, int8_t * __restrict__ wq, float * __restrict__ ws,
                                              float * __restrict__ wm, int sp, int8_t * __restrict__ wsi, float * __restrict__ wsd) {
     const int64_t ns = p.K / 32, i = (int64_t) blockIdx.x * 256 + threadIdx.x;
-    if (i >= p.N * ns) return;
-    const int64_t n = i / ns;
-    const int s = (int) (i % ns);
     int q[32];
     float sc[2], mn[2] = {0.0f, 0.0f}, D = 0.0f;
+    int64_t n;
+    int s;
+    if (STG) {
+        constexpr int QK = DQ<T>::qk, BS = DQ<T>::bs, SPB = QK / 32, NB = 256 / SPB;
+        constexpr int WPB = QK == 256 && (BS + 3) / 4 + 1 < 36 ? 36 : (BS + 3) / 4 + 1;
+        __shared__ uint32_t sw[NB][WPB];
+        const int nbr = (int) (p.K / QK), NR = (int) p.N, gb0 = blockIdx.x * NB, n0 = gb0 / nbr, r0 = gb0 % nbr;
+        const int rbs = p.r4 >= 4 ? 144 : 136;
+        for (int u = threadIdx.x; u < NB * WPB; u += 256) {
+            const int lb = u / WPB, w = u % WPB;
+            int rr = r0 + lb, nn = n0;
+            while (rr >= nbr) { rr -= nbr; ++nn; }
+            if (nn >= NR) continue;
+            uint32_t v = 0;
+            if (p.layout == 2) {
+                if (w < rbs / 4) v = *(const uint32_t *) (mat + (int64_t) nn * p.row_bytes + (int64_t) rr * rbs + 4 * w);
+            } else {
+                const int off = rr * BS, wb = off / 4 + w;
+                if (wb <= (off + BS - 1) / 4) {
+                    if (p.layout == 0) v = *(const uint32_t *) (mat + (int64_t) nn * p.row_bytes + 4 * (int64_t) wb);
+                    else v = *(const uint32_t *) (mat + v4_off(p, nn, wb / p.W, wb % p.W));
+                }
+            }
+            sw[lb][w] = v;
+        }
+        __syncthreads();
+        if (i >= p.N * ns) return;
+        n = (int) i / (int) ns; s = (int) i % (int) ns;
+        const uint8_t * sb = (const uint8_t *) sw[threadIdx.x / SPB];
+        if (p.layout == 2) {
+            dq8_r4(sb, p.r4, s % 8, q, sc);
+            if (wsi) D = dq8d_r4(sb, p.r4);
+        } else {
+            const int blk = s * 32 / QK, sub = (s * 32 % QK) / 32;
+            sb += (blk * BS) & 3;
+            DQ8<T>::run(sb, sub, q, sc, mn);
+            if (wsi) D = DQ8D<T>::d(sb);
+        }
+    } else {
+    if (i >= p.N * ns) return;
+    n = i / ns;
+    s = (int) (i % ns);
     if (p.layout == 2) {
         const int rbs = p.r4 >= 4 ? 144 : 136;
         const uint8_t * b = mat + n * p.row_bytes + (int64_t) (s / 8) * rbs;
@@ -658,6 +700,7 @@ __global__ void __launch_bounds__(256) k_q8w(const uint8_t * __restrict__ mat, D
             DQ8<T>::run((const uint8_t *) lb + (off & 3), sub, q, sc, mn);
             if (wsi) D = DQ8D<T>::d((const uint8_t *) lb + (off & 3));
         }
+    }
     }
     int pk[8];
 #pragma unroll
@@ -1004,8 +1047,11 @@ void dq8(const DevMat & W, int8_t * wq, float * ws, float * wm, int sp, hipStrea
     const dim3 gr((unsigned) ((n + 255) / 256));
     const uint8_t * mat = W.mat(0);
     float * m = dq8_min(L) ? wm : nullptr;
+    static const bool stg_env = !(getenv("G9_Q8W_STG") && !strcmp(getenv("G9_Q8W_STG"), "0"));   // LDS-staged k_q8w
+    const bool stg = stg_env && (p.layout != 0 || p.row_bytes % 4 == 0);
     switch (L.type) {
-#define G9_C(T) case T: k_q8w<T><<<gr, 256, 0, st>>>(mat, p, wq, ws, m, sp, wsi, wsd); break;
+#define G9_C(T) case T: if (stg) k_q8w<T, true><<<gr, 256, 0, st>>>(mat, p, wq, ws, m, sp, wsi, wsd); \
+                        else k_q8w<T, false><<<gr, 256, 0, st>>>(mat, p, wq, ws, m, sp, wsi, wsd); break;
         G9_C(GGML_TYPE_Q8_0) G9_C(GGML_TYPE_Q4_0) G9_C(GGML_TYPE_Q4_1) G9_C(GGML_TYPE_Q5_0) G9_C(GGML_TYPE_Q5_1) G9_C(GGML_TYPE_IQ4_NL)
         G9_C(GGML_TYPE_IQ4_XS) G9_C(GGML_TYPE_Q2_K) G9_C(GGML_TYPE_Q3_K) G9_C(GGML_TYPE_Q4_K) G9_C(GGML_TYPE_Q5_K) G9_C(GGML_TYPE_Q6_K)
         G9_C(GGML_TYPE_IQ2_XXS) G9_C(GGML_TYPE_IQ2_XS) G9_C(GGML_TYPE_IQ2_S) G9_C(GGML_TYPE_IQ3_XXS) G9_C(GGML_TYPE_IQ3_S)
