@@ -124,6 +124,9 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 |---|---|---|
 | `G9_ENV` | empty | Extra `docker run` arguments, normally `-e G9_X=...` to pass the variables above into the container. |
 | `G9_IMAGE` | run.sh: `mixa3607/rocm-gfx906:7.14-complete` (the Dockerfile's base); build.sh: `ruby-dev` (the Dockerfile's toolchain stage, built on first use) | The container image. build.sh needs one with cmake and ninja. |
+| `G9_BUILD_IMAGE` | unset | build.sh's image, ahead of `G9_IMAGE` (e.g. run in one image, build in ruby-dev). |
+| `G9_CCACHE` | 1 | build.sh: compile through ccache when the image has it (ruby-dev does); 0: off. Objects are keyed on paths relative to `G9_MOUNT`, so worktrees and fresh checkouts share them (a warm rebuild of a fresh checkout: 14 s instead of ~14 min). Binaries differ from a no-ccache build only in embedded source-path strings (relative); the GPU code is byte-identical. |
+| `G9_CCACHE_DIR` | `~/.cache/ruby-ccache` | The cache directory (`G9_CCACHE_SIZE`, default 20G, caps it). |
 
 ## Kept only for A/B tests
 

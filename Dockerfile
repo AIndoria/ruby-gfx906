@@ -20,7 +20,12 @@ FROM mixa3607/rocm-gfx906:7.14-complete@sha256:2dfc7673bc16a68ad1b3b72d4e9ec9304
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake ninja-build \
     && rm -rf /var/lib/apt/lists/*
 
-# the engine (scripts/build.sh builds only the stage above, as ruby-dev, to build from a checkout)
+# scripts/build.sh image (ruby-dev): the toolchain plus ccache, for builds from a checkout
+FROM toolchain AS dev
+RUN apt-get update && apt-get install -y --no-install-recommends ccache \
+    && rm -rf /var/lib/apt/lists/*
+
+# the engine
 FROM toolchain
 WORKDIR /opt/ruby
 COPY CMakeLists.txt ./
