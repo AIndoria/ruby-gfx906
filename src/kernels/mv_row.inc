@@ -1687,8 +1687,9 @@ static bool row_launch(const uint8_t * vx, const block_q8_1 * y, float * dst, in
                 // (ruby v1.1) 3 columns (MTP d2 verify) at one chunk a thread: 8 rows a block, else 6, when that keeps 3
                 // waves a SIMD with no scratch and N >= 4096; else the 2 / 4 auto rule. The rule the 2-column R8 list
                 // follows in VGPRs: its measured winners (R4X / R4S / IQ4_XS / IQ2_XXS / Q2_K: 72-84 VGPRs at 8 rows)
-                // keep 3 waves, its losers (Q3_K / Q4_K / Q6_K: 93-112) drop to 2. At 3 columns 8 rows keep 3 waves for
-                // IQ2_XXS only (71 VGPRs; R4X / R4S 91), 6 rows for R4X / R4S (72) / IQ4_XS (75) / IQ3_S (80).
+                // keep 3 waves, its losers (Q3_K / Q4_K / Q6_K: 93-112) drop to 2. At 3 columns (this build) 8 rows keep 3
+                // waves for R4X / R4S (80 VGPRs), IQ2_XXS (71), IQ3_XXS (74), IQ3_S (81); IQ4_XS takes 6 (74; 131 at 8);
+                // the K-quants stay on the auto rule (99-149 at 8 rows, 101-125 at 6).
                 // G9_ROW_R8N3=0: off; G9_ROW_RNC=8 / 6 force 8 / 6 rows (3 columns, one chunk a thread).
                 static const bool r8n3_off = row_env_off("G9_ROW_R8N3");
                 if (cpt == 1 && !g_rnc_default && (rnc_env == 8 || rnc_env == 6 || (!rnc_env && !r8n3_off && N >= 4096))) {
