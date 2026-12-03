@@ -1553,9 +1553,9 @@ static bool row_launch1(const uint8_t * vx, const uint8_t * vgate, const block_q
                                                                                    (int) row_bytes, (int) ys, (int) os)
     switch (cpt) {
         case 1: G9_L1(1); break;
-        case 2: if constexpr (NC <= 4 && !(R == 8 && NC > 1)) { G9_L1(2); } break;
-        case 3: if constexpr (NC <= 2 && !(R == 8 && NC > 1)) { G9_L1(3); } break;
-        default: if constexpr (NC <= 2 && !(R == 8 && NC > 1)) { G9_L1(4); } break;
+        case 2: if constexpr (NC <= 4 && !(R >= 6 && NC > 1)) { G9_L1(2); } break;
+        case 3: if constexpr (NC <= 2 && !(R >= 6 && NC > 1)) { G9_L1(3); } break;
+        default: if constexpr (NC <= 2 && !(R >= 6 && NC > 1)) { G9_L1(4); } break;
     }
 #undef G9_L1
     return true;
@@ -1684,6 +1684,22 @@ static bool row_launch(const uint8_t * vx, const block_q8_1 * y, float * dst, in
             if constexpr (NC == 3) {
                 if (cpt == 3)   // 3 chunks a thread and no 3-column candidate (or C3X off): 2 + 1, as before v1.1
                     return row_launch<T, 2>(vx, y, dst, K, N, rb, ys, os, s) && row_launch<T, 1>(vx, y + 2 * ys, dst + 2 * os, K, N, rb, ys, os, s);
+                // (ruby v1.1) 3 columns (MTP d2 verify) at one chunk a thread: 8 rows a block, else 6, when that keeps 3
+                // waves a SIMD with no scratch and N >= 4096; else the 2 / 4 auto rule. The rule the 2-column R8 list
+                // follows in VGPRs: its measured winners (R4X / R4S / IQ4_XS / IQ2_XXS / Q2_K: 72-84 VGPRs at 8 rows)
+                // keep 3 waves, its losers (Q3_K / Q4_K / Q6_K: 93-112) drop to 2. At 3 columns 8 rows keep 3 waves for
+                // IQ2_XXS only (71 VGPRs; R4X / R4S 91), 6 rows for R4X / R4S (72) / IQ4_XS (75) / IQ3_S (80).
+                // G9_ROW_R8N3=0: off; G9_ROW_RNC=8 / 6 force 8 / 6 rows (3 columns, one chunk a thread).
+                static const bool r8n3_off = row_env_off("G9_ROW_R8N3");
+                if (cpt == 1 && !g_rnc_default && (rnc_env == 8 || rnc_env == 6 || (!rnc_env && !r8n3_off && N >= 4096))) {
+                    auto ok3 = [](RowRes r) { return r.scratch == 0 && r.regs > 0 && row_waves(r.regs) >= 3; };
+                    static const int r86 = ok3(row_res<T, 3, 8, 1, 0>()) ? 8 : ok3(row_res<T, 3, 6, 1, 0>()) ? 6 : 0;
+                    const int r = rnc_env == 8 || rnc_env == 6 ? rnc_env : r86;
+                    if (getenv("G9_ROW_RNC_LOG")) { static bool once = false; if (!once) { once = true;
+                        fprintf(stderr, "row r8n3: type %d K %d regs R8 %d R6 %d -> %d\n", (int) T, K, row_res<T, 3, 8, 1, 0>().regs, row_res<T, 3, 6, 1, 0>().regs, r); } }
+                    if (r == 8) return row_launch1<T, NC, false, 8>(vx, nullptr, y, dst, K, N, rb, ys, os, s);
+                    if (r == 6) return row_launch1<T, NC, false, 6>(vx, nullptr, y, dst, K, N, rb, ys, os, s);
+                }
             }
             if constexpr (NC == 2) {   // (ruby) 8 rows a block at cpt 1 (one chunk a thread), as the 1-column table: --mtp 1
                 // trace, Qwen UD: R4X / R4S / IQ4_XS / IQ2_XXS / Q2_K 7-22 % faster a call at N 5120-17408, slower at N 1024;
@@ -1694,7 +1710,7 @@ static bool row_launch(const uint8_t * vx, const block_q8_1 * y, float * dst, in
                     (rnc_env == 8 || (!rnc_env && !g_rnc_default && !r8_off && r8t && N >= 4096)))
                     return row_launch1<T, NC, false, 8>(vx, nullptr, y, dst, K, N, rb, ys, os, s);
             }
-            const int rnc = rnc_env && rnc_env != 8 ? rnc_env : g_rnc_default ? g_rnc_default : row_rnc_auto<T, NC>(K);
+            const int rnc = rnc_env && rnc_env != 8 && rnc_env != 6 ? rnc_env : g_rnc_default ? g_rnc_default : row_rnc_auto<T, NC>(K);
             if (rnc == 4) return row_launch1<T, NC, false, 4>(vx, nullptr, y, dst, K, N, rb, ys, os, s);
             return row_launch1<T, NC, false, 2>(vx, nullptr, y, dst, K, N, rb, ys, os, s);
         }
