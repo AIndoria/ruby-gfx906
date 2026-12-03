@@ -55,10 +55,12 @@ At long context:
 | Decode, q8_0 KV at 258K | **21.7** |  |  | 0.00057 | 2026-12-01 · `d6b9440` |
 | Decode with MTP, q8_0 KV at 258K | **21.8** |  |  | 0.00054 | 2026-12-01 · `31ee774` |
 
-<details><summary>All 151 runs</summary>
+<details><summary>All 153 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-03 | `0ba9836` | Decode with MTP | empty | 53.8 |  | 0.00052 | 2-column ROW at 8 rows; MTP d1 code prompt 256 tokens; same binary 3 rotated rounds 53.8 53.8 53.9; G9_ROW_R8=0 50.9 51.0 51.0; d2 unchanged 45.7-45.8 / 50.8-50.9; warm-ish junction 31-37 C |
+| 2026-12-03 | `0ba9836` | Decode with MTP | empty | 50.3 |  | 0.00052 | 2-column ROW at 8 rows; MTP d1 lighthouse 256 tokens; same binary 3 rotated rounds 50.3 50.3 50.2; G9_ROW_R8=0 47.6 47.6 47.6; text identical; check-n 0/28 on 4 Qwen files; warm-ish junction 31-37 C |
 | 2026-12-03 | `3a65b9b` | Prefill, 8K tokens | 9K | 301 |  | 0.00049 | default G9_PCHUNK 1024 run 2 mean of 2 rotated rounds (301.2 300.9); 2048 308.7 (311.7 305.7) +2.5 %; 4096 312.5 (312.4 312.6) +3.8 %; run 3 282.7 / 288.1 / 292.0; default unchanged (Vision allocates after model); warm |
 | 2026-12-03 | `061cc14` | Prefill, 512 tokens | empty | 335.4 |  | 0.00049 | LDS-staged k_q8w; same binary 3 rotated rounds 336.2 335.2 335.4; G9_Q8W_STG=0 329.9 329.5 329.4; dequant 205 -> 149 ms (G9_GEMM_PROF); junction 33-35 C at start (30 s idle); prefill KLD identical |
 | 2026-12-03 | `492fc22` | Prefill, 8K tokens | 9K | 311.4 |  | 0.00049 | int8 GEMM loads + grid; 2 rotated rounds by run index new 313.7 291.1 277.5 / 309.0 286.9 272.7; both off 286.1 263.6 250.9 / 285.1 261.0 248.5; warm (junction 51-54 C at start) |
