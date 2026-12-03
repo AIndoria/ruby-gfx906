@@ -701,18 +701,49 @@ __global__ void k_qx(const float * __restrict__ x, int64_t ldx, int64_t K, int64
 
 // out (split by rows into SplitOut) [t][n] = sum_b ws[n][b] * xd[t][b] * (int8 dot of the 32 (SP 1) or 16 (SP 2) weights)
 // tile 128 rows x 64 tokens, 128 k a step; thread: rows rg + 16 i (i < 8), tokens tg + 16 j (j < 4). K % 128 == 0.
-template <int SP>
+// LD (ruby): every global load of a k-slice is issued before the LDS stores (the copy loops waited on each load in
+// turn: ~9 dependent round trips a step). swz: 1-D grid, token tiles fastest, so the resident blocks share weight rows.
+// Both leave each output's order unchanged. Lab (scratch/mmqb/mmq6): -11 to -13 % on the big Qwen shapes.
+template <int SP, bool LD>
 __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(2, 2), amdgpu_num_vgpr(128)))
 k_mmq(const int8_t * __restrict__ wq, const float * __restrict__ ws, const int8_t * __restrict__ xq, const float * __restrict__ xd,
-      SplitOut so, int N, int K, int T) {
+      SplitOut so, int N, int K, int T, int swz) {
     constexpr int BN = 128, BT = 64, KS = 128, KB = KS / 32;
     __shared__ int4 lw[BN][KS / 16 + 1];
     __shared__ int4 lx[BT][KS / 16 + 1];
     __shared__ float lws[KB * SP][BN], lxd[KB][BT];   // transposed: no padding needed; 32 KB in all -> 2 blocks a CU
-    const int tid = threadIdx.x, n0 = blockIdx.x * BN, t0 = blockIdx.y * BT;
+    const int tid = threadIdx.x, gy = (T + BT - 1) / BT;
+    const int n0 = (swz ? blockIdx.x / gy : blockIdx.x) * BN, t0 = (swz ? blockIdx.x % gy : blockIdx.y) * BT;
     const int rg = tid % 16, tg = tid / 16;
     float acc[8][4] = {};
     for (int k0 = 0; k0 < K; k0 += KS) {
+      if (LD) {
+        int4 rw[BN * KS / 16 / 256], rx[BT * KS / 16 / 256];
+        float rs[BN * KB * SP / 256], rd;
+#pragma unroll
+        for (int u = 0; u < BN * KS / 16 / 256; ++u) {
+            const int i = tid + 256 * u, r = i / (KS / 16), c = i % (KS / 16);
+            rw[u] = *(const int4 *) (wq + (size_t) min(n0 + r, N - 1) * K + k0 + c * 16);
+        }
+#pragma unroll
+        for (int u = 0; u < BT * KS / 16 / 256; ++u) {
+            const int i = tid + 256 * u, r = i / (KS / 16), c = i % (KS / 16);
+            rx[u] = *(const int4 *) (xq + (size_t) min(t0 + r, T - 1) * K + k0 + c * 16);
+        }
+#pragma unroll
+        for (int u = 0; u < BN * KB * SP / 256; ++u) {
+            const int i = tid + 256 * u, r = i / (KB * SP), c = i % (KB * SP);
+            rs[u] = ws[(size_t) min(n0 + r, N - 1) * (K / 32 * SP) + k0 / 32 * SP + c];
+        }
+        rd = xd[(size_t) min(t0 + tid / KB, T - 1) * (K / 32) + k0 / 32 + tid % KB];
+#pragma unroll
+        for (int u = 0; u < BN * KS / 16 / 256; ++u) { const int i = tid + 256 * u; lw[i / (KS / 16)][i % (KS / 16)] = rw[u]; }
+#pragma unroll
+        for (int u = 0; u < BT * KS / 16 / 256; ++u) { const int i = tid + 256 * u; lx[i / (KS / 16)][i % (KS / 16)] = rx[u]; }
+#pragma unroll
+        for (int u = 0; u < BN * KB * SP / 256; ++u) { const int i = tid + 256 * u; lws[i % (KB * SP)][i / (KB * SP)] = rs[u]; }
+        lxd[tid % KB][tid / KB] = rd;
+      } else {
         for (int i = tid; i < BN * KS / 16; i += 256) {
             const int r = i / (KS / 16), c = i % (KS / 16);
             lw[r][c] = *(const int4 *) (wq + (size_t) min(n0 + r, N - 1) * K + k0 + c * 16);
@@ -726,6 +757,7 @@ k_mmq(const int8_t * __restrict__ wq, const float * __restrict__ ws, const int8_
             lws[c][r] = ws[(size_t) min(n0 + r, N - 1) * (K / 32 * SP) + k0 / 32 * SP + c];
         }
         for (int i = tid; i < BT * KB; i += 256) { const int r = i / KB, c = i % KB; lxd[c][r] = xd[(size_t) min(t0 + r, T - 1) * (K / 32) + k0 / 32 + c]; }
+      }
         __syncthreads();
         if (SP == 1) {
 #pragma unroll
@@ -812,19 +844,47 @@ __global__ void k_wr(const float * __restrict__ wsd, float * __restrict__ wr, in
 // its sub-scale is an integer, the two of a 32-block are summed as ints and take one fmaf with the activation scale;
 // acc is rescaled by D_prev / D_cur at every superblock and multiplied by the last D at the end. 18.1 vs 15.5 TOPS in
 // isolation (scratch mmq5). K % 256 == 0.
+template <bool LD>   // LD and swz: as k_mmq
 __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(2, 2), amdgpu_num_vgpr(128)))
 k_mmq3(const int8_t * __restrict__ wq, const int8_t * __restrict__ wsi, const float * __restrict__ wr, const int8_t * __restrict__ xq,
-       const float * __restrict__ xd, SplitOut so, int N, int K, int T) {
+       const float * __restrict__ xd, SplitOut so, int N, int K, int T, int swz) {
     constexpr int BN = 128, BT = 64, KS = 128, KB = KS / 32;
     __shared__ int4 lw[BN][KS / 16 + 1];
     __shared__ int4 lx[BT][KS / 16 + 1];
     __shared__ short lsm[KB * 2][BN];
     __shared__ float lxd[KB][BT], lr[BN];
-    const int tid = threadIdx.x, n0 = blockIdx.x * BN, t0 = blockIdx.y * BT;
+    const int tid = threadIdx.x, gy = (T + BT - 1) / BT;
+    const int n0 = (swz ? blockIdx.x / gy : blockIdx.x) * BN, t0 = (swz ? blockIdx.x % gy : blockIdx.y) * BT;
     const int rg = tid % 16, tg = tid / 16;
     const int nsb = K / 256;
     float acc[8][4] = {};
     for (int k0 = 0; k0 < K; k0 += KS) {
+      const bool sb = (k0 & 255) == 0;
+      if (LD) {
+        int4 rw[BN * KS / 16 / 256], rx[BT * KS / 16 / 256];
+#pragma unroll
+        for (int u = 0; u < BN * KS / 16 / 256; ++u) {
+            const int i = tid + 256 * u, r = i / (KS / 16), c = i % (KS / 16);
+            rw[u] = *(const int4 *) (wq + (size_t) min(n0 + r, N - 1) * K + k0 + c * 16);
+        }
+#pragma unroll
+        for (int u = 0; u < BT * KS / 16 / 256; ++u) {
+            const int i = tid + 256 * u, r = i / (KS / 16), c = i % (KS / 16);
+            rx[u] = *(const int4 *) (xq + (size_t) min(t0 + r, T - 1) * K + k0 + c * 16);
+        }
+        const int v = *(const int *) (wsi + (size_t) min(n0 + tid / 2, N - 1) * (K / 16) + k0 / 16 + 4 * (tid % 2));
+        const float rd = xd[(size_t) min(t0 + tid / KB, T - 1) * (K / 32) + k0 / 32 + tid % KB];
+        float rr = 0.0f;
+        if (sb && tid < BN) rr = wr[(size_t) min(n0 + tid, N - 1) * (nsb + 1) + k0 / 256];
+#pragma unroll
+        for (int u = 0; u < BN * KS / 16 / 256; ++u) { const int i = tid + 256 * u; lw[i / (KS / 16)][i % (KS / 16)] = rw[u]; }
+#pragma unroll
+        for (int u = 0; u < BT * KS / 16 / 256; ++u) { const int i = tid + 256 * u; lx[i / (KS / 16)][i % (KS / 16)] = rx[u]; }
+#pragma unroll
+        for (int e = 0; e < 4; ++e) lsm[4 * (tid % 2) + e][tid / 2] = (short) (int8_t) (v >> 8 * e);
+        lxd[tid % KB][tid / KB] = rd;
+        if (sb && tid < BN) lr[tid] = rr;
+      } else {
         for (int i = tid; i < BN * KS / 16; i += 256) {
             const int r = i / (KS / 16), c = i % (KS / 16);
             lw[r][c] = *(const int4 *) (wq + (size_t) min(n0 + r, N - 1) * K + k0 + c * 16);
@@ -840,8 +900,8 @@ k_mmq3(const int8_t * __restrict__ wq, const int8_t * __restrict__ wsi, const fl
             for (int e = 0; e < 4; ++e) lsm[4 * c + e][r] = (short) (int8_t) (v >> 8 * e);
         }
         for (int i = tid; i < BT * KB; i += 256) { const int r = i / KB, c = i % KB; lxd[c][r] = xd[(size_t) min(t0 + r, T - 1) * (K / 32) + k0 / 32 + c]; }
-        const bool sb = (k0 & 255) == 0;
         if (sb && tid < BN) lr[tid] = wr[(size_t) min(n0 + tid, N - 1) * (nsb + 1) + k0 / 256];
+      }
         __syncthreads();
         if (sb) {
 #pragma unroll
@@ -1161,13 +1221,22 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
     SplitOut so{};
     so.n = g.n; so.c0[0] = 0;
     for (int j = 0; j < g.n; ++j) { so.y[j] = out[j]; so.c0[j + 1] = so.c0[j] + g.w[j]->L.N; }
-    const dim3 gr((unsigned) ((N + 127) / 128), (unsigned) ((nt + 63) / 64));
+    static const bool ld = !(getenv("G9_MMQ_LD") && !strcmp(getenv("G9_MMQ_LD"), "0"));     // slice loads in flight
+    static const int swz = !(getenv("G9_MMQ_SWZ") && !strcmp(getenv("G9_MMQ_SWZ"), "0"));   // token tiles fastest
+    const unsigned gx = (unsigned) ((N + 127) / 128), gy = (unsigned) ((nt + 63) / 64);
+    const dim3 gr = swz ? dim3(gx * gy) : dim3(gx, gy);
     if (g.v3) {
         const int8_t * wsi = (const int8_t *) (ws + (g.mn ? (size_t) N * (K / 16) : 0));
         const float * wr = (const float *) (wsi + (size_t) N * (K / 16)) + (size_t) N * (K / 256);
-        k_mmq3<<<gr, 256, 0, st_>>>(wq, wsi, wr, xq, xd, so, (int) N, (int) K, nt);
-    } else if (g.sp == 2) k_mmq<2><<<gr, 256, 0, st_>>>(wq, ws, xq, xd, so, (int) N, (int) K, nt);
-    else k_mmq<1><<<gr, 256, 0, st_>>>(wq, ws, xq, xd, so, (int) N, (int) K, nt);
+        if (ld) k_mmq3<true><<<gr, 256, 0, st_>>>(wq, wsi, wr, xq, xd, so, (int) N, (int) K, nt, swz);
+        else k_mmq3<false><<<gr, 256, 0, st_>>>(wq, wsi, wr, xq, xd, so, (int) N, (int) K, nt, swz);
+    } else if (g.sp == 2) {
+        if (ld) k_mmq<2, true><<<gr, 256, 0, st_>>>(wq, ws, xq, xd, so, (int) N, (int) K, nt, swz);
+        else k_mmq<2, false><<<gr, 256, 0, st_>>>(wq, ws, xq, xd, so, (int) N, (int) K, nt, swz);
+    } else {
+        if (ld) k_mmq<1, true><<<gr, 256, 0, st_>>>(wq, ws, xq, xd, so, (int) N, (int) K, nt, swz);
+        else k_mmq<1, false><<<gr, 256, 0, st_>>>(wq, ws, xq, xd, so, (int) N, (int) K, nt, swz);
+    }
     if (g.mn) {   // + sum_k16 wm[n][k16] xs[t][k16], per affine member
         rocblas_handle h = (rocblas_handle) h_;
         const float one = 1.0f;
