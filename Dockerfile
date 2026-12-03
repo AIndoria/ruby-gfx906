@@ -15,11 +15,13 @@
 #
 # Settings are env vars, read by docker/entrypoint.sh: MODEL, CTX, MTP, KV, MMPROJ, PORT, API_KEY, ALIAS, ARGS.
 
-FROM mixa3607/rocm-gfx906:7.14-complete@sha256:2dfc7673bc16a68ad1b3b72d4e9ec9304f335f8a41c037143e58f1541538b3ae
+FROM mixa3607/rocm-gfx906:7.14-complete@sha256:2dfc7673bc16a68ad1b3b72d4e9ec9304f335f8a41c037143e58f1541538b3ae AS toolchain
 
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake ninja-build \
     && rm -rf /var/lib/apt/lists/*
 
+# the engine (scripts/build.sh builds only the stage above, as ruby-dev, to build from a checkout)
+FROM toolchain
 WORKDIR /opt/ruby
 COPY CMakeLists.txt ./
 COPY third_party third_party

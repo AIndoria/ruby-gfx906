@@ -123,7 +123,7 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | Variable | Default | What it does |
 |---|---|---|
 | `G9_ENV` | empty | Extra `docker run` arguments, normally `-e G9_X=...` to pass the variables above into the container. |
-| `G9_IMAGE` | `rocm-gfx906:latest` | The container image. |
+| `G9_IMAGE` | run.sh: `mixa3607/rocm-gfx906:7.14-complete` (the Dockerfile's base); build.sh: `ruby-dev` (the Dockerfile's toolchain stage, built on first use) | The container image. build.sh needs one with cmake and ninja. |
 
 ## Kept only for A/B tests
 
