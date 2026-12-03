@@ -1,5 +1,7 @@
 // g9-kld MODEL.gguf BASE.kldbase [--chunks N] [--ctx N]: the quality gate against llama.cpp.
-// BASE comes from llama-perplexity --kl-divergence-base (holds the tokens and 16-bit log-probs per scored position).
+// BASE comes from llama-perplexity --kl-divergence-base (holds the tokens and 16-bit log-probs per scored position),
+// or from the tail tool (magic "_logtail": the same plus an int32 first scored position; only the last positions of a
+// long chunk are scored, so a 128K check fits in RAM and on disk).
 // We run the same chunks (state reset per chunk, BOS rule as perplexity) one token at a time and report llama.cpp's
 // statistics: mean KLD (+- err), median/p99/max, same-top-p, PPL of both, RMS of delta p.
 #include "gguf_file.h"
@@ -26,12 +28,17 @@ int main(int argc, char ** argv) {
     std::ifstream in(argv[2], std::ios::binary);
     char magic[9] = {0};
     in.read(magic, 8);
-    if (!in || strcmp(magic, "_logits_")) { fprintf(stderr, "not a kldbase file\n"); return 1; }
+    const bool tail = in && !strcmp(magic, "_logtail");
+    if (!in || (strcmp(magic, "_logits_") && !tail)) { fprintf(stderr, "not a kldbase file\n"); return 1; }
     uint32_t n_ctx; int n_vocab, n_chunk;
     in.read((char *) &n_ctx, 4); in.read((char *) &n_vocab, 4); in.read((char *) &n_chunk, 4);
     std::vector<int32_t> tokens((size_t) n_ctx * n_chunk);
     in.read((char *) tokens.data(), tokens.size() * 4);
-    const int first = n_ctx / 2, nscore = n_ctx - 1 - first, nv = 2 * ((n_vocab + 1) / 2) + 4;
+    int32_t first = (int32_t) n_ctx / 2;
+    if (tail) in.read((char *) &first, 4);
+    if (!in || first < 1 || first >= (int) n_ctx - 1) { fprintf(stderr, "bad kldbase header\n"); return 1; }
+    const int nscore = n_ctx - 1 - first, nv = 2 * ((n_vocab + 1) / 2) + 4;
+    const int off = tail ? first : 0;   // --prefill host logits start at this position
 
     GGUFFile f;
     f.open(argv[1]);
@@ -50,11 +57,11 @@ int main(int argc, char ** argv) {
     }
     const int m_vocab = qm ? qm->n_vocab() : im->n_vocab();
     if (m_vocab != n_vocab) { fprintf(stderr, "vocab %d vs base %d\n", m_vocab, n_vocab); return 1; }
-    printf("kld: %s vs %s\n  n_ctx %u, %d chunks (running %d), vocab %d, add_bos %d, scored %d per chunk\n", argv[1], argv[2], n_ctx, n_chunk,
-           std::min(n_chunk, max_chunks), n_vocab, add_bos, nscore);
+    printf("kld: %s vs %s\n  n_ctx %u, %d chunks (running %d), vocab %d, add_bos %d, scored %d per chunk (from position %d)\n", argv[1], argv[2],
+           n_ctx, n_chunk, std::min(n_chunk, max_chunks), n_vocab, add_bos, nscore, first);
 
     std::vector<uint16_t> base((size_t) nscore * nv);
-    std::vector<float> lg(n_vocab), all(pf ? (size_t) (n_ctx - 1) * n_vocab : 0);
+    std::vector<float> lg(n_vocab), all(pf ? (size_t) (n_ctx - 1 - off) * n_vocab : 0);
     std::vector<double> klds;
     double s_nll = 0, s_nll_base = 0, s_pd2 = 0;
     long same = 0, cnt = 0;
@@ -68,19 +75,22 @@ int main(int argc, char ** argv) {
         if (pf) {
             std::vector<int32_t> in(n_ctx - 1);
             for (int j = 0; j < (int) n_ctx - 1; ++j) in[j] = (j == 0 && add_bos) ? bos : tk[j];
-            if (qm) qm->prefill(in.data(), (int) n_ctx - 1, false, all.data());
-            else
+            if (qm) {
+                if (off) { qm->prefill(in.data(), off, false); qm->prefill(in.data() + off, (int) n_ctx - 1 - off, false, all.data()); }
+                else qm->prefill(in.data(), (int) n_ctx - 1, false, all.data());
+            } else
                 for (int j0 = 0; j0 < (int) n_ctx - 1; j0 += im->n_ubatch()) {
                     const int n = std::min(im->n_ubatch(), (int) n_ctx - 1 - j0);
                     im->forward(in.data() + j0, n, true);
-                    for (int t = 0; t < n; ++t) im->logits_to_host(all.data() + (size_t) (j0 + t) * n_vocab, t);
+                    for (int t = 0; t < n; ++t)
+                        if (j0 + t >= off) im->logits_to_host(all.data() + (size_t) (j0 + t - off) * n_vocab, t);
                 }
         }
         for (int j = 0; j < (int) n_ctx - 1; ++j) {
             const int tok = (j == 0 && add_bos) ? bos : tk[j];
             if (!pf) { if (qm) qm->decode(tok); else im->decode(tok); }
             if (j < first) continue;
-            if (pf) memcpy(lg.data(), all.data() + (size_t) j * n_vocab, (size_t) n_vocab * 4);
+            if (pf) memcpy(lg.data(), all.data() + (size_t) (j - off) * n_vocab, (size_t) n_vocab * 4);
             else if (qm) qm->logits_to_host(lg.data()); else im->logits_to_host(lg.data());
             const uint16_t * bp = base.data() + (size_t) (j - first) * nv;
             float scale, minlp;
