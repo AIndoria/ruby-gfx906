@@ -1430,9 +1430,9 @@ static bool row_launch1(const uint8_t * vx, const uint8_t * vgate, const block_q
                                                                                    (int) row_bytes, (int) ys, (int) os)
     switch (cpt) {
         case 1: G9_L1(1); break;
-        case 2: if constexpr (NC <= 4) { G9_L1(2); } break;
-        case 3: if constexpr (NC <= 2) { G9_L1(3); } break;
-        default: if constexpr (NC <= 2) { G9_L1(4); } break;
+        case 2: if constexpr (NC <= 4 && !(R == 8 && NC > 1)) { G9_L1(2); } break;
+        case 3: if constexpr (NC <= 2 && !(R == 8 && NC > 1)) { G9_L1(3); } break;
+        default: if constexpr (NC <= 2 && !(R == 8 && NC > 1)) { G9_L1(4); } break;
     }
 #undef G9_L1
     return true;
@@ -1478,7 +1478,16 @@ static bool row_launch(const uint8_t * vx, const block_q8_1 * y, float * dst, in
     else {
         if (NC > 1) {   // fork: 2 rows for 2..4 columns; ruby: auto 2 / 4, G9_ROW_RNC=2/4 forces (ruby: 8 measured slower: the LDS grid fill shared by more rows)
             static const int rnc_env = getenv("G9_ROW_RNC") ? atoi(getenv("G9_ROW_RNC")) : 0;
-            const int rnc = rnc_env ? rnc_env : g_rnc_default ? g_rnc_default : row_rnc_auto<T, NC>(K);
+            if constexpr (NC == 2) {   // (ruby) 8 rows a block at cpt 1 (one chunk a thread), as the 1-column table: --mtp 1
+                // trace, Qwen UD: R4X / R4S / IQ4_XS / IQ2_XXS / Q2_K 7-22 % faster a call at N 5120-17408, slower at N 1024;
+                // Q3_K / Q4_K / Q5_K slower, Q6_K even (those stay auto). G9_ROW_RNC=8: every type; G9_ROW_R8=0: off
+                static const bool r8_off = getenv("G9_ROW_R8") && !strcmp(getenv("G9_ROW_R8"), "0");
+                constexpr bool r8t = T == G9_R4X || T == G9_R4S || T == GGML_TYPE_IQ4_XS || T == GGML_TYPE_IQ2_XXS || T == GGML_TYPE_Q2_K;
+                if ((K / 256 * 8 + 255) / 256 == 1 &&
+                    (rnc_env == 8 || (!rnc_env && !g_rnc_default && !r8_off && r8t && N >= 4096)))
+                    return row_launch1<T, NC, false, 8>(vx, nullptr, y, dst, K, N, rb, ys, os, s);
+            }
+            const int rnc = rnc_env && rnc_env != 8 ? rnc_env : g_rnc_default ? g_rnc_default : row_rnc_auto<T, NC>(K);
             if (rnc == 4) return row_launch1<T, NC, false, 4>(vx, nullptr, y, dst, K, N, rb, ys, os, s);
             return row_launch1<T, NC, false, 2>(vx, nullptr, y, dst, K, N, rb, ys, os, s);
         }
