@@ -31,6 +31,6 @@ Each keeps its own licence:
 
 ## Ported code in `src/`
 
-`src/mv_row.inc` is the gfx906 decode matvec of the llama.cpp patch in
+`src/kernels/mv_row.inc` is the gfx906 decode matvec of the llama.cpp patch in
 [G0ldd1/mi50-playground](https://github.com/G0ldd1/mi50-playground) (`llama.cpp/gfx906-kernels.patch`), ported to
 Ruby's ROW layout. It keeps the ggml MIT notice.

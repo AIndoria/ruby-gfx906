@@ -1,0 +1,14 @@
+# release gate, main 740df2a, 2026-12-04: g9-kld --chunks 4 (decode) and --prefill, vs llama.cpp-gfx906
+qwen-ud-iq3xxs decode:  Mean KLD: 0.000521 +- 0.000030  Same top p: 98.039 % KLD GATE PASS (mean <= 0.01, same top >= 95%) 
+qwen-ud-iq3xxs prefill:  Mean KLD: 0.000492 +- 0.000026  Same top p: 98.431 % KLD GATE PASS (mean <= 0.01, same top >= 95%) 
+qwen-gsq-iq2s decode:  Mean KLD: 0.000333 +- 0.000014  Same top p: 98.824 % KLD GATE PASS (mean <= 0.01, same top >= 95%) 
+qwen-gsq-iq2s prefill:  Mean KLD: 0.000342 +- 0.000015  Same top p: 99.118 % KLD GATE PASS (mean <= 0.01, same top >= 95%) 
+qwen-gsq-iq3xxs decode:  Mean KLD: 0.000454 +- 0.000033  Same top p: 98.039 % KLD GATE PASS (mean <= 0.01, same top >= 95%) 
+qwen-gsq-iq3xxs prefill:  Mean KLD: 0.000454 +- 0.000029  Same top p: 98.333 % KLD GATE PASS (mean <= 0.01, same top >= 95%) 
+qwen-huihui-q4km decode:  Mean KLD: 0.000449 +- 0.000023  Same top p: 99.216 % KLD GATE PASS (mean <= 0.01, same top >= 95%) 
+qwen-huihui-q4km prefill:  Mean KLD: 0.000469 +- 0.000025  Same top p: 98.725 % KLD GATE PASS (mean <= 0.01, same top >= 95%) 
+UD check-n --mtp 1: check-n: 0 of 2113 columns differ from decode() (max |diff| 0) -> PASS 
+
+# 128K: one 131072-token chunk, tail-scored, vs llama.cpp-gfx906 (build of 2026-12-03, cd146e4)
+qwen-ud-iq3xxs 128k decode-f16:  Mean KLD: 0.003108 +- 0.000112  Same top p: 98.852 % KLD GATE PASS (mean <= 0.01, same top >= 95%) 
+qwen-ud-iq3xxs 128k prefill-f16:  Mean KLD: 0.003145 +- 0.000116  Same top p: 98.620 % KLD GATE PASS (mean <= 0.01, same top >= 95%) 

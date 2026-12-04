@@ -33,26 +33,27 @@ add_subdirectory(third_party/llama.cpp EXCLUDE_FROM_ALL)
 set(LCPP ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp)
 
 # ---- our library ----
-set(G9_SOURCES src/gguf_file.cpp src/config.cpp src/repack.cpp src/fit.cpp)
-foreach(f src/planner.cpp src/ckpt.cpp src/device.hip src/mv.hip src/gemm.hip src/ops.hip src/model.cpp src/qwen35.hip src/inkling.hip)
+set(G9_SOURCES src/core/gguf_file.cpp src/core/config.cpp src/core/repack.cpp src/core/fit.cpp)
+foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/kernels/mv.hip src/kernels/gemm.hip src/core/model.cpp
+          src/models/qwen3.8-27b/qwen35.hip src/models/inkling-2-mini/inkling.hip)
     if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${f})
         list(APPEND G9_SOURCES ${f})
     endif()
 endforeach()
 find_package(OpenMP REQUIRED)
 add_library(g9core STATIC ${G9_SOURCES})
-target_include_directories(g9core PUBLIC src ${LCPP}/ggml/include ${LCPP}/include ${LCPP}/common)
+target_include_directories(g9core PUBLIC src/core src/kernels src/models/qwen3.8-27b src/models/inkling-2-mini src/text ${LCPP}/ggml/include ${LCPP}/include ${LCPP}/common)
 target_include_directories(g9core PRIVATE ${LCPP}/ggml/src ${LCPP}/ggml/src/ggml-cuda)
 target_compile_definitions(g9core PRIVATE $<$<COMPILE_LANGUAGE:HIP>:GGML_USE_HIP>)
 target_compile_options(g9core PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unused-result -Wno-unused-function -Wno-pass-failed>)
 # no fma contraction in the matvecs: fast and generic kernels must give bit-identical results
-set_source_files_properties(src/mv.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+set_source_files_properties(src/kernels/mv.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 find_package(hip REQUIRED)
 find_package(rocblas REQUIRED)   # prefill GEMM (gemm.hip)
 target_link_libraries(g9core PUBLIC ggml-base ggml llama hip::host roc::rocblas OpenMP::OpenMP_CXX)
 
 # text side (tokenizer, templates, sampler) needs llama-common
-add_library(g9text STATIC src/text.cpp src/vision.cpp)
+add_library(g9text STATIC src/text/text.cpp src/text/vision.cpp)
 target_link_libraries(g9text PUBLIC g9core llama-common mtmd)
 target_include_directories(g9text PUBLIC ${LCPP}/tools/mtmd)
 
@@ -76,7 +77,7 @@ if (TARGET g9-server)
     target_include_directories(g9-server PRIVATE ${LCPP}/vendor ${LCPP}/vendor/cpp-httplib)
 endif()
 # CPU only (no GPU, no weights): Text::inkling_parse tool calls + the Inkling template's tool rendering
-add_executable(g9-inktools-test EXCLUDE_FROM_ALL tools/g9-inktools-test.cpp src/text.cpp)
+add_executable(g9-inktools-test EXCLUDE_FROM_ALL tools/g9-inktools-test.cpp src/text/text.cpp)
 target_link_libraries(g9-inktools-test PRIVATE llama-common)
-target_include_directories(g9-inktools-test PRIVATE src)
+target_include_directories(g9-inktools-test PRIVATE src/text)
 set_target_properties(g9-inktools-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)

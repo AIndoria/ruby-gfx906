@@ -46,28 +46,51 @@ One Instinct MI50 32 GB, both engines measured in the same session on the same G
 llama.cpp is llama.cpp-gfx906 for Qwen (llama.cpp with the gfx906 kernels from
 [mi50-playground](https://github.com/G0ldd1/mi50-playground)) and upstream llama.cpp for Inkling. Its MTP
 drafts nothing on this Qwen file, so its plain decode is the comparison. MTP speed depends on the text: the
-number above is a prose prompt; a code prompt gives 55.1. Every run, with its commit and notes, is in
-[bench/](bench/README.md).
+number above is a prose prompt; a code prompt gives 55.1. Logs and the scripts to reproduce these numbers are in
+[models/](models); every run over time, with its commit and notes, is in [bench/](bench/README.md).
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="bench/charts/decode_mtp-dark.svg">
-  <img alt="Decode speed with MTP, Ruby vs llama.cpp-gfx906, per model" src="bench/charts/decode_mtp-light.svg" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="bench/charts/headline-dark.svg">
+  <img alt="Ruby vs llama.cpp, decode and prefill speed, same session" src="bench/charts/headline-light.svg" width="100%">
 </picture>
 
 ## Quality
 
-Mean KL divergence of Ruby's next-token distribution against llama.cpp's on the same file (0 is identical; the
-gate is 0.01 with the same top token at least 95 % of the time):
+Mean KL divergence of Ruby's next-token distribution against llama.cpp's on the same file, with how often both pick
+the same top token. 0 is identical. The gate is a KLD of at most 0.01 and the same top token at least 95 % of the
+time; every file below passes. Decode feeds one token at a time, prefill a whole prompt at once.
 
-| Model | Short context | 128K context |
-|---|--:|--:|
-| Qwen3.8-27B UD-IQ3_XXS | 0.0005 | 0.0031 |
-| Inkling 2 Mini UD-Q4_K_XL | 0.0059 | 0.0028 |
+| Model | File | Decode KLD (same top) | Prefill KLD (same top) | 128K decode KLD (same top) | 128K prefill KLD (same top) |
+|---|---|--:|--:|--:|--:|
+| Qwen3.8-27B | [unsloth UD-IQ3_XXS](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) | 0.00052 (98.0 %) | 0.00049 (98.4 %) | 0.00311 (98.9 %) | 0.00315 (98.6 %) |
+| Qwen3.8-27B | [GSQ-RCO IQ2_S](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF) | 0.00033 (98.8 %) | 0.00034 (99.1 %) | | |
+| Qwen3.8-27B | [GSQ-RCO IQ3_XXS](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF) | 0.00045 (98.0 %) | 0.00045 (98.3 %) | | |
+| Qwen3.8-27B | Huihui abliterated UD-DW-Q4_K_M | 0.00045 (99.2 %) | 0.00047 (98.7 %) | | |
+| Inkling 2 Mini | [unsloth UD-Q4_K_XL](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) | 0.00589 (97.2 %) | 0.00541 (97.1 %) | 0.00278 (99.1 %) | 0.00284 (99.2 %) |
+| Inkling 2 Mini | [GSQ-RCO IQ3_S](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) | 0.00532 (96.4 %) | 0.00479 (96.8 %) | | |
+
+Short context is 4 × 512 tokens; 128K is one 131,072-token window, scored at its end.
+
+## Fine-tunes
+
+These fine-tunes pass the same KLD gate, a speed check and a 10-minute server run. Methods and the full numbers are
+in [docs/fine-tunes.md](docs/fine-tunes.md).
+
+| Base model | File | KLD (same top) | Decode tok/s, Ruby vs llama.cpp | Speed-up |
+|---|---|--:|--:|--:|
+| Qwen3.8-27B | [0bserverx RVN-Q4_K_M-mtp](https://huggingface.co/0bserverx/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF) | 0.00050 (98.7 %) | 35.4 vs 31.7 | 1.12× |
+| Qwen3.8-27B | [peculiar-ragdoll Dirk UD-Q4_K_M](https://huggingface.co/peculiar-ragdoll/Dirk-Qwen3.8-27B-GGUF) | 0.00080 (98.3 %) | 35.5 vs 30.5 | 1.16× |
+| Qwen3.8-27B | [unsloth UD-Q4_K_M](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) | 0.00080 (98.3 %) | 35.5 vs 30.5 | 1.16× |
+| Inkling 2 Mini | [Abiray Uncensored Q4_K_M](https://huggingface.co/Abiray/Inkling-2-Mini-Uncensored-GGUF) | 0.00525 (96.4 %) | 77.8 vs 30.2 | 2.58× |
+| Inkling 2 Mini | [nokeepai Unbound v3.1 Q4_K_M](https://huggingface.co/nokeepai/Inkling-2-Mini-Unbound-GGUF) | 0.00551 (97.1 %) | 77.3 vs 29.8 | 2.59× |
+| Inkling 2 Mini | [AtomicChat Uncensored AD Q4_K](https://huggingface.co/AtomicChat/Inkling-2-Mini-Uncensored-GGUF) | 0.00577 (97.2 %) | 74.4 vs 30.2 | 2.47× |
+| Inkling 2 Mini | [caveman-so Caveling 2 Mini Q4_K_M](https://huggingface.co/caveman-so/caveling-2-mini-GGUF) | 0.00452 (98.4 %) | 66.5 vs 28.6 | 2.33× |
+
+Model files are not in this repository; the links go to where each one is published on Hugging Face.
 
 ## What's in v1.0
 
-- **Models:** Qwen3.8-27B (text and images) and Inkling 2 Mini, plus
-  [7 tested fine-tunes](docs/fine-tunes.md) of the two
+- **Models:** Qwen3.8-27B (text and images) and Inkling 2 Mini, plus [7 tested fine-tunes](#fine-tunes) of the two
 - **Speculative decoding:** MTP, lossless (the output is what the model would pick anyway)
 - **Server:** OpenAI-compatible, streaming, tool calls, thinking
 - **Context:** up to 262K, with an f16 or q8_0 KV cache
@@ -112,6 +135,16 @@ few seconds an image).
 Ruby repacks the GGUF weights at load, runs decode, prefill and MTP on its own gfx906 kernels, and serves the
 result over an OpenAI-compatible API. See the [architecture diagram](docs/architecture.md).
 
+| Folder | What it holds |
+|---|---|
+| [`models/`](models) | One folder a model: results against llama.cpp, the KLD gate, and scripts to reproduce both |
+| [`src/models/`](src/models) | Each model's forward pass (`qwen3.8-27b/qwen35.hip`, `inkling-2-mini/inkling.hip`) |
+| [`src/kernels/`](src/kernels) | Shared GPU kernels: decode matvecs for the GGUF quant types, MoE expert kernels, int8 prefill GEMMs |
+| [`src/core/`](src/core) | GGUF reader, lossless weight repacking, memory fit check, state checkpoints |
+| [`src/text/`](src/text) | Tokenizer, chat templates, sampler and the CPU image encoder (llama.cpp's CPU code) |
+| [`tools/`](tools) | The server, the KLD gate (`g9-kld`), command-line generation (`g9-gen`) and tests |
+| [`bench/`](bench/README.md) | Every benchmark run over time, with commit and notes |
+
 ## Help
 
 - [Troubleshooting](docs/troubleshooting.md): GPU not found, out of memory, model won't load, server unreachable,
@@ -129,7 +162,7 @@ Ruby vendors [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT, CPU only) 
 dequantisers, the tokenizer, chat templates, the sampler and the image encoder (mtmd, run on the CPU); see
 [third_party/README.md](third_party/README.md) for the version, the local changes and the libraries it brings.
 Ruby's GPU kernels are its own, built on ggml's quant formats, lookup tables and per-block dot products
-(`vecdotq.cuh`). The decode matvec in `src/mv_row.inc` is ported from the gfx906 patch in
+(`vecdotq.cuh`). The decode matvec in `src/kernels/mv_row.inc` is ported from the gfx906 patch in
 [mi50-playground](https://github.com/G0ldd1/mi50-playground) and keeps the ggml MIT notice.
 
 ## Licence

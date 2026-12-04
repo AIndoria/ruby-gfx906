@@ -1,0 +1,9 @@
+# release gate, main 740df2a, 2026-12-04: upstream llama.cpp then Ruby, cool GPU before every run
+== 14:25 Inkling UD headline
+upstream pp1556 tg128:  444.64 ± 1.24   28.09 ± 0.02   [cap 190 W, junction 40 C]
+ruby tg r1: decode 128 tokens 1.53 s (83.5 tok/s) [cap 190 W, junction 40 C]
+ruby tg r2: decode 128 tokens 1.52 s (84.4 tok/s) [cap 190 W, junction 36 C]
+ruby tg r3: decode 128 tokens 1.52 s (84.4 tok/s) [cap 190 W, junction 34 C]
+ruby prefill 1556 r1: prefill 1556 tokens 2.28 s (681.2 tok/s) [cap 190 W, junction 34 C]
+ruby prefill 1556 r2: prefill 1556 tokens 2.23 s (697.7 tok/s) [cap 190 W, junction 34 C]
+ruby prefill 1556 r3: prefill 1556 tokens 2.24 s (694.4 tok/s) [cap 190 W, junction 33 C]

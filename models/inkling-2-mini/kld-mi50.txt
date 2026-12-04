@@ -1,0 +1,11 @@
+# release gate, main 740df2a, 2026-12-04: g9-kld --chunks 4 (decode) and --prefill, vs upstream llama.cpp
+inkling-ud-q4kxl decode:  Mean KLD: 0.005892 +- 0.000312  Same top p: 97.157 % KLD GATE PASS (mean <= 0.01, same top >= 95%) 
+inkling-ud-q4kxl prefill:  Mean KLD: 0.005414 +- 0.000311  Same top p: 97.059 % KLD GATE PASS (mean <= 0.01, same top >= 95%) 
+inkling-gsq-iq3s decode:  Mean KLD: 0.005322 +- 0.000343  Same top p: 96.373 % KLD GATE PASS (mean <= 0.01, same top >= 95%) 
+inkling-gsq-iq3s prefill:  Mean KLD: 0.004786 +- 0.000214  Same top p: 96.765 % KLD GATE PASS (mean <= 0.01, same top >= 95%) 
+caveling-q4km decode:  Mean KLD: 0.004606 +- 0.000340  Same top p: 97.843 % KLD GATE PASS (mean <= 0.01, same top >= 95%) 
+caveling-q4km prefill:  Mean KLD: 0.004625 +- 0.000388  Same top p: 97.451 % KLD GATE PASS (mean <= 0.01, same top >= 95%) 
+
+# 128K: one 131072-token chunk, tail-scored, vs upstream llama.cpp (build of 2026-12-03, cd146e4)
+inkling-ud-q4kxl 128k decode-f16:  Mean KLD: 0.002780 +- 0.000145  Same top p: 99.072 % KLD GATE PASS (mean <= 0.01, same top >= 95%) 
+inkling-ud-q4kxl 128k prefill-f16:  Mean KLD: 0.002843 +- 0.000185  Same top p: 99.206 % KLD GATE PASS (mean <= 0.01, same top >= 95%) 
