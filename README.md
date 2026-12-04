@@ -109,18 +109,20 @@ Model files are not in this repository; the links go to where each one is publis
 - **Context:** up to 262K, with an f16 or q8_0 KV cache
 - **Fit check:** Ruby checks that the model fits before it loads, picks the largest context that does, and says
   what to change when something doesn't
-- **Docker:** one image with a ROCm that still supports gfx906, so the host needs only the `amdgpu` driver
+- **Docker:** a prebuilt image with a ROCm that still supports gfx906, so the host needs only the `amdgpu` driver
 
 ## Quickstart
 
 ```bash
-docker build -t ruby .
+docker pull ghcr.io/g0ldd1/ruby-gfx906:latest
 docker run --rm -it --device=/dev/kfd --device=/dev/dri --group-add video \
   --group-add $(getent group render | cut -d: -f3) --security-opt seccomp=unconfined \
-  -p 127.0.0.1:8080:8080 -v ~/models:/models -e MODEL=Qwen3.8-27B-UD-IQ3_XXS.gguf ruby
+  -p 127.0.0.1:8080:8080 -v ~/models:/models -e MODEL=Qwen3.8-27B-UD-IQ3_XXS.gguf ghcr.io/g0ldd1/ruby-gfx906:latest
 ```
 
-Then point any OpenAI client at `http://127.0.0.1:8080/v1`. [docs/quickstart.md](docs/quickstart.md) goes from a
+Then point any OpenAI client at `http://127.0.0.1:8080/v1`. The prebuilt image runs on any x86-64 CPU with AVX. To
+tune the CPU side (tokenizer, sampler, image encoder) for your own CPU, build it instead: `docker build -t ruby .` in
+a clone of this repo, then use `ruby` as the image name. [docs/quickstart.md](docs/quickstart.md) goes from a
 fresh machine to a running server, and [docs/clients.md](docs/clients.md) covers Open WebUI, SillyTavern, pi and the
 OpenAI SDK.
 
@@ -143,8 +145,8 @@ build/bin/g9-server Qwen3.8-27B-UD-IQ3_XXS.gguf --mtp 1
 model across several gfx906 cards: bigger models and quants, and more context. Follow it in
 [Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions).
 
-**Serving several requests at once is coming too.** The server can already decode up to 4 Qwen requests together
-(`SLOTS`, experimental for now); full support, including Inkling, is being worked on.
+**Several requests at once for Inkling is coming too.** Qwen already decodes up to 4 requests together (`SLOTS`);
+Inkling serves one at a time for now and queues the rest.
 
 Qwen4-35B-A3B comes first in v1.1, then the Qwen3.5-9B family. Also planned: cheaper MTP (one weight read for several
 tokens), n-gram drafting, faster Qwen prefill, and the image encoder on the GPU (v1.0 encodes images on the CPU, a

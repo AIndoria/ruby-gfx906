@@ -17,7 +17,15 @@ Check that the card is visible:
 ls /dev/kfd && cat /sys/class/drm/card*/device/vendor   # /dev/kfd exists, 0x1002 = AMD
 ```
 
-## 2. Build the image
+## 2. Get the image
+
+```bash
+docker pull ghcr.io/g0ldd1/ruby-gfx906:latest
+docker tag ghcr.io/g0ldd1/ruby-gfx906:latest ruby
+```
+
+The prebuilt image runs on any x86-64 CPU with AVX. To tune the CPU side for your own CPU, build it instead
+(this takes a while):
 
 ```bash
 git clone https://github.com/G0ldd1/ruby-gfx906.git
@@ -89,7 +97,7 @@ Set these with `-e NAME=value` on `docker run`:
 | `MTP` | 1 | MTP draft depth (0 = off). 1 is fastest for chat, 2 for code. Files without an MTP head turn it off. |
 | `KV` | f16 | `q8_0` halves the KV cache: about twice the context and faster decoding in long chats. Recommended on 16 GB cards and for long chats |
 | `MMPROJ` | none | Vision projector GGUF in `/models` (e.g. `mmproj-Qwen3.8-27B-BF16.gguf`) to accept images |
-| `SLOTS` | 1 | Requests decoded at the same time (`--slots`; experimental, Qwen only, up to 4; full support is coming) |
+| `SLOTS` | 1 | Requests decoded at the same time (`--slots`; Qwen only, up to 4; Inkling support is coming) |
 | `PORT` | 8080 | Port inside the container |
 | `API_KEY` | none | Require `Authorization: Bearer <key>`. Set one if the port is reachable from other machines. |
 | `ALIAS` | file name | Model name shown on `/v1/models` |
