@@ -746,7 +746,7 @@ __global__ void k_qx(const float * __restrict__ x, int64_t ldx, int64_t K, int64
 // tile 128 rows x 64 tokens, 128 k a step; thread: rows rg + 16 i (i < 8), tokens tg + 16 j (j < 4). K % 128 == 0.
 // LD (ruby): every global load of a k-slice is issued before the LDS stores (the copy loops waited on each load in
 // turn: ~9 dependent round trips a step). swz: 1-D grid, token tiles fastest, so the resident blocks share weight rows.
-// Both leave each output's order unchanged. Lab (scratch/mmqb/mmq6): -11 to -13 % on the big Qwen shapes.
+// Both leave each output's order unchanged. Isolated kernel benchmark: -11 to -13 % on the big Qwen shapes.
 template <int SP, bool LD>
 __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(2, 2), amdgpu_num_vgpr(128)))
 k_mmq(const int8_t * __restrict__ wq, const float * __restrict__ ws, const int8_t * __restrict__ xq, const float * __restrict__ xd,

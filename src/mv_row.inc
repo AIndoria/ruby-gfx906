@@ -1,5 +1,6 @@
-// mv_row.inc - the fork's gfx906 decode matvec (llama.cpp-gfx906 commit c3b5ab2, ggml/src/ggml-cuda/g906-mmvq.cuh,
-// llama.cpp-gfx906 kernels), ported as is for the engine's ROW layout (ggml's own row-major bytes). Included by mv.hip.
+// mv_row.inc - the gfx906 decode matvec of the llama.cpp gfx906 patch (G0ldd1/mi50-playground,
+// llama.cpp/gfx906-kernels.patch, ggml/src/ggml-cuda/g906-mmvq.cuh), ported as is for the ROW layout
+// (ggml's own row-major bytes). Included by mv.hip.
 //
 // Copyright (c) 2023-2026 The ggml authors. MIT License: permission is hereby granted, free of charge, to any person
 // obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software
@@ -361,7 +362,7 @@ template <> struct kq<GGML_TYPE_Q3_K> {
 
 // G906_IQ_SGN=1: the signs as byte masks from LDS tables (8 signs -> 2 dwords of 0x00 / 0xFF) instead of computed
 #ifndef G906_IQ_SGN
-#define G906_IQ_SGN 1   // kernel-lab mmvqgsq: x1.07 on the IQ2 / IQ3_XXS matvecs
+#define G906_IQ_SGN 1   // isolated kernel benchmark: x1.07 on the IQ2 / IQ3_XXS matvecs
 #endif
 __shared__ uint2 g906_sb_tab[256];   // a sign byte -> its masks
 __shared__ uint2 g906_ks_tab[128];   // a 7-bit sign index -> the masks of its 8 signs (the 8th = parity)
@@ -377,7 +378,7 @@ static __device__ __forceinline__ void g906_sgn_fill(int t, int n, bool sb) {
 static __device__ __forceinline__ uint32_t g906_sapply(uint32_t g, uint32_t m) { return (g ^ m) + (m & 0x01010101u); }
 
 #ifndef G906_IQ3S_SB
-#define G906_IQ3S_SB 1   // IQ3_S signs from the sign-byte table (needs G906_IQ_SGN); kernel-lab mmvqud x1.02
+#define G906_IQ3S_SB 1   // IQ3_S signs from the sign-byte table (needs G906_IQ_SGN); isolated kernel benchmark x1.02
 #endif
 // IQ3_S: 110-byte super-block (d, qs[64], qh[8], signs[32], scales[4]). Group g of 32 (chunk c = g, one q8_1 block):
 // quad m (0..7) = iq3s_grid[qs[8g + m] | bit m of qh[g] << 8] (4 odd magnitudes), signed by bits 4m..4m+3 of signs
@@ -973,8 +974,8 @@ template <class Q> static __device__ __forceinline__ float dotd(const int (&g)[8
 // with bit O set keep the upper half of what it holds and add its partner's copy, so M - 1 shuffles in all instead of
 // 6 x M, then the remaining rounds on one value. Each add is (own partial) + (partner's partial) over the same lane
 // pairs in the same order as the 6-round all-reduce, so the result is bit-identical. A count that is not a power of
-// 2 runs as two reduce-scatters (12 = 8 + 4; padding 12 to 16 measured slower than the all-reduce). kernel-lab
-// g9verify, time over the stock 1-column time on the UD shapes: 1 column 0.98x, 2 columns 1.27x (was 1.34x),
+// 2 runs as two reduce-scatters (12 = 8 + 4; padding 12 to 16 measured slower than the all-reduce). Isolated
+// kernel benchmark, time over the stock 1-column time on the UD shapes: 1 column 0.98x, 2 columns 1.27x (was 1.34x),
 // 3 columns 1.38x (was 1.45x), 4 columns 1.52x (was 1.70x). G906_ROW_RS=0: the all-reduce everywhere (A/B).
 #ifndef G906_ROW_RS
 #define G906_ROW_RS 1
@@ -1263,7 +1264,7 @@ __global__ void __launch_bounds__(MAXT) G906_WPE_ATTR mmvq1_persist(const void *
 #endif
 }
 
-// rows a block for 1 column, by type and shape (kernel-lab mmvq27, MI50): more rows share the activations in registers,
+// rows a block for 1 column, by type and shape (isolated kernel benchmark, MI50): more rows share the activations in registers,
 // but long rows (the down projections, 3 chunks a thread) run out of registers above 3
 static int pick_r(ggml_type type, bool gate, bool bias, int ncols_x, int nrows_x) {
     if (nrows_x < 4096 || ncols_x > 8192 && !bias) return 2;
@@ -1275,7 +1276,7 @@ static int pick_r(ggml_type type, bool gate, bool bias, int ncols_x, int nrows_x
         case GGML_TYPE_Q6_K:   return bias || gate ? 2 : nrows_x >= 65536 ? 8 : 4;
         case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_Q2_K:
         case GGML_TYPE_IQ3_S:
-            return bias || gate ? 4 : 8;   // kernel-lab mmvqgsq: the LDS grid fill is shared by more rows (x1.17 at K 5120-6144)
+            return bias || gate ? 4 : 8;   // isolated kernel benchmark: the LDS grid fill is shared by more rows (x1.17 at K 5120-6144)
         default:               return 2;
     }
 }

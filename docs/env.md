@@ -19,8 +19,8 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | `G9_LAYOUT` | unset (per type and shape table in `pick_layout`) | `v4` forces the v4 (lane = row) layout for every matrix. `row` forces the fork's ROW layout wherever it applies. | A/B a layout against the measured table. | debug |
 | `G9_R4` | `1` | The lossless 4-bit R4 repack. `1`: IQ3_XXS / IQ3_S (not `ffn_down`). `2`: IQ2_XXS / IQ2_XS / IQ2_S too, on the shapes where it measured faster. `0`: off. | `2` on IQ2-heavy files (saves ~0.1 ms a token on GSQ IQ2_S); `0` to A/B. | default |
 | `G9_MULTI` | `0` | `1` puts every matrix on the ROW layout when an MTP head is loaded (the fork's MTP setup). The default keeps the normal layout and runs the verify with the multi-column v4 / ROW kernels. | A/B against the old MTP layout. | debug |
-| `G9_ROW_R` | unset (`pick_r`) | Rows a block for one-column ROW matvecs: 1, 2, 3, 4 or 8. | Kernel tuning (kernel-lab `g9row`). | debug |
-| `G9_ROW_RNC` | unset (auto) | Rows a block for 2-4 column ROW matvecs: 2 or 4 (8: 2 columns at one chunk a thread, every type). Auto uses 4 unless that drops the kernel to 1 wave a SIMD while 2 rows keep 2+; 2 columns take 8 for the `G9_ROW_R8` types. | A/B the auto rule (kernel-lab `g9rownc`). | debug |
+| `G9_ROW_R` | unset (`pick_r`) | Rows a block for one-column ROW matvecs: 1, 2, 3, 4 or 8. | Kernel tuning. | debug |
+| `G9_ROW_RNC` | unset (auto) | Rows a block for 2-4 column ROW matvecs: 2 or 4 (8: 2 columns at one chunk a thread, every type). Auto uses 4 unless that drops the kernel to 1 wave a SIMD while 2 rows keep 2+; 2 columns take 8 for the `G9_ROW_R8` types. | A/B the auto rule. | debug |
 | `G9_ROW_R8` | 1 | 2-column ROW matvecs (MTP d1 verify, 2 server slots) at 8 rows a block for R4X / R4S / IQ4_XS / IQ2_XXS / Q2_K when a thread holds one chunk and N >= 4096. 0: the 2 / 4 auto rule. | A/B the 8-row default. | debug |
 | `G9_ROW_RNC_LOG` | unset | Prints the auto rows choice (type, columns, K, VGPRs) the first time each kernel runs. | Check what the auto rule picked. | debug |
 | `G9_ROW_PERSIST` | `0` | `>0`: ROW grid capped at 60 × n blocks. `<0`: the persistent-loop kernel with 60 × \|n\| blocks. | Launch-shape experiments. | experimental |
@@ -123,7 +123,7 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | Variable | Default | What it does |
 |---|---|---|
 | `G9_ENV` | empty | Extra `docker run` arguments, normally `-e G9_X=...` to pass the variables above into the container. |
-| `G9_IMAGE` | run.sh: `mixa3607/rocm-gfx906:7.14-complete` (the Dockerfile's base); build.sh: `ruby-dev` (the Dockerfile's toolchain stage, built on first use) | The container image. build.sh needs one with cmake and ninja. |
+| `G9_IMAGE` | run.sh: `mixa3607/rocm-gfx906:7.14-complete` (the Dockerfile's base); build.sh: `ruby-dev` (the Dockerfile's dev stage: toolchain plus ccache, built on first use) | The container image. build.sh needs one with cmake and ninja. |
 | `G9_BUILD_IMAGE` | unset | build.sh's image, ahead of `G9_IMAGE` (e.g. run in one image, build in ruby-dev). |
 | `G9_CCACHE` | 1 | build.sh: compile through ccache when the image has it (ruby-dev does); 0: off. Objects are keyed on paths relative to `G9_MOUNT`, so worktrees and fresh checkouts share them (a warm rebuild of a fresh checkout: 14 s instead of ~14 min). Binaries differ from a no-ccache build only in embedded source-path strings (relative); the GPU code is byte-identical. |
 | `G9_CCACHE_DIR` | `~/.cache/ruby-ccache` | The cache directory (`G9_CCACHE_SIZE`, default 20G, caps it). |
