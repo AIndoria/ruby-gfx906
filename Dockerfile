@@ -5,6 +5,7 @@
 # The base image is a community ROCm 7.14 build that still ships gfx906 kernels (official ROCm has dropped
 # gfx906). The host only needs the amdgpu kernel driver, which every recent Linux kernel has; no ROCm install.
 #
+# Prebuilt (CPU parts for any x86-64 CPU with AVX): docker pull ghcr.io/g0ldd1/ruby-gfx906:latest
 # Build (on the machine that will run it; the CPU side is compiled for this CPU):
 #   docker build -t ruby .
 #
@@ -25,8 +26,11 @@ FROM toolchain AS dev
 RUN apt-get update && apt-get install -y --no-install-recommends ccache \
     && rm -rf /var/lib/apt/lists/*
 
-# the engine
+# the engine. RUBY_PORTABLE=ON: CPU parts for any x86-64 CPU with AVX (the published image); the default
+# OFF tunes them for the CPU that builds the image.
 FROM toolchain
+ARG RUBY_PORTABLE=OFF
+LABEL org.opencontainers.image.source="https://github.com/G0ldd1/ruby-gfx906" \n      org.opencontainers.image.description="Ruby: LLM inference engine for AMD gfx906 GPUs (MI50, MI60, Radeon VII)" \n      org.opencontainers.image.licenses="MIT"
 WORKDIR /opt/ruby
 COPY CMakeLists.txt ./
 COPY third_party third_party
@@ -34,7 +38,7 @@ COPY src src
 COPY tools tools
 RUN cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_C_COMPILER=/opt/rocm/llvm/bin/clang -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \
-      -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_PREFIX_PATH=/opt/rocm \
+      -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_PREFIX_PATH=/opt/rocm -DRUBY_PORTABLE=${RUBY_PORTABLE} \
     && ninja -C build g9-server g9-gen g9-info \
     && cp build/bin/g9-server build/bin/g9-gen build/bin/g9-info /usr/local/bin/ \
     && rm -rf build
