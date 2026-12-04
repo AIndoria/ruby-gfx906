@@ -30,6 +30,16 @@ an OpenAI-compatible API.
 
 Every kernel is checked against llama.cpp on the same file with a KLD gate, at short context and at 128K.
 
+<a href="https://github.com/G0ldd1/ruby-gfx906/discussions/4">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/qwen4-dark.svg">
+    <img alt="Qwen4-35B-A3B on gfx906: in progress for v1.1. Already runs on Ruby; next, speed." src="assets/qwen4-light.svg" width="100%">
+  </picture>
+</a>
+
+**Qwen4-35B-A3B** already runs on Ruby, and work on its speed is under way for v1.1. Progress, with measured numbers
+as they land: [Qwen4-35B-A3B progress](https://github.com/G0ldd1/ruby-gfx906/discussions/4).
+
 ## Speed
 
 <picture>
