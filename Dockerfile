@@ -30,7 +30,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends ccache \
 # OFF tunes them for the CPU that builds the image.
 FROM toolchain
 ARG RUBY_PORTABLE=OFF
-LABEL org.opencontainers.image.source="https://github.com/G0ldd1/ruby-gfx906" \n      org.opencontainers.image.description="Ruby: LLM inference engine for AMD gfx906 GPUs (MI50, MI60, Radeon VII)" \n      org.opencontainers.image.licenses="MIT"
+LABEL org.opencontainers.image.source="https://github.com/G0ldd1/ruby-gfx906" \
+      org.opencontainers.image.description="Ruby: LLM inference engine for AMD gfx906 GPUs (MI50, MI60, Radeon VII)" \
+      org.opencontainers.image.licenses="MIT"
 WORKDIR /opt/ruby
 COPY CMakeLists.txt ./
 COPY third_party third_party
