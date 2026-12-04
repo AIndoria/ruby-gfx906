@@ -5,84 +5,77 @@
   </picture>
 </p>
 
-<h3 align="center">An LLM inference engine written only for the AMD MI50 / MI60 / Radeon VII.</h3>
-<p align="center">Loads the GGUF files you already use, matches llama.cpp's output quality, and runs faster.</p>
+<h3 align="center">An LLM inference engine for AMD gfx906 GPUs (MI50, MI60, Radeon VII).</h3>
 
 <p align="center">
-  <a href="#status"><b>Status</b></a> · <a href="docs/architecture.md">Architecture</a> ·
-  <a href="#benchmarks">Benchmarks</a> · <a href="docs/env.md">Settings</a> ·
+  <a href="docs/quickstart.md"><b>Quickstart</b></a> · <a href="#speed">Speed</a> ·
+  <a href="docs/architecture.md">Architecture</a> · <a href="docs/env.md">Settings</a> ·
   <a href="https://github.com/G0ldd1/ruby-gfx906/discussions">Discussions</a>
 </p>
 
 <p align="center">
+  <img alt="v1.0" src="https://img.shields.io/badge/release-v1.0-d4143f">
   <img alt="gfx906" src="https://img.shields.io/badge/GPU-MI50%20%2F%20MI60%20%2F%20Radeon%20VII-d4143f">
   <img alt="ROCm 7.14" src="https://img.shields.io/badge/ROCm-7.14-informational">
   <img alt="tested on MI50 32 GB" src="https://img.shields.io/badge/tested%20on-MI50%2032%20GB-success">
-  <img alt="status: pre-release" src="https://img.shields.io/badge/status-pre--release-orange">
   <a href="LICENSE"><img alt="MIT licence" src="https://img.shields.io/badge/licence-MIT-blue"></a>
   <a href="https://ko-fi.com/g0ldd1"><img alt="Support on Ko-fi" src="https://img.shields.io/badge/Ko--fi-support%20Ruby-ff5e5b?logo=ko-fi&logoColor=white"></a>
 </p>
 
 ---
 
-Ruby runs GGUF models on gfx906 with its own GPU kernels: native-quant matvecs, int8 prefill GEMMs, fused
-Gated DeltaNet layers, split-K attention and MTP speculative decoding. Weights are repacked losslessly at load,
-so there are no special model files. Output quality is held to llama.cpp's: every kernel has to pass a KLD gate
-against a llama.cpp reference before it ships.
+Ruby runs GGUF models on gfx906 with its own GPU kernels: native-quant matvecs, int8 prefill GEMMs, fused Gated
+DeltaNet layers, split-K attention and MTP speculative decoding. It repacks the weights losslessly at load and serves
+an OpenAI-compatible API.
 
-## Status
+Every kernel is checked against llama.cpp on the same file with a KLD gate, at short context and at 128K.
 
-Pre-release. v1.0 is the first public release. Qwen3.8-27B (text and images) and Inkling 2 Mini are done; the
-release checks are running. Follow along in the [progress thread](https://github.com/G0ldd1/mi50-playground/discussions/3).
+## Speed
 
-| | v1.0 scope |
-|---|---|
-| Models | Qwen3.8-27B, Inkling 2 Mini (UD-Q4_K_XL), and the tested fine-tunes in [docs/fine-tunes.md](docs/fine-tunes.md) |
-| Decoding | MTP speculative decoding (lossless), GPU sampling |
-| Server | OpenAI-compatible, streaming, tool calls, thinking |
-| Context | Up to 262K, f16 or q8_0 KV cache; q8_0 is the faster one at long context |
-| Input | Text and images (v1.0 encodes images on the CPU: a few seconds an image; GPU encoder in v1.1) |
+One Instinct MI50 32 GB, both engines measured in the same session on the same GGUF file, cool GPU, 190 W cap.
 
-### Roadmap
+| Model | | Ruby | llama.cpp | |
+|---|---|--:|--:|--:|
+| **Qwen3.8-27B** UD-IQ3_XXS | Decode | 38.9 tok/s | 30.3 | **1.28×** |
+| | Decode with MTP | 57.6 tok/s | 30.3 | **1.90×** |
+| | Prefill, 512 tokens | 336 tok/s | 235 | **1.43×** |
+| | Prefill, 8K tokens (sustained) | 289 tok/s | 193 | **1.50×** |
+| **Inkling 2 Mini** UD-Q4_K_XL | Decode | 84.1 tok/s | 28.1 | **2.99×** |
+| | Prefill, 1.5K tokens | 691 tok/s | 445 | **1.55×** |
 
-- **Done:** Qwen3.8-27B (decode, prefill, MTP, four files), image input, context up to 262K with f16 or q8_0 KV,
-  a new long-context attention kernel, Docker and a fit check
-- **Done for Inkling 2 Mini:** decode and prefill kernels, a captured decode graph, split attention past 2K keys,
-  an optional q8_0 KV cache, MoE prefill on int8 MMQ, chat with thinking and tool calls, and the Caveling 2 Mini
-  fine-tune (KLD 0.0046, same top 98 %)
-- **v1.0:** a long-context quality check (KLD at 128K), a sustained-load test and a
-  [fine-tune table](docs/fine-tunes.md)
-- **v1.1:** Qwen4-35B-A3B first, then the Qwen3.5-9B family; Qwen's main decode kernel handles several tokens per
-  weight read (cheaper MTP, better scaling to 8 slots), then n-gram drafting; faster Qwen prefill; the image
-  encoder on the GPU; more fine-tunes in the table
-
-## How it works
-
-Ruby repacks the GGUF weights at load, runs decode, prefill and MTP on its own gfx906 kernels, and serves
-the result over an OpenAI-compatible API. See the [architecture diagram](docs/architecture.md).
-
-## Benchmarks
-
-Every measured result goes into [`bench/results.csv`](bench/results.csv), with the commit, the KLD and a same-day
-llama.cpp-gfx906 baseline on the same file. [`bench/chart.py`](bench/chart.py) draws the charts and
-[`bench/README.md`](bench/README.md) (per-model tables and the full run history).
+llama.cpp is llama.cpp-gfx906 for Qwen (llama.cpp with the gfx906 kernels from
+[mi50-playground](https://github.com/G0ldd1/mi50-playground)) and upstream llama.cpp for Inkling. Its MTP
+drafts nothing on this Qwen file, so its plain decode is the comparison. MTP speed depends on the text: the
+number above is a prose prompt; a code prompt gives 55.1. Every run, with its commit and notes, is in
+[bench/](bench/README.md).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="bench/charts/decode_mtp-dark.svg">
   <img alt="Decode speed with MTP, Ruby vs llama.cpp-gfx906, per model" src="bench/charts/decode_mtp-light.svg" width="100%">
 </picture>
 
-## Requirements
+## Quality
 
-- A gfx906 GPU. Developed and tested on an Instinct MI50 32 GB. 16 GB cards run Qwen3.8-27B at IQ3_XXS
-  with about 38K of context (`--kv q8_0`; checked with a simulated 16 GB limit).
-- ROCm with gfx906 support (developed on ROCm 7.14), CMake 3.21 or newer.
+Mean KL divergence of Ruby's next-token distribution against llama.cpp's on the same file (0 is identical; the
+gate is 0.01 with the same top token at least 95 % of the time):
 
-## Build
+| Model | Short context | 128K context |
+|---|--:|--:|
+| Qwen3.8-27B UD-IQ3_XXS | 0.0005 | 0.0031 |
+| Inkling 2 Mini UD-Q4_K_XL | 0.0059 | 0.0028 |
 
-The easiest route is Docker: the image brings a ROCm build that still supports gfx906, so the host only needs the
-`amdgpu` driver. [docs/quickstart.md](docs/quickstart.md) goes from a fresh machine to a running server, and
-[docs/clients.md](docs/clients.md) covers Open WebUI, SillyTavern, pi and the OpenAI SDK.
+## What's in v1.0
+
+- **Models:** Qwen3.8-27B (text and images) and Inkling 2 Mini, plus
+  [7 tested fine-tunes](docs/fine-tunes.md) of the two
+- **Speculative decoding:** MTP, lossless (the output is what the model would pick anyway)
+- **Server:** OpenAI-compatible, streaming, tool calls, thinking
+- **Context:** up to 262K, with an f16 or q8_0 KV cache
+- **Fit check:** Ruby checks that the model fits before it loads, picks the largest context that does, and says
+  what to change when something doesn't
+- **Docker:** one image with a ROCm that still supports gfx906, so the host needs only the `amdgpu` driver
+
+## Quickstart
 
 ```bash
 docker build -t ruby .
@@ -91,7 +84,11 @@ docker run --rm -it --device=/dev/kfd --device=/dev/dri --group-add video \
   -p 127.0.0.1:8080:8080 -v ~/models:/models -e MODEL=Qwen3.8-27B-UD-IQ3_XXS.gguf ruby
 ```
 
-Native build, with a ROCm whose rocBLAS includes gfx906:
+Then point any OpenAI client at `http://127.0.0.1:8080/v1`. [docs/quickstart.md](docs/quickstart.md) goes from a
+fresh machine to a running server, and [docs/clients.md](docs/clients.md) covers Open WebUI, SillyTavern, pi and the
+OpenAI SDK.
+
+Native build, with a ROCm whose rocBLAS includes gfx906 (CMake 3.21 or newer):
 
 ```bash
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/opt/rocm \
@@ -101,8 +98,19 @@ ninja -C build g9-server
 build/bin/g9-server Qwen3.8-27B-UD-IQ3_XXS.gguf --mtp 1
 ```
 
-Ruby checks that the model fits before loading it, picks the largest context that fits when you don't set one,
-and says what to change when something doesn't fit.
+**Hardware:** developed and tested on an Instinct MI50 32 GB. A 16 GB card runs Qwen3.8-27B at IQ3_XXS with about
+38K of context (`--kv q8_0`; checked with a simulated 16 GB limit). Other gfx906 cards should work but are untested.
+
+## What's next
+
+Qwen4-35B-A3B comes first in v1.1, then the Qwen3.5-9B family. Also planned: cheaper MTP (one weight read for several
+tokens), n-gram drafting, faster Qwen prefill, and the image encoder on the GPU (v1.0 encodes images on the CPU, a
+few seconds an image).
+
+## How it works
+
+Ruby repacks the GGUF weights at load, runs decode, prefill and MTP on its own gfx906 kernels, and serves the
+result over an OpenAI-compatible API. See the [architecture diagram](docs/architecture.md).
 
 ## Help
 
@@ -110,8 +118,6 @@ and says what to change when something doesn't fit.
   slow speed.
 - [FAQ](docs/faq.md): which file to download, other GPUs, several GPUs, RAM offload, fine-tunes, apps.
 - [Security](SECURITY.md): API key, binding, and how to report a vulnerability.
-
-## Support
 
 Questions, results from your own card and model requests go in
 [Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions). Bugs go in Issues. If Ruby saves you time or
