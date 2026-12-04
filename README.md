@@ -32,6 +32,11 @@ Every kernel is checked against llama.cpp on the same file with a KLD gate, at s
 
 ## Speed
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="bench/charts/headline-dark.svg">
+  <img alt="Ruby vs llama.cpp, decode and prefill speed, same session" src="bench/charts/headline-light.svg" width="100%">
+</picture>
+
 One Instinct MI50 32 GB, both engines measured in the same session on the same GGUF file, cool GPU, 190 W cap.
 
 | Model | Test | Ruby | llama.cpp | Speed-up | Compared with | Details |
@@ -47,11 +52,6 @@ llama.cpp-gfx906 is llama.cpp with the gfx906 kernels from [mi50-playground](htt
 Its MTP drafts nothing on this Qwen file, so its plain decode is the comparison. MTP speed depends on the text: the
 number above is a prose prompt; a code prompt gives 55.1. Each model folder has the logs and the scripts to
 reproduce these numbers; every run over time, with its commit and notes, is in [bench/](bench/README.md).
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="bench/charts/headline-dark.svg">
-  <img alt="Ruby vs llama.cpp, decode and prefill speed, same session" src="bench/charts/headline-light.svg" width="100%">
-</picture>
 
 ## Quality
 
