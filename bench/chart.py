@@ -218,7 +218,7 @@ def headline(pairs, t):
     o.append(f'<text x="{W - 24}" y="57" font-size="11" text-anchor="end" fill="{t["muted"]}">measured {last}</text>')
     for i, (panel, got) in enumerate(pairs):
         ox = i * PWH
-        x0, x1 = ox + 24, ox + PWH - 96
+        x0, x1 = ox + 24, ox + PWH - 150   # right of the bars: value label, then the speed-up
         top = max(max(v, f) for _, _, v, f, _ in got)
         o.append(f'<text x="{x0}" y="{HEAD - 4}" font-size="14" font-weight="600" fill="{t["ink"]}">{panel}</text>')
         for j, (model, label, v, f, _) in enumerate(got):

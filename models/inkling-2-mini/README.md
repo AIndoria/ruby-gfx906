@@ -39,7 +39,20 @@ least 95 %.
 At 128K context (UD-Q4_K_XL, one 131,072-token window scored at its end): decode 0.00278 (99.1 %), prefill 0.00284
 (99.2 %). Log: [kld-mi50.txt](kld-mi50.txt).
 
-Fine-tunes that pass the same checks: [docs/fine-tunes.md](../../docs/fine-tunes.md).
+## Fine-tunes
+
+These Inkling 2 Mini files pass the same KLD gate, a decode speed check against upstream llama.cpp on the same file,
+and a 10-minute server run with no failed requests (or share their weight types with a file that passed it):
+
+| File | KLD (same top) | Decode, Ruby vs llama.cpp | Server run |
+|---|--:|--:|---|
+| [Abiray Uncensored Q4_K_M](https://huggingface.co/Abiray/Inkling-2-Mini-Uncensored-GGUF) | 0.00525 (96.4 %) | 77.8 vs 30.2 (2.58×) | 94 requests, 0 failed |
+| [nokeepai Unbound v3.1 Q4_K_M](https://huggingface.co/nokeepai/Inkling-2-Mini-Unbound-GGUF) | 0.00551 (97.1 %) | 77.3 vs 29.8 (2.59×) | same weight types as Abiray |
+| [AtomicChat Uncensored AD Q4_K](https://huggingface.co/AtomicChat/Inkling-2-Mini-Uncensored-GGUF) | 0.00577 (97.2 %) | 74.4 vs 30.2 (2.47×) | 83 requests, 0 failed |
+| [caveman-so Caveling 2 Mini Q4_K_M](https://huggingface.co/caveman-so/caveling-2-mini-GGUF) | 0.00452 (98.4 %) | 66.5 vs 28.6 (2.33×) | 89 requests, 0 failed |
+
+Measured on the build of 2026-12-03. Caveling also passes the release gate above (0.00461 on the v1.0 build).
+Method and notes: [docs/fine-tunes.md](../../docs/fine-tunes.md).
 
 ## Reproduce
 

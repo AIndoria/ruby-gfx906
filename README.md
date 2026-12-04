@@ -34,20 +34,19 @@ Every kernel is checked against llama.cpp on the same file with a KLD gate, at s
 
 One Instinct MI50 32 GB, both engines measured in the same session on the same GGUF file, cool GPU, 190 W cap.
 
-| Model | | Ruby | llama.cpp | |
-|---|---|--:|--:|--:|
-| **Qwen3.8-27B** UD-IQ3_XXS | Decode | 38.9 tok/s | 30.3 | **1.28×** |
-| | Decode with MTP | 57.6 tok/s | 30.3 | **1.90×** |
-| | Prefill, 512 tokens | 336 tok/s | 235 | **1.43×** |
-| | Prefill, 8K tokens (sustained) | 289 tok/s | 193 | **1.50×** |
-| **Inkling 2 Mini** UD-Q4_K_XL | Decode | 84.1 tok/s | 28.1 | **2.99×** |
-| | Prefill, 1.5K tokens | 691 tok/s | 445 | **1.55×** |
+| Model | Test | Ruby | llama.cpp | Speed-up | Compared with | Details |
+|---|---|--:|--:|--:|---|---|
+| **Qwen3.8-27B** UD-IQ3_XXS | Decode | 38.9 tok/s | 30.3 tok/s | **1.28×** | llama.cpp-gfx906 | [qwen3.8-27b](models/qwen3.8-27b) |
+| **Qwen3.8-27B** UD-IQ3_XXS | Decode with MTP | 57.6 tok/s | 30.3 tok/s | **1.90×** | llama.cpp-gfx906 | [qwen3.8-27b](models/qwen3.8-27b) |
+| **Qwen3.8-27B** UD-IQ3_XXS | Prefill, 512 tokens | 336 tok/s | 235 tok/s | **1.43×** | llama.cpp-gfx906 | [qwen3.8-27b](models/qwen3.8-27b) |
+| **Qwen3.8-27B** UD-IQ3_XXS | Prefill, 8K tokens (sustained) | 289 tok/s | 193 tok/s | **1.50×** | llama.cpp-gfx906 | [qwen3.8-27b](models/qwen3.8-27b) |
+| **Inkling 2 Mini** UD-Q4_K_XL | Decode | 84.1 tok/s | 28.1 tok/s | **2.99×** | upstream llama.cpp | [inkling-2-mini](models/inkling-2-mini) |
+| **Inkling 2 Mini** UD-Q4_K_XL | Prefill, 1.5K tokens | 691 tok/s | 445 tok/s | **1.55×** | upstream llama.cpp | [inkling-2-mini](models/inkling-2-mini) |
 
-llama.cpp is llama.cpp-gfx906 for Qwen (llama.cpp with the gfx906 kernels from
-[mi50-playground](https://github.com/G0ldd1/mi50-playground)) and upstream llama.cpp for Inkling. Its MTP
-drafts nothing on this Qwen file, so its plain decode is the comparison. MTP speed depends on the text: the
-number above is a prose prompt; a code prompt gives 55.1. Logs and the scripts to reproduce these numbers are in
-[models/](models); every run over time, with its commit and notes, is in [bench/](bench/README.md).
+llama.cpp-gfx906 is llama.cpp with the gfx906 kernels from [mi50-playground](https://github.com/G0ldd1/mi50-playground).
+Its MTP drafts nothing on this Qwen file, so its plain decode is the comparison. MTP speed depends on the text: the
+number above is a prose prompt; a code prompt gives 55.1. Each model folder has the logs and the scripts to
+reproduce these numbers; every run over time, with its commit and notes, is in [bench/](bench/README.md).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="bench/charts/headline-dark.svg">

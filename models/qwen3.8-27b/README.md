@@ -49,7 +49,19 @@ At 128K context (UD-IQ3_XXS, one 131,072-token window scored at its end): decode
 MTP is lossless: `g9-gen --check-n --mtp 1` runs several tokens in one pass and checks every column against
 one-token decode, 0 of 2,113 columns differ. Log: [kld-mi50.txt](kld-mi50.txt).
 
-Fine-tunes that pass the same checks: [docs/fine-tunes.md](../../docs/fine-tunes.md).
+## Fine-tunes
+
+These Qwen3.8-27B files pass the same KLD gate, a speed check against llama.cpp-gfx906 on the same file, and a
+10-minute server run with no failed requests (or share their weight types with a file that passed it):
+
+| File | KLD (same top) | Decode, Ruby vs llama.cpp | MTP decode | 8K prompt, Ruby vs llama.cpp |
+|---|--:|--:|--:|--:|
+| [0bserverx RVN-Q4_K_M-mtp](https://huggingface.co/0bserverx/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF) | 0.00050 (98.7 %) | 35.4 vs 31.7 (1.12×) | 39.9 (68 % accepted) | 265.8 vs 215.7 (1.23×) |
+| [peculiar-ragdoll Dirk UD-Q4_K_M](https://huggingface.co/peculiar-ragdoll/Dirk-Qwen3.8-27B-GGUF) | 0.00080 (98.3 %) | 35.5 vs 30.5 (1.16×) | 42.6 (63 % accepted) | 285.9 vs 217.2 (1.32×) |
+| [unsloth UD-Q4_K_M](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) | 0.00080 (98.3 %) | 35.5 vs 30.5 (1.16×) | 45.0 (73 % accepted) | same weight types as Dirk |
+
+RVN was measured on the v1.0 build, the other two on the build of 2026-12-03. Seven more Qwen3.8-27B fine-tunes are
+waiting for a retest on the release build. Method and notes: [docs/fine-tunes.md](../../docs/fine-tunes.md).
 
 ## Reproduce
 

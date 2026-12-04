@@ -8,22 +8,22 @@
 <text x="936" y="57" font-size="11" text-anchor="end" fill="#898781">measured 2026-12-04</text>
 <text x="24" y="80" font-size="14" font-weight="600" fill="#F0EFEC">Decode</text>
 <text x="24" y="102" font-size="13" fill="#F0EFEC"><tspan font-weight="600">Qwen3.8-27B</tspan><tspan fill="#C3C2B7"> · Decode</tspan></text><text x="456" y="134" font-size="20" font-weight="700" text-anchor="end" fill="#F0446F">1.28×</text>
-<rect x="24" y="110" width="166.5" height="16" rx="3" fill="#F0446F"/><text x="196.5" y="122.5" font-size="12" font-weight="600" fill="#F0EFEC">38.9</text>
-<rect x="24" y="130" width="129.8" height="16" rx="3" fill="#3987E5"/><text x="159.8" y="142.5" font-size="12" font-weight="400" fill="#C3C2B7">30.3</text>
+<rect x="24" y="110" width="141.5" height="16" rx="3" fill="#F0446F"/><text x="171.5" y="122.5" font-size="12" font-weight="600" fill="#F0EFEC">38.9</text>
+<rect x="24" y="130" width="110.3" height="16" rx="3" fill="#3987E5"/><text x="140.3" y="142.5" font-size="12" font-weight="400" fill="#C3C2B7">30.3</text>
 <text x="24" y="172" font-size="13" fill="#F0EFEC"><tspan font-weight="600">Qwen3.8-27B</tspan><tspan fill="#C3C2B7"> · Decode with MTP</tspan></text><text x="456" y="204" font-size="20" font-weight="700" text-anchor="end" fill="#F0446F">1.90×</text>
-<rect x="24" y="180" width="246.6" height="16" rx="3" fill="#F0446F"/><text x="276.6" y="192.5" font-size="12" font-weight="600" fill="#F0EFEC">57.6</text>
-<rect x="24" y="200" width="129.8" height="16" rx="3" fill="#3987E5"/><text x="159.8" y="212.5" font-size="12" font-weight="400" fill="#C3C2B7">30.3</text>
+<rect x="24" y="180" width="209.6" height="16" rx="3" fill="#F0446F"/><text x="239.6" y="192.5" font-size="12" font-weight="600" fill="#F0EFEC">57.6</text>
+<rect x="24" y="200" width="110.3" height="16" rx="3" fill="#3987E5"/><text x="140.3" y="212.5" font-size="12" font-weight="400" fill="#C3C2B7">30.3</text>
 <text x="24" y="242" font-size="13" fill="#F0EFEC"><tspan font-weight="600">Inkling 2 Mini</tspan><tspan fill="#C3C2B7"> · Decode</tspan></text><text x="456" y="274" font-size="20" font-weight="700" text-anchor="end" fill="#F0446F">2.99×</text>
-<rect x="24" y="250" width="360.0" height="16" rx="3" fill="#F0446F"/><text x="390.0" y="262.5" font-size="12" font-weight="600" fill="#F0EFEC">84.1</text>
-<rect x="24" y="270" width="120.2" height="16" rx="3" fill="#3987E5"/><text x="150.2" y="282.5" font-size="12" font-weight="400" fill="#C3C2B7">28.1</text>
+<rect x="24" y="250" width="306.0" height="16" rx="3" fill="#F0446F"/><text x="336.0" y="262.5" font-size="12" font-weight="600" fill="#F0EFEC">84.1</text>
+<rect x="24" y="270" width="102.2" height="16" rx="3" fill="#3987E5"/><text x="132.2" y="282.5" font-size="12" font-weight="400" fill="#C3C2B7">28.1</text>
 <text x="504" y="80" font-size="14" font-weight="600" fill="#F0EFEC">Prefill</text>
 <text x="504" y="102" font-size="13" fill="#F0EFEC"><tspan font-weight="600">Qwen3.8-27B</tspan><tspan fill="#C3C2B7"> · 512-token prompt</tspan></text><text x="936" y="134" font-size="20" font-weight="700" text-anchor="end" fill="#F0446F">1.43×</text>
-<rect x="504" y="110" width="175.0" height="16" rx="3" fill="#F0446F"/><text x="685.0" y="122.5" font-size="12" font-weight="600" fill="#F0EFEC">336.0</text>
-<rect x="504" y="130" width="122.2" height="16" rx="3" fill="#3987E5"/><text x="632.2" y="142.5" font-size="12" font-weight="400" fill="#C3C2B7">234.6</text>
+<rect x="504" y="110" width="148.8" height="16" rx="3" fill="#F0446F"/><text x="658.8" y="122.5" font-size="12" font-weight="600" fill="#F0EFEC">336.0</text>
+<rect x="504" y="130" width="103.9" height="16" rx="3" fill="#3987E5"/><text x="613.9" y="142.5" font-size="12" font-weight="400" fill="#C3C2B7">234.6</text>
 <text x="504" y="172" font-size="13" fill="#F0EFEC"><tspan font-weight="600">Qwen3.8-27B</tspan><tspan fill="#C3C2B7"> · 8K-token prompt</tspan></text><text x="936" y="204" font-size="20" font-weight="700" text-anchor="end" fill="#F0446F">1.50×</text>
-<rect x="504" y="180" width="150.6" height="16" rx="3" fill="#F0446F"/><text x="660.6" y="192.5" font-size="12" font-weight="600" fill="#F0EFEC">289.2</text>
-<rect x="504" y="200" width="100.6" height="16" rx="3" fill="#3987E5"/><text x="610.6" y="212.5" font-size="12" font-weight="400" fill="#C3C2B7">193.2</text>
+<rect x="504" y="180" width="128.0" height="16" rx="3" fill="#F0446F"/><text x="638.0" y="192.5" font-size="12" font-weight="600" fill="#F0EFEC">289.2</text>
+<rect x="504" y="200" width="85.5" height="16" rx="3" fill="#3987E5"/><text x="595.5" y="212.5" font-size="12" font-weight="400" fill="#C3C2B7">193.2</text>
 <text x="504" y="242" font-size="13" fill="#F0EFEC"><tspan font-weight="600">Inkling 2 Mini</tspan><tspan fill="#C3C2B7"> · 1.5K-token prompt</tspan></text><text x="936" y="274" font-size="20" font-weight="700" text-anchor="end" fill="#F0446F">1.55×</text>
-<rect x="504" y="250" width="360.0" height="16" rx="3" fill="#F0446F"/><text x="870.0" y="262.5" font-size="12" font-weight="600" fill="#F0EFEC">691.1</text>
-<rect x="504" y="270" width="231.6" height="16" rx="3" fill="#3987E5"/><text x="741.6" y="282.5" font-size="12" font-weight="400" fill="#C3C2B7">444.6</text>
+<rect x="504" y="250" width="306.0" height="16" rx="3" fill="#F0446F"/><text x="816.0" y="262.5" font-size="12" font-weight="600" fill="#F0EFEC">691.1</text>
+<rect x="504" y="270" width="196.9" height="16" rx="3" fill="#3987E5"/><text x="706.9" y="282.5" font-size="12" font-weight="400" fill="#C3C2B7">444.6</text>
 </svg>
