@@ -103,7 +103,8 @@ Model files are not in this repository; the links go to where each one is publis
 
 ## What's in v1.0
 
-- **Models:** Qwen3.8-27B (text and images) and Inkling 2 Mini, plus [7 tested fine-tunes](#fine-tunes) of the two
+- **Models:** Qwen3.8-27B (text and images) and Inkling 2 Mini (text; for images use [mi50-playground](https://github.com/G0ldd1/mi50-playground) for
+  now), plus [7 tested fine-tunes](#fine-tunes) of the two
 - **Speculative decoding:** MTP, lossless (the output is what the model would pick anyway)
 - **Server:** OpenAI-compatible, streaming, tool calls, thinking
 - **Context:** up to 262K, with an f16 or q8_0 KV cache
