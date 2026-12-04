@@ -95,6 +95,10 @@ in [docs/fine-tunes.md](docs/fine-tunes.md).
 | Inkling 2 Mini | [AtomicChat Uncensored AD Q4_K](https://huggingface.co/AtomicChat/Inkling-2-Mini-Uncensored-GGUF) | 0.00577 (97.2 %) | 74.4 vs 30.2 | 2.47× |
 | Inkling 2 Mini | [caveman-so Caveling 2 Mini Q4_K_M](https://huggingface.co/caveman-so/caveling-2-mini-GGUF) | 0.00452 (98.4 %) | 66.5 vs 28.6 | 2.33× |
 
+The fine-tunes run on the same kernels and backend as their base model. Their smaller speed-ups mean the weight
+types they use haven't had the model-specific tuning the main files have had, not that they take a different code
+path. That tuning is on hold for now: a Qwen4 27B model is expected soon, and the tuning time goes there first.
+
 Model files are not in this repository; the links go to where each one is published on Hugging Face.
 
 ## What's in v1.0
@@ -134,6 +138,13 @@ build/bin/g9-server Qwen3.8-27B-UD-IQ3_XXS.gguf --mtp 1
 38K of context (`--kv q8_0`; checked with a simulated 16 GB limit). Other gfx906 cards should work but are untested.
 
 ## What's next
+
+**Multi-GPU support is coming soon.** A second card is on its way for development and testing, so Ruby can split a
+model across several gfx906 cards: bigger models and quants, and more context. Follow it in
+[Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions).
+
+**Serving several requests at once is coming too.** The server can already decode up to 4 Qwen requests together
+(`SLOTS`, experimental for now); full support, including Inkling, is being worked on.
 
 Qwen4-35B-A3B comes first in v1.1, then the Qwen3.5-9B family. Also planned: cheaper MTP (one weight read for several
 tokens), n-gram drafting, faster Qwen prefill, and the image encoder on the GPU (v1.0 encodes images on the CPU, a

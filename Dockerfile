@@ -5,7 +5,6 @@
 # The base image is a community ROCm 7.14 build that still ships gfx906 kernels (official ROCm has dropped
 # gfx906). The host only needs the amdgpu kernel driver, which every recent Linux kernel has; no ROCm install.
 #
-# Prebuilt (CPU parts for any x86-64 CPU with AVX): docker pull ghcr.io/g0ldd1/ruby-gfx906:latest
 # Build (on the machine that will run it; the CPU side is compiled for this CPU):
 #   docker build -t ruby .
 #
