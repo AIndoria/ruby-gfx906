@@ -7,7 +7,6 @@ docs
 *.gguf
 *.log
 .git
-NIGHT.md
 CLAUDE.md
 CLAUDE.local.md
 .claude
