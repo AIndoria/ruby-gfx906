@@ -50,11 +50,12 @@ release checks are running. Follow along in the [progress thread](https://github
 - **Done for Inkling 2 Mini:** decode and prefill kernels, a captured decode graph, split attention past 2K keys,
   an optional q8_0 KV cache, MoE prefill on int8 MMQ, chat with thinking and tool calls, and the Caveling 2 Mini
   fine-tune (KLD 0.0046, same top 98 %)
-- **Before v1.0:** a long-context quality check (KLD at 128K+), a sustained-load test, then the public release
-- **After v1.0:** Qwen3.6-35B-A3B (MoE: groundwork for Qwen 4), the Qwen3.5-9B family, a speed and quality table
-  for popular Qwen and Inkling fine-tunes; Qwen 4 when it ships
-- **v1.1:** Qwen's main decode kernel handles several tokens per weight read (cheaper MTP), n-gram drafting,
-  the image encoder on the GPU
+- **Before v1.0:** a long-context quality check (KLD at 128K+), a sustained-load test, a speed and quality table
+  for popular Qwen and Inkling fine-tunes, then the public release
+- **v1.1:** Qwen3.6-35B-A3B (MoE: groundwork for Qwen 4) and the Qwen3.5-9B family; Qwen's main decode kernel
+  handles several tokens per weight read (cheaper MTP, better scaling to 8 slots), then n-gram drafting; faster
+  Qwen prefill; the image encoder on the GPU; speed fixes for fine-tunes that run slower than llama.cpp
+- **Later:** Qwen 4 when it ships
 
 ## How it works
 
