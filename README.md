@@ -104,6 +104,13 @@ build/bin/g9-server Qwen3.8-27B-UD-IQ3_XXS.gguf --mtp 1
 Ruby checks that the model fits before loading it, picks the largest context that fits when you don't set one,
 and says what to change when something doesn't fit.
 
+## Help
+
+- [Troubleshooting](docs/troubleshooting.md): GPU not found, out of memory, model won't load, server unreachable,
+  slow speed.
+- [FAQ](docs/faq.md): which file to download, other GPUs, several GPUs, RAM offload, fine-tunes, apps.
+- [Security](SECURITY.md): API key, binding, and how to report a vulnerability.
+
 ## Support
 
 Questions, results from your own card and model requests go in

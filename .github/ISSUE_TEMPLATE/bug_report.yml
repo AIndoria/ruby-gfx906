@@ -1,24 +1,73 @@
 name: Bug report
-description: Wrong output, crash or slowdown
+description: Ruby crashes, gives wrong output, won't load a supported model, or is slower than it should be
 labels: [bug]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        Before you file, check [troubleshooting](https://github.com/G0ldd1/ruby-gfx906/blob/main/docs/troubleshooting.md)
+        and the [FAQ](https://github.com/G0ldd1/ruby-gfx906/blob/main/docs/faq.md). Most errors are listed there with
+        the fix. Questions go in [Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions).
+
   - type: input
     id: gpu
-    attributes: { label: GPU, placeholder: "MI50 32 GB" }
+    attributes:
+      label: GPU
+      placeholder: "Instinct MI50 32 GB"
     validations: { required: true }
+
   - type: input
     id: rocm
-    attributes: { label: ROCm version }
+    attributes:
+      label: ROCm version
+      description: "Docker: write \"Docker image\". Native: the ROCm you built against."
+      placeholder: "Docker image / 7.14"
     validations: { required: true }
+
   - type: input
-    id: model
-    attributes: { label: Model file and quant, placeholder: "Qwen3.8-27B-UD-IQ3_XXS.gguf" }
+    id: commit
+    attributes:
+      label: Ruby commit
+      description: "`git rev-parse --short HEAD` in your checkout"
     validations: { required: true }
+
   - type: textarea
     id: command
-    attributes: { label: Command, render: shell }
+    attributes:
+      label: Exact command
+      description: The full `docker run` or `g9-server` / `g9-gen` command, with every `-e` setting and flag.
+      render: shell
     validations: { required: true }
+
+  - type: textarea
+    id: info
+    attributes:
+      label: g9-info output
+      description: |
+        Output of `g9-info MODEL.gguf` on the model file. Docker:
+        `docker run --rm -v ~/models:/models ruby g9-info /models/MODEL.gguf`
+      render: text
+    validations: { required: true }
+
+  - type: input
+    id: source
+    attributes:
+      label: Where the model file came from
+      placeholder: "https://huggingface.co/unsloth/Qwen3.8-27B-GGUF"
+
   - type: textarea
     id: what
-    attributes: { label: What happened, description: "Output, error, or tok/s vs what you expected" }
+    attributes:
+      label: What happened, and what you expected
+      description: |
+        Wrong output: the prompt and the reply. Slow: your tok/s, and llama.cpp's on the same file and context if you
+        have it.
+    validations: { required: true }
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Full log
+      description: "Everything Ruby printed, from the start (it includes the `fit:` line). Docker: `docker logs ruby`."
+      render: text
     validations: { required: true }

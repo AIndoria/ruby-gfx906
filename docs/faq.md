@@ -1,0 +1,95 @@
+# FAQ
+
+Something broken? See [troubleshooting](troubleshooting.md) first.
+
+- [Which model file should I download?](#which-model-file-should-i-download)
+- [Does it work on my GPU?](#does-it-work-on-my-gpu)
+- [Can I use two or more GPUs?](#can-i-use-two-or-more-gpus)
+- [Can it offload to system RAM?](#can-it-offload-to-system-ram)
+- [Which apps work with it?](#which-apps-work-with-it)
+- [Will my fine-tune work?](#will-my-fine-tune-work)
+- [Docker or native?](#docker-or-native)
+- [How were the numbers measured?](#how-were-the-numbers-measured)
+- [How does it compare with llama.cpp?](#how-does-it-compare-with-llamacpp)
+
+## Which model file should I download?
+
+| Card | Model | File |
+|---|---|---|
+| 16 GB | Qwen3.8-27B | `Qwen3.8-27B-UD-IQ3_XXS.gguf` (11 GB) from [unsloth/Qwen3.8-27B-GGUF](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF), with `--kv q8_0` |
+| 32 GB | Qwen3.8-27B | The same UD-IQ3_XXS, or Q4_K_M (16.6 GB) for a little more quality |
+| 32 GB | Inkling 2 Mini | UD-Q4_K_XL (17.6 GB) |
+
+- UD-IQ3_XXS is the file most numbers in this repo use, and it includes the MTP head that makes decoding faster.
+- On a 16 GB card, UD-IQ2_S (8.4 GB) leaves room for more context, at some cost in quality.
+  [Troubleshooting](troubleshooting.md#16-gb-and-32-gb-cards) has the context that fits each one.
+- For images with Qwen3.8-27B, also download the vision projector (`mmproj-Qwen3.8-27B-BF16.gguf`) and pass it
+  with `--mmproj` (Docker: `MMPROJ`).
+- To check a file before you load it, run `g9-info MODEL.gguf`. It shows the architecture, whether the MTP head is
+  there, and any matrix in a quant type Ruby can't run.
+
+## Does it work on my GPU?
+
+Only on gfx906: Instinct MI50 and MI60, Radeon VII, Radeon Pro VII. Ruby's GPU code is written for this one chip,
+so other AMD GPUs (RDNA, CDNA 2/3, gfx908 and newer) and NVIDIA GPUs won't run it. For those, use llama.cpp.
+
+Ruby is developed and tested on an Instinct MI50 32 GB. The MI60, Radeon VII and Radeon Pro VII have the same chip,
+but haven't been tested. Results from those cards are welcome in
+[Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions).
+
+## Can I use two or more GPUs?
+
+Not for one model. Ruby has no layer or tensor split: one process uses one GPU, and the whole model has to fit on
+it. To pick the card in a machine with several, the standard ROCm variable `HIP_VISIBLE_DEVICES` should work, but
+this hasn't been tested. llama.cpp can split a model across cards.
+
+## Can it offload to system RAM?
+
+No. The weights, the KV cache and the work buffers all stay on the GPU. Decoding reads every weight once a token,
+and PCIe is far slower than the card's memory, so offloading would cost most of the speed. Ruby checks the model
+fits before it loads and tells you what to change if it doesn't. If you need offload, llama.cpp has it.
+
+## Which apps work with it?
+
+Any app that speaks the OpenAI chat API. Point it at `http://127.0.0.1:8080/v1`.
+[docs/clients.md](clients.md) has tested settings for Open WebUI, SillyTavern, pi and the OpenAI SDK, and lists the
+parts of the API that aren't there.
+
+## Will my fine-tune work?
+
+Any GGUF of a Qwen3.8-27B or Inkling 2 Mini fine-tune should work, as long as it keeps the architecture and uses
+quant types Ruby supports. `g9-info MODEL.gguf` checks both. Fine-tunes measured so far are in
+[bench/README.md](../bench/README.md), for example Caveling 2 Mini and a Huihui Qwen3.8-27B Q4_K_M.
+
+Other architectures, including other Qwen sizes, are not supported in v1.0.
+
+A compatibility checker that tells you whether a file works, and how its output compares with llama.cpp, is coming
+soon.
+
+## Docker or native?
+
+Docker, unless you already have a ROCm with gfx906 support. Official ROCm has dropped gfx906; the Docker image
+brings a community ROCm 7.14 build that still has it, so the host only needs the `amdgpu` driver.
+[docs/quickstart.md](quickstart.md) has the steps. There is no prebuilt image yet: you build it yourself, on the
+machine that will run it.
+
+Ruby is developed on Linux. Windows and WSL are untested.
+
+## How were the numbers measured?
+
+Every result is a row in [bench/results.csv](../bench/results.csv): the date, the commit, the file, the power cap,
+the KLD against llama.cpp, and a llama.cpp baseline measured the same day on the same file.
+[bench/README.md](../bench/README.md) has the tables and the method: an idle GPU, a cool-down, one warm-up run,
+then two measured runs. [CONTRIBUTING.md](../CONTRIBUTING.md) has the full protocol.
+
+The published speeds come from a cool card. A card that runs hot for a long time clocks down; see
+[troubleshooting](troubleshooting.md#it-is-slower-than-expected).
+
+## How does it compare with llama.cpp?
+
+Ruby loads the same GGUF files. Every kernel has to pass a KLD check against a llama.cpp reference on the same file
+before it ships, so the output should match llama.cpp's closely. The speed-ups are in
+[bench/README.md](../bench/README.md).
+
+Use llama.cpp for other models, other GPUs, several GPUs or CPU offload. Use Ruby for Qwen3.8-27B or Inkling 2 Mini
+on one gfx906 card.
