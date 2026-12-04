@@ -93,13 +93,16 @@
 <line x1="488" y1="566.0" x2="816" y2="566.0" stroke="#E1E0D9" stroke-width="1"/><text x="480" y="570.0" font-size="11" text-anchor="end" fill="#898781">100</text>
 <text x="488.0" y="750" font-size="11" text-anchor="middle" fill="#898781">11-30</text>
 <text x="816.0" y="750" font-size="11" text-anchor="middle" fill="#898781">12-04</text>
+<polyline fill="none" stroke="#2A78D6" stroke-width="2" stroke-linejoin="round" stroke-dasharray="6 4" points="652.0,685.4 816.0,685.4"/>
 <circle cx="652.0" cy="685.4" r="4" fill="#2A78D6" stroke="#FCFCFB" stroke-width="2"/>
-<text x="661.0" y="689.4" font-size="12" font-weight="400" fill="#52514E">28.1</text>
-<polyline fill="none" stroke="#D4143F" stroke-width="2" stroke-linejoin="round" points="570.0,634.2 652.0,591.9 734.0,591.6"/>
+<circle cx="816.0" cy="685.4" r="4" fill="#2A78D6" stroke="#FCFCFB" stroke-width="2"/>
+<text x="825.0" y="689.4" font-size="12" font-weight="400" fill="#52514E">28.09</text>
+<polyline fill="none" stroke="#D4143F" stroke-width="2" stroke-linejoin="round" points="570.0,634.2 652.0,591.9 734.0,591.6 816.0,592.4"/>
 <circle cx="570.0" cy="634.2" r="4" fill="#D4143F" stroke="#FCFCFB" stroke-width="2"/>
 <circle cx="652.0" cy="591.9" r="4" fill="#D4143F" stroke="#FCFCFB" stroke-width="2"/>
 <circle cx="734.0" cy="591.6" r="4" fill="#D4143F" stroke="#FCFCFB" stroke-width="2"/>
-<text x="743.0" y="595.6" font-size="12" font-weight="600" fill="#0B0B0B">84.6</text>
+<circle cx="816.0" cy="592.4" r="4" fill="#D4143F" stroke="#FCFCFB" stroke-width="2"/>
+<text x="825.0" y="596.4" font-size="12" font-weight="600" fill="#0B0B0B">84.1</text>
 <text x="48" y="782" font-size="13" font-weight="600" fill="#0B0B0B">Caveling 2 Mini Q4_K_M</text>
 <line x1="48" y1="962.0" x2="376" y2="962.0" stroke="#C3C2B7" stroke-width="1"/><text x="40" y="966.0" font-size="11" text-anchor="end" fill="#898781">0</text>
 <line x1="48" y1="928.8" x2="376" y2="928.8" stroke="#E1E0D9" stroke-width="1"/><text x="40" y="932.8" font-size="11" text-anchor="end" fill="#898781">20</text>

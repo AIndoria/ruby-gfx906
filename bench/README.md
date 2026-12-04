@@ -507,8 +507,7 @@ At long context (KLD only where it was measured at that context):
 
 | | Ruby | llama.cpp (upstream) | Speed-up | KLD | Measured |
 |---|--:|--:|--:|--:|---|
-| Decode | **84.6** |  |  | 0.00589 | 2026-12-03 · `a1e11d0` · 190 W |
-| Decode, last comparison | **84.4** | 28.1 | **3.00×** |  | 2026-12-02 · `1563495` · 190 W |
+| Decode | **84.1** | 28.09 | **2.99×** | 0.00589 | 2026-12-04 · `740df2a` · 190 W |
 | KLD vs llama.cpp (lower is better) | **0.005892** |  |  | 0.00589 | 2026-12-02 · `a1e11d0` · 190 W |
 | Server decode | **79** |  |  |  | 2026-12-03 · `a1e11d0` · 190 W |
 
@@ -521,7 +520,7 @@ At long context (KLD only where it was measured at that context):
 | Decode at 6225 | **76.9** |  |  |  | 2026-12-03 · `a1e11d0` · 190 W |
 | Decode at 12K | **75.3** |  |  |  | 2026-12-02 · `a1e11d0` · 190 W |
 | Prefill at 397 | **200.3** |  |  |  | 2026-12-01 · `f9d5097` · 190 W |
-| Prefill at 1556 | **693.4** |  |  |  | 2026-12-02 · `6162615` · 190 W |
+| Prefill at 1556 | **691.1** | 444.64 | **1.55×** |  | 2026-12-04 · `740df2a` · 190 W |
 | Prefill at 1557 | **670.7** |  |  |  | 2026-12-03 · `a1e11d0` · 190 W |
 | Server prompt processing at 1585 | **685** |  |  |  | 2026-12-02 · `6162615` · 190 W |
 | Server decode at 1585 | **79** |  |  |  | 2026-12-02 · `a1e11d0` · 190 W |
@@ -529,10 +528,12 @@ At long context (KLD only where it was measured at that context):
 | KLD at 32K | **0.002329** |  |  | 0.00233 | 2026-12-03 · `a1e11d0` · 190 W |
 | KLD at 128K | **0.00278** |  |  | 0.00278 | 2026-12-03 · `cd146e4` · 190 W |
 
-<details><summary>All 68 runs</summary>
+<details><summary>All 70 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-04 | `740df2a` | Prefill | 1556 | 691.1 | 444.64 | 0.00541 | v1.0 headline: cool GPU (idle then rest to junction <= 40 C before every run); release gate build 740df2a; upstream llama.cpp a866b4a measured in the same session; Ruby prefill 1556 tokens 3 runs 681.2 697.7 694.4; upstream llama-bench pp1556 444.64 |
+| 2026-12-04 | `740df2a` | Decode | empty | 84.1 | 28.09 | 0.00589 | v1.0 headline: cool GPU (idle then rest to junction <= 40 C before every run); release gate build 740df2a; upstream llama.cpp a866b4a measured in the same session; Ruby g9-gen tg128 3 runs 83.5 84.4 84.4; upstream llama-bench tg128 28.09 |
 | 2026-12-03 | `cd146e4` | KLD | 128K | 0.00278 |  | 0.00278 | 128K KLD 1 chunk of 131072; tail-scored; binary built 12-03 11:55 (before af6ddd1); vs upstream reference PPL 1.4080; decode f16 KV; same top 99.072 %; prefill f16 0.002843 / 99.206 %; q8_0 KV prefill 0.002739 / 99.072 %; decode 0.002779 / 98.938 %; all PASS |
 | 2026-12-03 | `a1e11d0` | Server decode | empty | 79 |  |  | sustained 30 min server run: 302 requests 0 failed; cool first 3 requests 82.45 82.43 82.64; warm median last 10 min 79.0 (min 78.3 max 80.2); drop 4.2 %; max junction 88 C; min sclk 923 MHz |
 | 2026-12-03 | `a1e11d0` | KLD | 32K | 0.002329 |  | 0.00233 | 32K KLD 1 chunk vs upstream -ub 1 reference PPL 2.4645; decode; same top 98.627 %; prefill 0.002568 / 98.675 % |
