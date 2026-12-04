@@ -1,0 +1,36 @@
+# Third-party code
+
+## llama.cpp
+
+`third_party/llama.cpp` is [llama.cpp](https://github.com/ggml-org/llama.cpp) at upstream commit `33a10e2`,
+MIT licence ([LICENSE](llama.cpp/LICENSE), "The ggml authors"). Only the parts Ruby builds are kept: ggml (CPU),
+the GGUF reader, the tokenizer, chat templates, the sampler, mtmd (image encoder, CPU) and the ggml-cuda sources,
+whose headers Ruby's kernels include (`common.cuh`, `vecdotq.cuh`). The CUDA / HIP backend itself is not built
+(`GGML_CUDA` and `GGML_HIP` are off in `CMakeLists.txt`).
+
+Local changes:
+
+- `common/jinja/value.cpp`, `common/jinja/value.h`: `tojson` takes `sort_keys` (the Inkling chat template calls
+  `tojson(sort_keys=true)` for tools). The default keeps insertion order, as upstream.
+
+## Libraries vendored by llama.cpp
+
+Each keeps its own licence:
+
+| Library | Path | Licence |
+|---|---|---|
+| cpp-httplib | `llama.cpp/vendor/cpp-httplib` | MIT ([LICENSE](llama.cpp/vendor/cpp-httplib/LICENSE)) |
+| nlohmann/json | `llama.cpp/vendor/nlohmann` | MIT ([LICENSE-jsonhpp](llama.cpp/licenses/LICENSE-jsonhpp)) |
+| stb_image | `llama.cpp/vendor/stb` | MIT or public domain (in the file) |
+| miniaudio | `llama.cpp/vendor/miniaudio` | MIT-0 or public domain (in the file) |
+| subprocess.h | `llama.cpp/vendor/sheredom` | Unlicense (in the file) |
+| xxHash | `llama.cpp/vendor/hash/xxhash` | BSD-2-Clause ([LICENSE](llama.cpp/vendor/hash/xxhash/LICENSE)) |
+| sha256 | `llama.cpp/vendor/hash/sha256` | public domain ([LICENSE](llama.cpp/vendor/hash/sha256/LICENSE)) |
+| sha1 | `llama.cpp/vendor/hash/sha1` | public domain (in the file) |
+| rotate-bits | `llama.cpp/vendor/hash/rotate-bits` | [LICENSE.md](llama.cpp/vendor/hash/rotate-bits/LICENSE.md) |
+
+## Ported code in `src/`
+
+`src/mv_row.inc` is the gfx906 decode matvec of the llama.cpp patch in
+[G0ldd1/mi50-playground](https://github.com/G0ldd1/mi50-playground) (`llama.cpp/gfx906-kernels.patch`), ported to
+Ruby's ROW layout. It keeps the ggml MIT notice.

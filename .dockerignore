@@ -1,14 +1,8 @@
-build
-build-*
-logs
-bench
-assets
-docs
-*.gguf
-*.log
-.git
-NIGHT.md
-CLAUDE.md
-CLAUDE.local.md
-.claude
-.mcp.json
+# Allowlist: only what the Dockerfile copies goes into the build context, so local files
+# (models, logs, scripts/local.env, profiler output, notes) never do.
+*
+!CMakeLists.txt
+!third_party
+!src
+!tools
+!docker/entrypoint.sh

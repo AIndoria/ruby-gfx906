@@ -120,8 +120,11 @@ money, you can [support it on Ko-fi](https://ko-fi.com/g0ldd1).
 ## Credits
 
 Ruby vendors [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT, CPU only) for the GGUF reader, the reference
-dequantisers, the tokenizer, chat templates, the sampler and the image encoder (mtmd, run on the CPU). All GPU code is
-Ruby's own.
+dequantisers, the tokenizer, chat templates, the sampler and the image encoder (mtmd, run on the CPU); see
+[third_party/README.md](third_party/README.md) for the version, the local changes and the libraries it brings.
+Ruby's GPU kernels are its own, built on ggml's quant formats, lookup tables and per-block dot products
+(`vecdotq.cuh`). The decode matvec in `src/mv_row.inc` is ported from the gfx906 patch in
+[mi50-playground](https://github.com/G0ldd1/mi50-playground) and keeps the ggml MIT notice.
 
 ## Licence
 

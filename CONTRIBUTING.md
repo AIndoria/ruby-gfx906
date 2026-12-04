@@ -5,6 +5,12 @@
 Every kernel or numerics change must pass the KLD gate: decode-path KLD against a frozen llama.cpp reference on the
 same GGUF. Report mean KLD before and after in the pull request.
 
+- Build: `scripts/build.sh` (Docker, no ROCm on the host) or the native CMake line in the README.
+- Reference, once per GGUF, with upstream llama.cpp:
+  `llama-perplexity -m MODEL.gguf -f TEXT.txt -c 512 --chunks 4 -ub 1 --kl-divergence-base MODEL.kldbase`.
+  Keep it and the text file: every later run compares against the same reference.
+- Gate: `build/bin/g9-kld MODEL.gguf MODEL.kldbase` passes at mean KLD <= 0.01 and same top token >= 95 %.
+
 Speed changes also need token identity: `g9-gen --check-n` (0 columns differ), MTP greedy output identical to
 plain greedy, and a fresh process fed a prompt longer than one prefill chunk (over 1024 tokens) giving the same
 greedy text with `--mtp 1` and `--mtp 0`. The first chunk of a cold process runs a different GEMM path from the
@@ -20,3 +26,7 @@ chunks after it, and a short prompt never reaches the second.
 ## Commits
 
 One change a commit, with the measured effect in the message.
+
+## Licence
+
+Contributions are accepted under the repository's [MIT licence](LICENSE).

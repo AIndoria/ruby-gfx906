@@ -5,7 +5,9 @@ model download is 11 GB.
 
 ## 1. What you need
 
-- A gfx906 card: Instinct MI50 or MI60, Radeon VII, or Radeon Pro VII. 16 GB or 32 GB.
+- A gfx906 card. Tested on an Instinct MI50 32 GB. The MI60, Radeon VII and Radeon Pro VII are the same chip and
+  should work but are untested (a report in Discussions helps). 16 GB cards were checked with a simulated 16 GB
+  limit only.
 - Linux with the `amdgpu` driver (any recent kernel has it) and Docker. No ROCm install is needed on the host:
   the container brings its own.
 
@@ -87,6 +89,7 @@ Set these with `-e NAME=value` on `docker run`:
 | `MTP` | 1 | MTP draft depth (0 = off). 1 is fastest for chat, 2 for code. Files without an MTP head turn it off. |
 | `KV` | f16 | `q8_0` halves the KV cache: about twice the context and faster decoding in long chats. Recommended on 16 GB cards and for long chats |
 | `MMPROJ` | none | Vision projector GGUF in `/models` (e.g. `mmproj-Qwen3.8-27B-BF16.gguf`) to accept images |
+| `SLOTS` | 1 | Requests decoded at the same time (`--slots`; Qwen only, up to 4 gives the best throughput) |
 | `PORT` | 8080 | Port inside the container |
 | `API_KEY` | none | Require `Authorization: Bearer <key>`. Set one if the port is reachable from other machines. |
 | `ALIAS` | file name | Model name shown on `/v1/models` |
