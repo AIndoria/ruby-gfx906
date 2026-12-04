@@ -6,6 +6,7 @@
 #include <initializer_list>
 #include <string>
 #include <utility>
+#include <set>
 #include <vector>
 #include "config.h"
 #include "gguf_file.h"
@@ -169,6 +170,7 @@ private:
     std::vector<int> mids_h_, mrow_h_;
     int mrows_max_ = 0, mnb_ = 0;
     bool moe_check_ = false;               // G9_MOE_CHECK=1 (debug): grouped expert matvecs vs one mv_q8 an expert, first decode step
+    std::set<int> moe_checked_;            // the layers G9_MOE_CHECK has checked
     struct SlotState {                     // a parked slot's sequence state (the current slot's lives in the members)
         std::vector<DevBuf> kv_k, kv_v, ssm, conv;
         DevBuf hpend, cl;

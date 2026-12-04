@@ -1613,13 +1613,14 @@ __global__ void k_moe_rows(const uint32_t * __restrict__ src, const int * __rest
     for (int i = threadIdx.x; i < nw; i += 256) d[i] = s[i];
 }
 
-// expert row z = blockIdx.y: h = silu(g) * u (k_silu_mul's formula), written as q8_1 rows of F (the down projection's input)
-__global__ void k_swiglu_q8(const float * __restrict__ g, const float * __restrict__ u, int F, block_q8_1 * __restrict__ hq) {
+// expert row z = blockIdx.y: h = silu(g) * u (k_silu_mul's formula), written as q8_1 rows of F (the down projection's input).
+// g / u rows are ls floats apart: F (separate gate / up buffers) or 2 F (merged gate_up rows: u = g + F)
+__global__ void k_swiglu_q8(const float * __restrict__ g, const float * __restrict__ u, int F, int64_t ls, block_q8_1 * __restrict__ hq) {
     const int i = blockIdx.x * 256 + threadIdx.x;
     const int64_t z = blockIdx.y;
     if (i >= F) return;   // F % 32 == 0: whole 32-groups exit together
-    const float gg = g[z * F + i];
-    q8_1_store((gg / (1.0f + expf(-gg))) * u[z * F + i], hq + z * (F / 32), i);
+    const float gg = g[z * ls + i];
+    q8_1_store((gg / (1.0f + expf(-gg))) * u[z * ls + i], hq + z * (F / 32), i);
 }
 
 // token t = blockIdx.y: out[t] = sum over its K slots, in slot order, of w[t][k] * dn[row] (row = srow[t K + k], null:
@@ -1718,7 +1719,8 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) 
         mlog_.alloc(NB * c.n_expert * 4);
         msel_.alloc((2 * NB * K + NB) * 4 + 64);
         myq_.alloc(q8_bytes((int64_t) mrows_max_ * E) + 64);
-        mg_.alloc((size_t) mrows_max_ * FX * 4); mu_.alloc((size_t) mrows_max_ * FX * 4);
+        if (c.gate_up_merged) mg_.alloc((size_t) mrows_max_ * 2 * FX * 4);   // gate_up rows of 2 F
+        else { mg_.alloc((size_t) mrows_max_ * FX * 4); mu_.alloc((size_t) mrows_max_ * FX * 4); }
         mhq_.alloc(q8_bytes((int64_t) mrows_max_ * FX) + 64);
         mdn_.alloc((size_t) mrows_max_ * E * 4);
         msh_.alloc(NB * E * 4);
@@ -2024,8 +2026,14 @@ void Qwen35::layer_moe(int il, int nt) {
     const int E = c.n_embd, F = c.expert_ff, K = c.n_expert_used, NE = c.n_expert, nz = nt * K;
     const DevMat & Wr = M(L(il, "ffn_gate_inp.weight"));
     if (Wr.quant()) throw std::runtime_error("qwen35: a quantized router (ffn_gate_inp) is not supported");
-    const DevMat & Wg = M(L(il, "ffn_gate_exps.weight")), & Wu = M(L(il, "ffn_up_exps.weight")), & Wd = M(L(il, "ffn_down_exps.weight"));
+    // gate / up: separate (Wg, Wu) or merged (Wg = ffn_gate_up_exps, 2 F rows an expert, gate first; Wu unused): one
+    // launch writes both, g / u rows 2 F apart in mg_
+    const bool mrg = c.gate_up_merged;
+    const DevMat & Wg = M(L(il, mrg ? "ffn_gate_up_exps.weight" : "ffn_gate_exps.weight")), & Wd = M(L(il, "ffn_down_exps.weight"));
+    const DevMat & Wu = mrg ? Wg : M(L(il, "ffn_up_exps.weight"));
     if (!Wg.quant() || !Wu.quant() || !Wd.quant()) throw std::runtime_error("qwen35: float expert matrices are not supported");
+    const int64_t GS = mrg ? 2 * (int64_t) F : F;   // floats between rows of mg_ (and mu_)
+    float * gp = mg_.as<float>(), * up = mrg ? gp + F : mu_.as<float>();
     const float * x = xn_.as<float>();
     if (q8_src_ != x) { quantize_q8_1(x, q8_.p, E, nt, st_); q8_src_ = x; }
     // 1. router logits in fp32 (the file's fp32 / bf16 weights; an fp16 GEMM could reorder near ties), softmax top K
@@ -2043,11 +2051,13 @@ void Qwen35::layer_moe(int il, int nt) {
         const void * y = q8_.p;
         int64_t yz = 0;
         if (nt > 1) { k_moe_rows<<<nz, 256, 0, st_>>>((const uint32_t *) q8_.p, nullptr, K, nwe, (uint32_t *) myq_.p); y = myq_.p; yz = E / QK8; }
-        if (!mv_q8_ids(Wg, ids, nz, y, yz, mg_.as<float>(), F, st_)) throw nogk(Wg);
-        if (!mv_q8_ids(Wu, ids, nz, y, yz, mu_.as<float>(), F, st_)) throw nogk(Wu);
-        k_swiglu_q8<<<dim3((F + 255) / 256, nz), 256, 0, st_>>>(mg_.as<float>(), mu_.as<float>(), F, (block_q8_1 *) mhq_.p);
+        if (!mv_q8_ids(Wg, ids, nz, y, yz, gp, GS, st_)) throw nogk(Wg);
+        if (!mrg && !mv_q8_ids(Wu, ids, nz, y, yz, up, GS, st_)) throw nogk(Wu);
+        k_swiglu_q8<<<dim3((F + 255) / 256, nz), 256, 0, st_>>>(gp, up, F, GS, (block_q8_1 *) mhq_.p);
         if (!mv_q8_ids(Wd, ids, nz, mhq_.p, F / QK8, mdn_.as<float>(), E, st_)) throw nogk(Wd);
-        if (moe_check_ && nt == 1 && n_past_ == 0) {   // debug: each slot against one mv_q8 of its expert, same inputs
+        // debug: each slot against one mv_q8 of its expert, same inputs; the first one-token step of each layer (a prompt
+        // runs through prefill / forward_n, so n_past_ is never 0 here in practice)
+        if (moe_check_ && nt == 1 && moe_checked_.insert(il).second) {
             std::vector<int> hid(K);
             G9_CK(hipMemcpyAsync(hid.data(), ids, (size_t) K * 4, hipMemcpyDeviceToHost, st_));
             G9_CK(hipStreamSynchronize(st_));
@@ -2065,8 +2075,8 @@ void Qwen35::layer_moe(int il, int nt) {
                     fprintf(stderr, "moe check blk %d %s slot %d expert %d (%s): max diff %g (max %g)\n", il, name, z, hid[z], ggml_type_name(W.L.type), md, mr);
                 }
             };
-            chk(Wg, "gate", q8_.p, 0, mg_.as<float>(), F);
-            chk(Wu, "up", q8_.p, 0, mu_.as<float>(), F);
+            chk(Wg, mrg ? "gate_up" : "gate", q8_.p, 0, gp, GS);
+            if (!mrg) chk(Wu, "up", q8_.p, 0, up, GS);
             chk(Wd, "down", mhq_.p, F / QK8, mdn_.as<float>(), E);
         }
     } else {
@@ -2125,9 +2135,9 @@ void Qwen35::layer_moe(int il, int nt) {
                 for (int e = 0; e < NE; ++e)
                     if (cnt[e]) mv_q8(W, e, (const char *) y + (size_t) off[e] * ys * Q8_BYTES, ys, out + (size_t) off[e] * os, os, cnt[e], st_);
         };
-        run(0, myq_.p, E / QK8, mg_.as<float>(), F);
-        run(1, myq_.p, E / QK8, mu_.as<float>(), F);
-        k_swiglu_q8<<<dim3((F + 255) / 256, nr), 256, 0, st_>>>(mg_.as<float>(), mu_.as<float>(), F, (block_q8_1 *) mhq_.p);
+        run(0, myq_.p, E / QK8, gp, GS);
+        if (!mrg) run(1, myq_.p, E / QK8, up, GS);
+        k_swiglu_q8<<<dim3((F + 255) / 256, nr), 256, 0, st_>>>(gp, up, F, GS, (block_q8_1 *) mhq_.p);
         run(2, mhq_.p, F / QK8, mdn_.as<float>(), E);
         srow = srw;
     }

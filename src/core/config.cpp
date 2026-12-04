@@ -109,13 +109,20 @@ static QwenConfig load_qwen(const GGUFFile & f) {
     auto ffn_check = [&](int il) {
         const std::string p = "blk." + std::to_string(il) + ".";
         if (!c.moe) { need(f.at(p + "ffn_up.weight").ne[1] == c.n_ff, p + "ffn_up shape"); return; }
-        need(f.find(p + "ffn_gate_up_exps.weight") == nullptr, p + "merged ffn_gate_up_exps is not supported (separate gate / up only)");
         const TensorInfo & r = f.at(p + "ffn_gate_inp.weight");
         need(r.ne[0] == c.n_embd && r.ne[1] == c.n_expert, p + "ffn_gate_inp shape");
-        for (const char * n : {"ffn_gate_exps.weight", "ffn_up_exps.weight"}) {
-            const TensorInfo & t = f.at(p + n);
-            need(t.ne[0] == c.n_embd && t.ne[1] == c.expert_ff && t.ne[2] == c.n_expert, p + n + " shape");
-        }
+        // gate / up: separate, or merged into ffn_gate_up_exps (llama.cpp convert --fuse-gate-up-exps); one form a file
+        const bool merged = f.find(p + "ffn_gate_up_exps.weight") != nullptr;
+        if (il == 0) c.gate_up_merged = merged;
+        need(merged == c.gate_up_merged, p + "gate / up experts: merged in some blocks, separate in others");
+        if (merged) {
+            const TensorInfo & t = f.at(p + "ffn_gate_up_exps.weight");
+            need(t.ne[0] == c.n_embd && t.ne[1] == 2 * c.expert_ff && t.ne[2] == c.n_expert, p + "ffn_gate_up_exps shape");
+        } else
+            for (const char * n : {"ffn_gate_exps.weight", "ffn_up_exps.weight"}) {
+                const TensorInfo & t = f.at(p + n);
+                need(t.ne[0] == c.n_embd && t.ne[1] == c.expert_ff && t.ne[2] == c.n_expert, p + n + " shape");
+            }
         const TensorInfo & d = f.at(p + "ffn_down_exps.weight");
         need(d.ne[0] == c.expert_ff && d.ne[1] == c.n_embd && d.ne[2] == c.n_expert, p + "ffn_down_exps shape");
         need(f.at(p + "ffn_gate_inp_shexp.weight").ne[0] == c.n_embd, p + "ffn_gate_inp_shexp shape");

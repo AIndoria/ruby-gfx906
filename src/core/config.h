@@ -35,6 +35,7 @@ struct QwenConfig {
     bool moe = false;
     int n_expert = 0, n_expert_used = 0, expert_ff = 0, shexp_ff = 0;
     float expert_weights_scale = 1.0f;
+    bool gate_up_merged = false;   // ffn_gate_up_exps [E, 2 expert_ff, n_expert] (convert --fuse-gate-up-exps): gate rows first
 
     int head_v_dim() const { return ssm_inner / ssm_v_heads; }
     int key_dim() const { return ssm_state * ssm_k_heads; }
