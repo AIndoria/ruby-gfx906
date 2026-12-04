@@ -1109,6 +1109,50 @@ template <int M, int O> struct rs_red {
     }
 };
 
+// one-pass LDS epilogue (ruby v1.1, scratch/v11/plan.md candidate 2), for the NC >= 2 kernels: rs_red costs ~23
+// instructions a column (v_cndmask selects for keep / send, bpermute address math, adds). Here each wave transposes its
+// R x NV partials through wave-private LDS, 4 outputs a round: lane l writes its value of output o0 + k to slot
+// k 64 + (l % 16) 4 + (l / 16 + 2 (l % 16 >= 8)) % 4 (the rotation keeps the two lanes of a half-wave that share a
+// bank apart), so lane L = 16 q + i reads lanes i, i + 16, i + 32, i + 48 of output o0 + q in one ds_read_b128 and
+// adds them as rounds 32 and 16 of the butterfly, (x[i] + x[i + 32]) + (x[i + 16] + x[i + 48]), then rounds 8, 4, 2,
+// 1 by shuffles inside its 16 lanes. Every add pairs the same lane sets as rs_red and the all-reduce (a + b == b + a
+// exactly, and the rotation by 2 only swaps the operands of the first two adds), so the outputs are bit-identical
+// to rs_red: MTP verify (forward_n) stays bit-equal to decode(). The cross-wave sum after the barrier is unchanged.
+// No block barrier between rounds: one wave's LDS operations run in order; the fences + wave_barrier keep the
+// compiler from moving the LDS accesses across them. 1 KB of LDS a wave.
+// G906_ROW_LDS1: 0 rs_red everywhere (A/B), 1 the NC >= 2 kernels (default), 2 every kernel (NC 1 and GATE too).
+#ifndef G906_ROW_LDS1
+#define G906_ROW_LDS1 1
+#endif
+template <int NC> static constexpr bool row_lds1() { return G906_ROW_LDS1 >= 2 || (G906_ROW_LDS1 == 1 && NC >= 2); }
+static __device__ __forceinline__ void g906_wave_sync() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+}
+// f: the lane's N0 partials (dead lanes hold exact zeros); xs: this wave's 256-float scratch (16-byte aligned);
+// out: the wave's N0 sums (part[wv]), written by lane 16 q of each round
+template <int N0> static __device__ __forceinline__ void lds1_red(const float * f, int lane, float * xs, float * out) {
+    const int i = lane & 15, q = lane >> 4;
+    const int ws = i * 4 + ((q + (i >= 8 ? 2 : 0)) & 3);   // this lane's write slot within an output's 64
+#pragma unroll
+    for (int o0 = 0; o0 < N0; o0 += 4) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) xs[k * 64 + ws] = o0 + k < N0 ? f[o0 + k] : 0.0f;
+        g906_wave_sync();
+        // lanes (i, i + 16, i + 32, i + 48) of output o0 + q; for i >= 8 the four come rotated by 2 (i + 32, i + 48, i,
+        // i + 16), which only swaps the operands of the two first adds
+        const float4 x = *(const float4 *) (xs + q * 64 + i * 4);
+        float v = (x.x + x.z) + (x.y + x.w);
+        v += __shfl_xor(v, 8, 64);
+        v += __shfl_xor(v, 4, 64);
+        v += __shfl_xor(v, 2, 64);
+        v += __shfl_xor(v, 1, 64);
+        if (i == 0 && o0 + q < N0) out[o0 + q] = v;
+        g906_wave_sync();   // this round's reads before the next round's writes
+    }
+}
+
 // A block of TPB (<= 256, a multiple of 8) threads takes R rows; thread t owns chunks t, t + TPB, ... (CPT of them,
 // clamped and masked past the row's end), loads their activations for all NC columns once, then every row's weights
 // for them (all R rows issued before any math), and the block sums each (row, column) partial. The weights are read
@@ -1203,6 +1247,7 @@ __global__ void __launch_bounds__(MAXT) G906_WPE_ATTR __attribute__((amdgpu_wave
     }
     constexpr int NV = NC + (GATE ? 1 : 0);
     __shared__ float part[MAXT / 64][R][NV];
+    __shared__ __align__(16) float lds1x[RS && row_lds1<NC>() ? MAXT / 64 : 1][RS && row_lds1<NC>() ? 256 : 4];
     const int wv = t >> 6, nw = ((int) blockDim.x + 63) >> 6;
     if constexpr (RS) {
         constexpr int N0 = R * NV;
@@ -1217,7 +1262,9 @@ __global__ void __launch_bounds__(MAXT) G906_WPE_ATTR __attribute__((amdgpu_wave
             for (int j = 0; j < NC; ++j) f[r * NV + j] = acc[r][j];
             if constexpr (GATE) f[r * NV + NC] = accg[r];
         }
-        if constexpr (G906_ROW_RS_SPLIT && N1 > 0) {
+        if constexpr (row_lds1<NC>()) {
+            lds1_red<N0>(f, lane, &lds1x[wv][0], &part[wv][0][0]);
+        } else if constexpr (G906_ROW_RS_SPLIT && N1 > 0) {
             float v[P1], u[P2];
 #pragma unroll
             for (int i = 0; i < P1; ++i) v[i] = f[i];
