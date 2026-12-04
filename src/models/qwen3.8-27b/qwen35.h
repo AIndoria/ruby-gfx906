@@ -1,4 +1,5 @@
-// Qwen3.8 (arch qwen35) forward pass, plain (unfused) decode graph: one token at a time per sequence.
+// Qwen3.8 (arch qwen35) forward pass, plain (unfused) decode graph: one token at a time per sequence. Also arch qwen35moe
+// (QwenConfig::moe): the same blocks with layer_moe as the FFN.
 // Blocks (attention, gated delta net, MLP, MTP) are separate functions so a new release can reuse what matches.
 #pragma once
 #include <memory>
@@ -101,6 +102,9 @@ private:
     void layer_gdn_pf(int il, int nt);             // prefill: the chunk's tokens, state committed
     void layer_attn(int il, const int pos4[4], int nt, int pbase);
     void layer_ffn(int il, int nt = 1);
+    // SwiGLU on xn_ (nt rows) into out: the dense FFN (ffn_gate / up / down) or qwen35moe's shared expert (*_shexp)
+    void ffn_dense(int il, int nt, const char * gate, const char * up, const char * down, float * out);
+    void layer_moe(int il, int nt);                // qwen35moe FFN into t_: routed experts + the gated shared expert
     void layer_gdn_b(int il, const int * slots, int B);                     // decode_batch: per-slot GDN state
     void layer_attn_b(int il, const int * slots, int B);                    // decode_batch: per-slot KV cache
     std::vector<DevBuf> & st_kv(int s, bool v) { return s == slot_ ? (v ? kv_v_ : kv_k_) : (v ? park_[s].kv_v : park_[s].kv_k); }
@@ -158,6 +162,13 @@ private:
     int pm_ = 0;                           // prefill chunk (0: no GEMM prefill)
     int pf_min_ = 26;                      // prefill() below this many tokens: forward_n chunks (G9_PF_MIN)
     std::unique_ptr<Gemm> gemm_;
+    // qwen35moe scratch: router logits [NB][n_expert]; ids [NB][K], weights [NB][K], shared gate [NB] (msel_); expert rows
+    // (decode / forward_n: the (token, slot) pairs z = t K + k; a prefill chunk: rows grouped by expert, padded to 8):
+    // q8_1 input (myq_), gate / up out, h (q8_1), down out; the shared expert's out; the row tables (prefill)
+    DevBuf mlog_, msel_, myq_, mg_, mu_, mhq_, mdn_, msh_, mrow_;
+    std::vector<int> mids_h_, mrow_h_;
+    int mrows_max_ = 0, mnb_ = 0;
+    bool moe_check_ = false;               // G9_MOE_CHECK=1 (debug): grouped expert matvecs vs one mv_q8 an expert, first decode step
     struct SlotState {                     // a parked slot's sequence state (the current slot's lives in the members)
         std::vector<DevBuf> kv_k, kv_v, ssm, conv;
         DevBuf hpend, cl;

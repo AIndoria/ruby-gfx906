@@ -30,6 +30,16 @@ size_t QwenConfig::kv_bytes_per_token(int kx2, int vx2) const {
     return (size_t) n_attn_layers() * per * (kx2 + vx2) / 2;
 }
 
+size_t QwenConfig::moe_row_bytes() const {
+    if (!moe) return 0;
+    const size_t q8 = 36;   // a q8_1 block of 32
+    return (size_t) n_embd / 32 * q8 + 2 * (size_t) expert_ff * 4 + (size_t) expert_ff / 32 * q8 + (size_t) n_embd * 4 + 8 * 4;
+}
+
+size_t QwenConfig::moe_token_bytes() const {
+    return moe ? (size_t) n_expert * 4 + (size_t) n_expert_used * 8 + 4 + (size_t) n_embd * 4 : 0;
+}
+
 static int count_blocks(const GGUFFile & f) {
     std::set<int> b;
     for (auto & t : f.tensors())
@@ -41,11 +51,25 @@ static int count_blocks(const GGUFFile & f) {
 
 static QwenConfig load_qwen(const GGUFFile & f) {
     QwenConfig c;
+    c.moe = f.arch() == "qwen35moe";
     c.n_layer_all = (int) f.get_int(".block_count");
     c.n_nextn = (int) f.get_int(".nextn_predict_layers", 0);
     c.n_layer = c.n_layer_all - c.n_nextn;
     c.n_embd = (int) f.get_int(".embedding_length");
-    c.n_ff = (int) f.get_int(".feed_forward_length");
+    if (c.moe) {   // no feed_forward_length: the experts' and the shared expert's widths
+        c.n_expert = (int) f.get_int(".expert_count");
+        c.n_expert_used = (int) f.get_int(".expert_used_count");
+        c.expert_ff = (int) f.get_int(".expert_feed_forward_length");
+        c.shexp_ff = (int) f.get_int(".expert_shared_feed_forward_length");
+        const double ws = f.get_f(".expert_weights_scale", 0.0);
+        c.expert_weights_scale = ws != 0.0 ? (float) ws : 1.0f;   // llama.cpp applies it only when != 0 and != 1
+        c.n_ff = c.shexp_ff;
+        need(c.n_expert >= 1 && c.n_expert <= 256 && c.n_expert_used >= 1 && c.n_expert_used <= 32 && c.n_expert_used <= c.n_expert,
+             "expert counts (the router kernel takes <= 256 experts, top <= 32)");
+        need(c.expert_ff % 32 == 0 && c.shexp_ff % 32 == 0, "expert ff % 32");
+    } else {
+        c.n_ff = (int) f.get_int(".feed_forward_length");
+    }
     c.n_ctx_train = (int) f.get_int(".context_length");
     c.n_head = (int) f.get_int(".attention.head_count");
     c.n_head_kv = (int) f.get_int(".attention.head_count_kv");
@@ -82,6 +106,26 @@ static QwenConfig load_qwen(const GGUFFile & f) {
     c.n_vocab = (int) emb.ne[1];
     need(count_blocks(f) == c.n_layer_all || count_blocks(f) == c.n_layer, "block count vs tensors");
     c.has_mtp = c.n_nextn > 0 && f.find("blk." + std::to_string(c.n_layer) + ".nextn.eh_proj.weight") != nullptr;
+    auto ffn_check = [&](int il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        if (!c.moe) { need(f.at(p + "ffn_up.weight").ne[1] == c.n_ff, p + "ffn_up shape"); return; }
+        need(f.find(p + "ffn_gate_up_exps.weight") == nullptr, p + "merged ffn_gate_up_exps is not supported (separate gate / up only)");
+        const TensorInfo & r = f.at(p + "ffn_gate_inp.weight");
+        need(r.ne[0] == c.n_embd && r.ne[1] == c.n_expert, p + "ffn_gate_inp shape");
+        for (const char * n : {"ffn_gate_exps.weight", "ffn_up_exps.weight"}) {
+            const TensorInfo & t = f.at(p + n);
+            need(t.ne[0] == c.n_embd && t.ne[1] == c.expert_ff && t.ne[2] == c.n_expert, p + n + " shape");
+        }
+        const TensorInfo & d = f.at(p + "ffn_down_exps.weight");
+        need(d.ne[0] == c.expert_ff && d.ne[1] == c.n_embd && d.ne[2] == c.n_expert, p + "ffn_down_exps shape");
+        need(f.at(p + "ffn_gate_inp_shexp.weight").ne[0] == c.n_embd, p + "ffn_gate_inp_shexp shape");
+        for (const char * n : {"ffn_gate_shexp.weight", "ffn_up_shexp.weight"}) {
+            const TensorInfo & t = f.at(p + n);
+            need(t.ne[0] == c.n_embd && t.ne[1] == c.shexp_ff, p + n + " shape");
+        }
+        const TensorInfo & ds = f.at(p + "ffn_down_shexp.weight");
+        need(ds.ne[0] == c.shexp_ff && ds.ne[1] == c.n_embd, p + "ffn_down_shexp shape");
+    };
     // shape checks against the tensor table
     for (int il = 0; il < c.n_layer; ++il) {
         const std::string p = "blk." + std::to_string(il) + ".";
@@ -96,8 +140,9 @@ static QwenConfig load_qwen(const GGUFFile & f) {
             need(f.at(p + "attn_k.weight").ne[1] == c.n_head_kv * c.head_dim, p + "attn_k shape");
             need(f.at(p + "attn_output.weight").ne[0] == c.n_head * c.head_dim, p + "attn_output shape");
         }
-        need(f.at(p + "ffn_up.weight").ne[1] == c.n_ff, p + "ffn_up shape");
+        ffn_check(il);
     }
+    if (c.moe && c.has_mtp) ffn_check(c.n_layer);   // the MTP block has the MoE FFN too
     return c;
 }
 
@@ -191,7 +236,7 @@ static InklingConfig load_inkling(const GGUFFile & f) {
 
 ModelConfig load_config(const GGUFFile & f) {
     ModelConfig m;
-    if (f.arch() == "qwen35") {
+    if (f.arch() == "qwen35" || f.arch() == "qwen35moe") {
         m.arch = Arch::QWEN35;
         m.qwen = load_qwen(f);
     } else if (f.arch() == "inkling2" || f.arch() == "inkling2_loop") {
@@ -207,13 +252,16 @@ std::string ModelConfig::summary() const {
     std::ostringstream o;
     if (arch == Arch::QWEN35) {
         const auto & c = qwen;
-        o << "qwen35: " << c.n_layer << " layers (+" << c.n_nextn << " nextn, mtp " << (c.has_mtp ? "present" : "absent") << ")"
+        o << (c.moe ? "qwen35moe: " : "qwen35: ") << c.n_layer << " layers (+" << c.n_nextn << " nextn, mtp " << (c.has_mtp ? "present" : "absent") << ")"
           << ", embd " << c.n_embd << ", ff " << c.n_ff << ", vocab " << c.n_vocab << ", ctx " << c.n_ctx_train << "\n"
           << "  attention: " << c.n_attn_layers() << " layers, " << c.n_head << " q / " << c.n_head_kv << " kv heads x " << c.head_dim
           << ", rope " << c.rope_dims << " dims base " << c.rope_base << " sections [" << c.rope_sections[0] << "," << c.rope_sections[1]
           << "," << c.rope_sections[2] << "," << c.rope_sections[3] << "], scale " << c.attn_scale << "\n"
           << "  gdn: " << (c.n_layer - c.n_attn_layers()) << " layers, " << c.ssm_v_heads << " v / " << c.ssm_k_heads << " k heads x "
           << c.ssm_state << ", conv " << c.ssm_conv << " x " << c.conv_dim() << "\n"
+          << (c.moe ? "  moe: " + std::to_string(c.n_expert) + " experts, top " + std::to_string(c.n_expert_used) +
+                      " (softmax, renormalised), expert ff " + std::to_string(c.expert_ff) + ", shared expert ff " +
+                      std::to_string(c.shexp_ff) + " (sigmoid gate)\n" : std::string())
           << "  state per sequence " << c.gdn_state_bytes() / 1e6 << " MB, f16 KV " << c.kv_bytes_per_token(4, 4) / 1024.0 << " KiB/token"
           << ", eps " << c.eps << "\n  attention blocks:";
         for (int i = 0; i < c.n_layer_all; ++i) if (!c.is_recr[i]) o << " " << i;

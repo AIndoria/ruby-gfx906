@@ -10,6 +10,7 @@ namespace g9 {
 enum class Arch { QWEN35, INKLING };
 
 // Qwen3.8 dense hybrid (arch "qwen35"): gated-delta-net layers + full attention every N, optional MTP (nextn) blocks.
+// Its MoE variant (arch "qwen35moe", Qwen3.6-35B-A3B): the same blocks, every FFN a routed MoE plus a shared expert.
 struct QwenConfig {
     int n_layer_all = 0;       // block_count (trunk + nextn)
     int n_nextn = 0;           // nextn_predict_layers (MTP blocks after the trunk)
@@ -28,6 +29,12 @@ struct QwenConfig {
     std::vector<bool> is_recr; // per block (n_layer_all); nextn blocks are attention
     bool has_mtp = false;      // the nextn block's tensors are present
     float attn_scale = 0;      // 1/sqrt(head_dim) unless attention.scale is given
+    // qwen35moe (llama.cpp build_moe_ffn, softmax gating): the top n_expert_used of softmax(router . x), weights
+    // renormalised over the chosen (x expert_weights_scale), SwiGLU experts of expert_ff; plus a SwiGLU shared expert
+    // of shexp_ff scaled by sigmoid(w . x). n_ff is then shexp_ff (the dense FFN buffers serve the shared expert).
+    bool moe = false;
+    int n_expert = 0, n_expert_used = 0, expert_ff = 0, shexp_ff = 0;
+    float expert_weights_scale = 1.0f;
 
     int head_v_dim() const { return ssm_inner / ssm_v_heads; }
     int key_dim() const { return ssm_state * ssm_k_heads; }
@@ -35,6 +42,8 @@ struct QwenConfig {
     int n_attn_layers() const;
     size_t gdn_state_bytes() const;   // one sequence, all recurrent layers: ssm (fp32) + conv
     size_t kv_bytes_per_token(int k_bytes_x2, int v_bytes_x2) const;   // per token, bytes x2 (to allow 8.5/32 types)
+    size_t moe_row_bytes() const;     // MoE scratch a (token, expert) row (0 unless moe): q8_1 input, gate / up / h / down
+    size_t moe_token_bytes() const;   // MoE scratch a token: router logits, ids / weights / shared gate, shared expert out
 };
 
 // Inkling 2 Mini, arch "inkling2" (num_loops/loop.core_*) or "inkling2_loop" (loop.count/start/end/varying).

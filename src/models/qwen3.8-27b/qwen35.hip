@@ -12,6 +12,7 @@
 #include <cstring>
 #include <chrono>
 #include <stdexcept>
+#include <algorithm>
 
 namespace g9 {
 
@@ -1535,6 +1536,106 @@ __global__ void k_add(float * __restrict__ x, const float * __restrict__ a, int 
     if (i < n) x[i] = a[i] + x[i];
 }
 
+// ---------------------------------------------------------------- qwen35moe FFN
+
+template <int BS>
+static __device__ __forceinline__ float block_max(float v, float * sh) {
+#pragma unroll
+    for (int o = 32; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor(v, o, 64));
+    if (BS > 64) {
+        const int w = threadIdx.x / 64, l = threadIdx.x % 64;
+        __syncthreads();
+        if (l == 0) sh[w] = v;
+        __syncthreads();
+        v = sh[0];
+        for (int i = 1; i < BS / 64; ++i) v = fmaxf(v, sh[i]);
+    }
+    return v;
+}
+
+// one element of a q8_1 row, called by 32 consecutive lanes holding one 32-block (k_add_norm_q8's math)
+static __device__ __forceinline__ void q8_1_store(float v, block_q8_1 * __restrict__ row, int k) {
+    float amax = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+    const float d = amax / 127.0f;
+    const int8_t q = amax == 0.0f ? 0 : roundf(v / d);
+    int sum = q;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 32);
+    block_q8_1 * b = row + k / 32;
+    b->qs[k % 32] = q;
+    if (k % 32 == 0) b->ds = make_half2(d, d * sum);
+}
+
+// router, token blockIdx.x (llama.cpp build_moe_ffn with SOFTMAX gating, norm_w, w_scale): p = softmax(l) over the n
+// experts (ggml soft_max: max, exp(l - max), x 1 / sum); the K largest p (ties: lower id), in that order; weights
+// p / max(sum of the K, 6.103515625e-5) * scale. ws (the shared expert's gate row, null: none): sg[t] = sigmoid(ws . x[t]).
+// A block of 256 (n <= 256, K <= 32).
+__global__ void __launch_bounds__(256) k_moe_route(const float * __restrict__ lg, int n, int K, float scale, const float * __restrict__ ws,
+        const float * __restrict__ x, int E, int * __restrict__ ids, float * __restrict__ wts, float * __restrict__ sg) {
+    __shared__ float ks[256], pw[32], sh[4];
+    __shared__ int pid[32];
+    const int e = threadIdx.x, t = blockIdx.x;
+    lg += (int64_t) t * n; ids += t * K; wts += t * K;
+    const float l = e < n ? lg[e] : -INFINITY;
+    const float mx = block_max<256>(l, sh);
+    const float ex = e < n ? expf(l - mx) : 0.0f;
+    const float p = ex * (1.0f / block_sum<256>(ex, sh));
+    const float key = e < n ? p : -INFINITY;
+    ks[e] = key;
+    __syncthreads();
+    if (e < n) {   // each expert counts the keys ranked above it (Inkling's k_route)
+        int rank = 0;
+        for (int j = 0; j < n; ++j) { const float kj = ks[j]; rank += kj > key || (kj == key && j < e); }
+        if (rank < K) { pid[rank] = e; pw[rank] = p; }
+    }
+    __syncthreads();
+    if (e < K) {   // slot e: each sums the weights in slot order (the same sum)
+        float s = 0.0f;
+        for (int k = 0; k < K; ++k) s += pw[k];
+        ids[e] = pid[e]; wts[e] = pw[e] / fmaxf(s, 6.103515625e-5f) * scale;
+    }
+    if (ws) {
+        x += (int64_t) t * E;
+        float d = 0.0f;
+        for (int i = e; i < E; i += 256) d += ws[i] * x[i];
+        d = block_sum<256>(d, sh);
+        if (e == 0) sg[t] = 1.0f / (1.0f + expf(-d));
+    }
+}
+
+// expert input rows: dst row r = src row tok[r] (tok null: r / K, the (token, slot) pairs of decode), q8_1 rows of nw words
+__global__ void k_moe_rows(const uint32_t * __restrict__ src, const int * __restrict__ tok, int K, int nw, uint32_t * __restrict__ dst) {
+    const int r = blockIdx.x;
+    const uint32_t * s = src + (int64_t) (tok ? tok[r] : r / K) * nw;
+    uint32_t * d = dst + (int64_t) r * nw;
+    for (int i = threadIdx.x; i < nw; i += 256) d[i] = s[i];
+}
+
+// expert row z = blockIdx.y: h = silu(g) * u (k_silu_mul's formula), written as q8_1 rows of F (the down projection's input)
+__global__ void k_swiglu_q8(const float * __restrict__ g, const float * __restrict__ u, int F, block_q8_1 * __restrict__ hq) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    const int64_t z = blockIdx.y;
+    if (i >= F) return;   // F % 32 == 0: whole 32-groups exit together
+    const float gg = g[z * F + i];
+    q8_1_store((gg / (1.0f + expf(-gg))) * u[z * F + i], hq + z * (F / 32), i);
+}
+
+// token t = blockIdx.y: out[t] = sum over its K slots, in slot order, of w[t][k] * dn[row] (row = srow[t K + k], null:
+// t K + k), then + sh[t] * sg[t] (llama.cpp: moe_out = the experts' sum; ffn_out = moe_out + shexp * sigmoid gate)
+__global__ void k_moe_out(const float * __restrict__ dn, int K, int n, const float * __restrict__ w, const int * __restrict__ srow,
+                          const float * __restrict__ sh, const float * __restrict__ sg, float * __restrict__ out) {
+    const int i = blockIdx.x * 256 + threadIdx.x, t = blockIdx.y;
+    if (i >= n) return;
+    float a = 0.0f;
+    for (int k = 0; k < K; ++k) {
+        const int64_t row = srow ? srow[t * K + k] : (int64_t) t * K + k;
+        a += w[t * K + k] * dn[row * n + i];
+    }
+    out[(int64_t) t * n + i] = a + sh[(int64_t) t * n + i] * sg[t];
+}
+
 // ---------------------------------------------------------------- host
 
 static std::string L(int il, const char * n) { return "blk." + std::to_string(il) + "." + n; }
@@ -1590,10 +1691,13 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) 
     if (pm_ > 0 && !getenv("G9_PCHUNK")) {   // shrink the chunk until its buffers fit next to the KV cache (+ 1.5 GB spare)
         const size_t hdz = c.head_dim, row = 4 * (6 * E + c.conv_dim() + 2 * c.ssm_inner + 5 * c.n_head * hdz + 2 * c.n_head_kv * hdz + 3 * F +
                            2 * c.key_dim() + 2 * c.ssm_v_heads * c.ssm_state) + 2 * q8_bytes(std::max<int64_t>(F, 2 * E)) + 2 * (F + 2 * F);
-        const size_t fixed = 2 * (2 * F * E * 2) + (512u << 20);   // two fp16 weight slots (gate + up) + attention scores
+        // MoE: K expert rows a token, up to 7 padding rows an expert; the widest GEMM is then an input projection
+        const size_t mrow = (size_t) c.n_expert_used * c.moe_row_bytes() + c.moe_token_bytes();
+        const size_t FW = c.moe ? std::max<size_t>({F, (size_t) c.conv_dim(), (size_t) 2 * c.n_head * hdz}) : F;
+        const size_t fixed = 2 * (2 * FW * E * 2) + (512u << 20) + (size_t) 7 * c.n_expert * c.moe_row_bytes();   // two fp16 weight slots (gate + up) + attention scores
         size_t fr = 0, tot = 0;
         G9_CK(hipMemGetInfo(&fr, &tot));
-        while (pm_ > 2 * (int) NMAX && (size_t) pm_ * row + fixed + (1536u << 20) > fr) pm_ /= 2;
+        while (pm_ > 2 * (int) NMAX && (size_t) pm_ * (row + mrow) + fixed + (1536u << 20) > fr) pm_ /= 2;
     }
     if (pm_ > 0) gemm_ = std::make_unique<Gemm>(st_);
     const size_t NB = std::max<size_t>(std::max<size_t>(NM, BMAX), pm_);   // rows of the token-row buffers
@@ -1607,6 +1711,20 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) 
     qg_.alloc(NB * 2 * c.n_head * hd * 4); kk_.alloc(NB * c.n_head_kv * hd * 4); vv_.alloc(NB * c.n_head_kv * hd * 4);
     q_.alloc(NB * c.n_head * hd * 4); gate_.alloc(NB * c.n_head * hd * 4); ao_.alloc(NB * c.n_head * hd * 4);
     fg_.alloc(NB * F * 4); fu_.alloc(NB * F * 4); fh_.alloc(NB * F * 4);
+    if (c.moe) {
+        const size_t K = c.n_expert_used, FX = c.expert_ff;
+        mnb_ = (int) NB;
+        mrows_max_ = (int) (NB * K + (size_t) 7 * c.n_expert);   // a prefill chunk: each expert's rows padded to 8
+        mlog_.alloc(NB * c.n_expert * 4);
+        msel_.alloc((2 * NB * K + NB) * 4 + 64);
+        myq_.alloc(q8_bytes((int64_t) mrows_max_ * E) + 64);
+        mg_.alloc((size_t) mrows_max_ * FX * 4); mu_.alloc((size_t) mrows_max_ * FX * 4);
+        mhq_.alloc(q8_bytes((int64_t) mrows_max_ * FX) + 64);
+        mdn_.alloc((size_t) mrows_max_ * E * 4);
+        msh_.alloc(NB * E * 4);
+        mrow_.alloc(((size_t) 7 * mrows_max_ + NB * K) * 4);   // row -> token, slot -> row, 3 item lists (<= 2 mrows_max_ ints each)
+        moe_check_ = getenv("G9_MOE_CHECK") != nullptr;
+    }
     logits_.alloc(std::max<size_t>(NM, BMAX) * c.n_vocab * 4);
     hbuf_.alloc(NB * E * 4);
     if (pm_ > 0) gpf_.alloc((size_t) pm_ * (2 * c.key_dim() + 2 * c.ssm_v_heads * c.ssm_state + 2 * c.ssm_v_heads) * 4);   // GDN prefill q k v g out
@@ -1874,19 +1992,148 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
 }
 
 void Qwen35::layer_ffn(int il, int nt) {
-    const QwenConfig & c = c_;
-    const int E = c.n_embd, F = c.n_ff;
-    const DevMat & Wg = M(L(il, "ffn_gate.weight")), & Wu = M(L(il, "ffn_up.weight"));
+    if (c_.moe) { layer_moe(il, nt); return; }
+    ffn_dense(il, nt, "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight", t_.as<float>());
+}
+
+void Qwen35::ffn_dense(int il, int nt, const char * gate, const char * up, const char * down, float * out) {
+    const int E = c_.n_embd;
+    const std::string gn = L(il, gate), un = L(il, up), dn = L(il, down);
+    const DevMat & Wg = M(gn), & Wu = M(un);
+    const int F = (int) Wu.L.N;
     if (nt == 1 && q8_src_ == xn_.as<float>() && mv_q8_glu(Wu, Wg, q8_.p, fh_.as<float>(), st_)) {   // gate + up + SWIGLU in one kernel
-        mv(L(il, "ffn_down.weight"), fh_.as<float>(), F, t_.as<float>());
+        mv(dn, fh_.as<float>(), F, out);
         return;
     }
-    mvm({{L(il, "ffn_gate.weight"), fg_.as<float>()}, {L(il, "ffn_up.weight"), fu_.as<float>()}}, xn_.as<float>(), E, nt);
+    mvm({{gn, fg_.as<float>()}, {un, fu_.as<float>()}}, xn_.as<float>(), E, nt);
     const int n = nt * F;
     if (nt > 1 && mv_q8_glu_ok(Wu, Wg))   // decode() fuses this pair: its epilogue formula
         k_silu_mul_glu<<<(n + 255) / 256, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), fh_.as<float>(), n);
     else k_silu_mul<<<(n + 255) / 256, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), fh_.as<float>(), n);
-    mv(L(il, "ffn_down.weight"), fh_.as<float>(), F, t_.as<float>(), nt);
+    mv(dn, fh_.as<float>(), F, out, nt);
+}
+
+// qwen35moe FFN (llama.cpp src/models/qwen35moe.cpp build_layer_ffn) on xn_ (and its q8_1 in q8_), nt rows, into t_:
+//   router: softmax(ffn_gate_inp . x), top K, weights renormalised (k_moe_route, fp32 throughout)
+//   experts: down_e(silu(gate_e . x) * up_e . x) for the K chosen e; shared expert: the same with *_shexp, scaled by
+//   sigmoid(ffn_gate_inp_shexp . x); t_ = the weighted expert sum + the scaled shared expert
+// nt <= mv_cols_ (decode, forward_n, decode_batch, short MTP runs): the (token, slot) pairs as nt K rows, ids read on
+// the device (mv_q8_ids, no host sync). A prefill chunk: the ids to the host, rows grouped by expert (Inkling::moe).
+void Qwen35::layer_moe(int il, int nt) {
+    const QwenConfig & c = c_;
+    const int E = c.n_embd, F = c.expert_ff, K = c.n_expert_used, NE = c.n_expert, nz = nt * K;
+    const DevMat & Wr = M(L(il, "ffn_gate_inp.weight"));
+    if (Wr.quant()) throw std::runtime_error("qwen35: a quantized router (ffn_gate_inp) is not supported");
+    const DevMat & Wg = M(L(il, "ffn_gate_exps.weight")), & Wu = M(L(il, "ffn_up_exps.weight")), & Wd = M(L(il, "ffn_down_exps.weight"));
+    if (!Wg.quant() || !Wu.quant() || !Wd.quant()) throw std::runtime_error("qwen35: float expert matrices are not supported");
+    const float * x = xn_.as<float>();
+    if (q8_src_ != x) { quantize_q8_1(x, q8_.p, E, nt, st_); q8_src_ = x; }
+    // 1. router logits in fp32 (the file's fp32 / bf16 weights; an fp16 GEMM could reorder near ties), softmax top K
+    mv_f32(Wr, 0, x, E, mlog_.as<float>(), NE, nt, st_);
+    int * ids = msel_.as<int>();
+    float * wts = (float *) (ids + (size_t) mnb_ * K), * sg = wts + (size_t) mnb_ * K;
+    k_moe_route<<<nt, 256, 0, st_>>>(mlog_.as<float>(), NE, K, c.expert_weights_scale, Vv(L(il, "ffn_gate_inp_shexp.weight")), x, E, ids, wts, sg);
+    const int nwe = (int) (q8_bytes(E) / 4);
+    const int * srow = nullptr;
+    auto nogk = [&](const DevMat & W) {
+        return std::runtime_error(std::string("qwen35: no grouped matvec for the ") + ggml_type_name(W.L.type) + (W.L.row ? " ROW" : "") + " experts");
+    };
+    if (nt <= mv_cols_) {
+        // 2a. row z = t K + k: x's q8_1 row of token t (one token: q8_ itself), expert ids[z]
+        const void * y = q8_.p;
+        int64_t yz = 0;
+        if (nt > 1) { k_moe_rows<<<nz, 256, 0, st_>>>((const uint32_t *) q8_.p, nullptr, K, nwe, (uint32_t *) myq_.p); y = myq_.p; yz = E / QK8; }
+        if (!mv_q8_ids(Wg, ids, nz, y, yz, mg_.as<float>(), F, st_)) throw nogk(Wg);
+        if (!mv_q8_ids(Wu, ids, nz, y, yz, mu_.as<float>(), F, st_)) throw nogk(Wu);
+        k_swiglu_q8<<<dim3((F + 255) / 256, nz), 256, 0, st_>>>(mg_.as<float>(), mu_.as<float>(), F, (block_q8_1 *) mhq_.p);
+        if (!mv_q8_ids(Wd, ids, nz, mhq_.p, F / QK8, mdn_.as<float>(), E, st_)) throw nogk(Wd);
+        if (moe_check_ && nt == 1 && n_past_ == 0) {   // debug: each slot against one mv_q8 of its expert, same inputs
+            std::vector<int> hid(K);
+            G9_CK(hipMemcpyAsync(hid.data(), ids, (size_t) K * 4, hipMemcpyDeviceToHost, st_));
+            G9_CK(hipStreamSynchronize(st_));
+            auto chk = [&](const DevMat & W, const char * name, const void * y0, int64_t ys, const float * got, int64_t os) {
+                const int64_t N = W.L.N;
+                DevBuf ref((size_t) N * 4);
+                std::vector<float> a((size_t) N), b((size_t) N);
+                for (int z = 0; z < K; ++z) {
+                    mv_q8(W, hid[z], (const block_q8_1 *) y0 + z * ys, W.L.K / QK8, ref.as<float>(), N, 1, st_);
+                    G9_CK(hipMemcpyAsync(b.data(), ref.p, (size_t) N * 4, hipMemcpyDeviceToHost, st_));
+                    G9_CK(hipMemcpyAsync(a.data(), got + (size_t) z * os, (size_t) N * 4, hipMemcpyDeviceToHost, st_));
+                    G9_CK(hipStreamSynchronize(st_));
+                    float md = 0, mr = 0;
+                    for (int64_t i = 0; i < N; ++i) { md = fmaxf(md, fabsf(a[i] - b[i])); mr = fmaxf(mr, fabsf(b[i])); }
+                    fprintf(stderr, "moe check blk %d %s slot %d expert %d (%s): max diff %g (max %g)\n", il, name, z, hid[z], ggml_type_name(W.L.type), md, mr);
+                }
+            };
+            chk(Wg, "gate", q8_.p, 0, mg_.as<float>(), F);
+            chk(Wu, "up", q8_.p, 0, mu_.as<float>(), F);
+            chk(Wd, "down", mhq_.p, F / QK8, mdn_.as<float>(), E);
+        }
+    } else {
+        // 2b. prefill chunk: rows grouped by expert, each expert's rows padded to 8 (pad rows: token 0, outputs unused), one
+        // launch a matrix over (expert, row tile) items; MMQ items (NVFP4 / Q8_0 experts) as Inkling; per-expert mv_q8
+        // launches when a type has no item kernel (or G9_MOE_LOOP=1)
+        mids_h_.resize(nz);
+        G9_CK(hipMemcpyAsync(mids_h_.data(), ids, (size_t) nz * 4, hipMemcpyDeviceToHost, st_));
+        G9_CK(hipStreamSynchronize(st_));
+        const DevMat * Wm[3] = {&Wg, &Wu, &Wd};
+        static const bool loop = getenv("G9_MOE_LOOP") != nullptr;
+        static const bool mmq = !getenv("G9_MOE_MMQ") || atoi(getenv("G9_MOE_MMQ")) != 0;
+        int step[3];
+        bool items = !loop, mm[3];
+        for (int j = 0; j < 3; ++j) {
+            const int nc = mmq ? mv_mmq_cols(*Wm[j]) : 0;
+            mm[j] = nc > 0;
+            step[j] = nc > 0 ? nc : mv_q8_items_nt(*Wm[j]);
+            items = items && step[j] > 0;
+        }
+        const int PAD = items ? 8 : 1;
+        std::vector<int> cnt(NE, 0), off(NE + 1, 0);
+        for (int i = 0; i < nz; ++i) {
+            if (mids_h_[i] < 0 || mids_h_[i] >= NE) throw std::runtime_error("qwen35: moe: expert id out of range");
+            ++cnt[mids_h_[i]];
+        }
+        for (int e = 0; e < NE; ++e) off[e + 1] = off[e] + (cnt[e] + PAD - 1) / PAD * PAD;
+        const int nr = off[NE];
+        if (nr > mrows_max_) throw std::runtime_error("qwen35: moe rows");
+        // host layout: [row -> token (mrows_max_)][slot -> row (nz)][gate, up, down items (2 mrows_max_ ints each)]
+        mrow_h_.assign((size_t) mrows_max_ + nz + 6 * (size_t) mrows_max_, 0);
+        int * h_tok = mrow_h_.data(), * h_srow = h_tok + mrows_max_, * h_it = h_srow + nz;
+        std::vector<int> fill(off.begin(), off.end() - 1);
+        for (int i = 0; i < nz; ++i) { const int r = fill[mids_h_[i]]++; h_tok[r] = i / K; h_srow[i] = r; }
+        int n_it[3] = {0, 0, 0};
+        if (items)
+            for (int j = 0; j < 3; ++j) {
+                int * hl = h_it + (size_t) j * 2 * mrows_max_;
+                for (int e = 0; e < NE; ++e)
+                    for (int r = off[e]; r < off[e + 1]; r += step[j]) {   // MMQ items carry their row count (e | rows << 16)
+                        hl[2 * n_it[j]] = mm[j] ? e | std::min(step[j], off[e + 1] - r) << 16 : e;
+                        hl[2 * n_it[j] + 1] = r;
+                        ++n_it[j];
+                    }
+            }
+        int * d = mrow_.as<int>();
+        G9_CK(hipMemcpyAsync(d, mrow_h_.data(), mrow_h_.size() * 4, hipMemcpyHostToDevice, st_));
+        const int * rtok = d, * srw = d + mrows_max_, * dit = srw + nz;
+        k_moe_rows<<<nr, 256, 0, st_>>>((const uint32_t *) q8_.p, rtok, K, nwe, (uint32_t *) myq_.p);
+        auto run = [&](int j, const void * y, int64_t ys, float * out, int64_t os) {
+            const DevMat & W = *Wm[j];
+            const int * it = dit + (size_t) j * 2 * mrows_max_;
+            if (items && mm[j]) mv_mmq_items(W, it, n_it[j], y, ys, out, os, st_);
+            else if (items) mv_q8_items(W, it, n_it[j], y, ys, out, os, st_);
+            else
+                for (int e = 0; e < NE; ++e)
+                    if (cnt[e]) mv_q8(W, e, (const char *) y + (size_t) off[e] * ys * Q8_BYTES, ys, out + (size_t) off[e] * os, os, cnt[e], st_);
+        };
+        run(0, myq_.p, E / QK8, mg_.as<float>(), F);
+        run(1, myq_.p, E / QK8, mu_.as<float>(), F);
+        k_swiglu_q8<<<dim3((F + 255) / 256, nr), 256, 0, st_>>>(mg_.as<float>(), mu_.as<float>(), F, (block_q8_1 *) mhq_.p);
+        run(2, mhq_.p, F / QK8, mdn_.as<float>(), E);
+        srow = srw;
+    }
+    // 3. the shared expert (q8_ still holds x: the routed part wrote only its own buffers), then the sum into t_
+    ffn_dense(il, nt, "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight", msh_.as<float>());
+    k_moe_out<<<dim3((E + 255) / 256, nt), 256, 0, st_>>>(mdn_.as<float>(), K, E, wts, srow, msh_.as<float>(), sg, t_.as<float>());
 }
 
 void Qwen35::layer_gdn_n(int il, int nt) {
