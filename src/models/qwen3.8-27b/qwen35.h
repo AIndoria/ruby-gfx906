@@ -22,6 +22,7 @@ struct QwenOptions {
     bool kv_q8 = false;     // q8_0 KV cache (272-byte rows; G9_KV=q8_0 also turns it on)
     int prefill_chunk = 1024;  // batched GEMM prefill: tokens a chunk, halved until it fits in memory (0: off; G9_PCHUNK sets it exactly)
     int n_slots = 1;        // independent sequences, each with its own KV cache, GDN / conv state and MTP h (use_slot)
+    std::string ple_path;   // qwen4exp: the GGUF holding per_layer_token_embd (default: G9_PLE, else the model's split siblings)
 };
 
 class Gemm;
@@ -67,7 +68,8 @@ public:
     void forward_n(const int32_t * toks, int n);
     void commit(int a);                             // keep the first a tokens of the last forward_n (GDN / conv, n_past)
     const float * logits_n(int i) const { return logits_.as<float>() + (size_t) i * c_.n_vocab; }
-    const float * h_n(int i) const { return hbuf_.as<float>() + (size_t) i * c_.n_embd; }
+    const float * h_n(int i) const { return hbuf_.as<float>() + (size_t) i * h_width(); }
+    int h_width() const { return c_.qwen4 ? c_.hcw() : c_.n_embd; }   // floats an MTP h row (qwen4exp: the hc-wide residual)
     bool has_mtp() const { return mtp_on_; }
     std::vector<StateRegion> state_regions();       // recurrent state + the pending MTP h (CheckpointStore)
     void set_n_past(int n) { n_past_ = n; last_n_ = 0; }
@@ -179,6 +181,33 @@ private:
     std::vector<SlotState> park_;          // n_slots entries; park_[slot_] is empty while slot_ is current
     int slot_ = 0;
     void build_commit_table(const std::vector<DevBuf> & ssm, const std::vector<DevBuf> & conv, DevBuf & cl);
+
+    // ---- qwen4exp (QwenConfig::qwen4): qwen4.inc (kernels), qwen4_host.inc (these). DRAFT: one slot, dense QSA (phase 1)
+    const float * q4_decode(int token, const float * embd, const int * pos4);
+    void q4_forward_n(const int32_t * toks, int n);
+    const float * q4_prefill(const int32_t * toks, int n, bool mtp_pairs, float * all_logits);
+    const float * q4_mtp(const float * h, const int32_t * toks, int n, int pos0, bool want_logits, const float * embd);
+    void q4_embed(const float * rows, int nt);                   // host embedding rows -> hres_ (hc copies)
+    void q4_body(int nt, const int pos4[4], int pbase, int mode); // the trunk on hres_ (mode 0 decode, 1 forward_n, 2 prefill):
+                                                                 // h -> hbuf_, the final mixer's output -> xn_
+    void hc_pre(const std::string & p, const float * R, int nt, bool inject);   // mixer p ("blk.N.hc_attn_", "output_hc_", ..) -> xn_ (+ q8_), hinj_
+    void hc_post(int nt);                                        // hres_ += t_ x 2 sigmoid(hinj_)
+    void ple_prep(const int32_t * toks, int n);                  // host: n-gram hash + gather -> pemb_
+    void ple_apply(int nt);                                      // pemb_ -> hres_ (gate, dilated causal conv)
+    void ple_commit(const int32_t * toks, int a);                // conv history + token history after a committed tokens
+    void qsa_index(int il, int nt, int pbase);                   // indexer cache: raw + pooled keys (phase 2 groundwork)
+    std::unique_ptr<GGUFFile> pf_;                               // the file holding per_layer_token_embd (null: the model file)
+    const TensorInfo * pemb_t_ = nullptr;
+    DevBuf hres_, hxn_, hli_, hlo2_, hgate_, hinj_;              // hc residual [NB][hc E]; mixer: norms, down_inject out, silu(lo), gate, inject
+    DevBuf pemb_, pkey_, pval_, pg_, pn_, pconv_;                // PLE: n-gram rows, key, value, gated value, conv input; conv history (2 halves)
+    int pcp_ = 0;                                                // the current pconv_ half
+    std::vector<int32_t> ptok_;                                  // the last ngram - 1 committed tokens, oldest first (-1: none)
+    std::vector<int32_t> fwd_toks_;                              // the last forward_n's tokens (commit feeds the PLE history)
+    std::vector<float> prow_;                                    // host n-gram rows
+    std::vector<DevBuf> ik_, ip_;                                // per attention layer: raw [n_ctx][DI], pooled [n_ctx / P][DI] indexer keys (f16)
+    DevBuf kidx_;
+    bool idx_on_ = false;                                        // G9_QSA_IDX=1: fill the indexer cache (unused until phase 2)
+    bool qsa_dense_ = false;                                     // G9_QSA_DENSE=1: dense past the exact range (not upstream's math)
 };
 
 } // namespace g9

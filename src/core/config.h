@@ -37,6 +37,24 @@ struct QwenConfig {
     float expert_weights_scale = 1.0f;
     bool gate_up_merged = false;   // ffn_gate_up_exps [E, 2 expert_ff, n_expert] (convert --fuse-gate-up-exps): gate rows first
 
+    // qwen4exp (Qwen4-35B-A3B, llama.cpp src/models/qwen4exp.cpp): the qwen35moe blocks (moe = true) plus
+    // - hyper-connections: the residual is hc streams of n_embd; a mixer (hc_*_norm, hc_*_down_inject, hc_*_up) makes
+    //   each block's input, the block output is added back to every stream with weight 2 sigmoid(inject_s); the final
+    //   mixer output_hc_* replaces output_norm; no attn_norm / post_attention_norm
+    // - the GDN gated norm uses sigmoid(z) (qwen35: silu(z)); attn_qkv_gate = attn_qkv | attn_gate rows, ssm_beta_alpha
+    //   = ssm_beta | ssm_alpha rows (row views at load)
+    // - PLE: an n-gram embedding (per_layer_token_embd, file 2, host mmap) added into the residual before ple_layer's mixer
+    // - QSA: the attention layers pick the top idx_topk / idx_pool blocks of idx_pool cells with a small indexer
+    bool qwen4 = false;
+    int hc = 1, hc_rank = 0;                  // streams, mixer low rank (down_inject rows = hc_rank + hc)
+    int ple_layer = -1, ple_ngram = 0, ple_heads_per = 0, ple_conv = 0, ple_dim = 0;
+    int ple_eos = -1, ple_img = -1;
+    std::vector<uint64_t> ple_mult;           // ngram multipliers (uint64 wrapping products)
+    std::vector<int64_t> ple_off, ple_vocab;  // per head: table row offset, rows
+    int idx_heads = 0, idx_dim = 0, idx_topk = 0, idx_pool = 0;   // QSA indexer: heads, head dim, top-k cells, cells a block
+    int ple_heads() const { return (ple_ngram - 1) * ple_heads_per; }
+    int hcw() const { return hc * n_embd; }   // residual floats a token
+
     int head_v_dim() const { return ssm_inner / ssm_v_heads; }
     int key_dim() const { return ssm_state * ssm_k_heads; }
     int conv_dim() const { return 2 * key_dim() + ssm_inner; }

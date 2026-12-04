@@ -61,6 +61,24 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
     }
 }
 
+void Weights::add_row_view(const std::string & src, const std::string & name, int64_t r0, int64_t n) {
+    const DevMat & m = mat(src);
+    if (m.L.n_mat != 1 || r0 < 0 || n < 1 || r0 + n > m.L.N) throw std::runtime_error("weights: bad row view " + name + " of " + src);
+    DevMat v = m;
+    v.L.N = n;
+    if (m.L.row) {
+        v.d = m.d + (size_t) r0 * m.L.row_bytes;
+        v.L.mat_bytes = (size_t) n * m.L.row_bytes;
+    } else {
+        if (r0 % 64) throw std::runtime_error("weights: row view " + name + " not on a 64-row group");
+        v.d = m.d + (size_t) (r0 / 64) * m.L.rg_bytes;
+        v.L.n_rg = (n + 63) / 64;
+        v.L.mat_bytes = (size_t) v.L.n_rg * m.L.rg_bytes;
+    }
+    v.L.bytes = v.L.mat_bytes;
+    mats_[name] = v;
+}
+
 const DevMat * Weights::find_mat(const std::string & n) const { auto it = mats_.find(n); return it == mats_.end() ? nullptr : &it->second; }
 const float * Weights::find_vec(const std::string & n) const { auto it = vecs_.find(n); return it == vecs_.end() ? nullptr : it->second; }
 

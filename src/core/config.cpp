@@ -51,7 +51,8 @@ static int count_blocks(const GGUFFile & f) {
 
 static QwenConfig load_qwen(const GGUFFile & f) {
     QwenConfig c;
-    c.moe = f.arch() == "qwen35moe";
+    c.qwen4 = f.arch() == "qwen4exp";
+    c.moe = f.arch() == "qwen35moe" || c.qwen4;
     c.n_layer_all = (int) f.get_int(".block_count");
     c.n_nextn = (int) f.get_int(".nextn_predict_layers", 0);
     c.n_layer = c.n_layer_all - c.n_nextn;
@@ -136,7 +137,14 @@ static QwenConfig load_qwen(const GGUFFile & f) {
     // shape checks against the tensor table
     for (int il = 0; il < c.n_layer; ++il) {
         const std::string p = "blk." + std::to_string(il) + ".";
-        if (c.is_recr[il]) {
+        if (c.is_recr[il] && c.qwen4) {   // merged qkv | z and beta | alpha (split into row views at load)
+            const TensorInfo & qz = f.at(p + "attn_qkv_gate.weight");
+            need(qz.ne[0] == c.n_embd && qz.ne[1] == c.conv_dim() + c.ssm_inner, p + "attn_qkv_gate shape");
+            need(c.conv_dim() % 64 == 0, "conv_dim % 64 (attn_qkv_gate split at a v4 row group)");
+            need(f.at(p + "ssm_beta_alpha.weight").ne[1] == 2 * c.ssm_v_heads, p + "ssm_beta_alpha shape");
+            need(f.at(p + "ssm_conv1d.weight").ne[0] == c.ssm_conv, p + "conv kernel");
+            need(f.at(p + "ssm_out.weight").ne[0] == c.ssm_inner, p + "ssm_out shape");
+        } else if (c.is_recr[il]) {
             const TensorInfo & qkv = f.at(p + "attn_qkv.weight");
             need(qkv.ne[0] == c.n_embd && qkv.ne[1] == c.conv_dim(), p + "attn_qkv shape");
             need(f.at(p + "attn_gate.weight").ne[1] == c.ssm_inner, p + "attn_gate shape");
@@ -150,6 +158,42 @@ static QwenConfig load_qwen(const GGUFFile & f) {
         ffn_check(il);
     }
     if (c.moe && c.has_mtp) ffn_check(c.n_layer);   // the MTP block has the MoE FFN too
+    if (c.qwen4) {
+        c.hc = (int) f.get_int(".hyper_connection.count");
+        c.hc_rank = (int) f.get_int(".hyper_connection.low_rank");
+        need(c.hc >= 1 && c.hc <= 8, "hyper_connection.count (the mixer kernels take <= 8 streams)");
+        const TensorInfo & di = f.at("blk.0.hc_attn_down_inject.weight");
+        need(di.ne[0] == (int64_t) c.hc * c.n_embd && di.ne[1] == c.hc_rank + c.hc, "hc_attn_down_inject shape");
+        need(f.at("output_hc_up.weight").ne[1] == (int64_t) c.hc * c.n_embd, "output_hc_up shape");
+        // PLE: the block holding ple_key (ple.layers may be a scalar or an array; the tensors decide)
+        for (int il = 0; il < c.n_layer; ++il)
+            if (f.find("blk." + std::to_string(il) + ".ple_key.weight")) { need(c.ple_layer < 0, "PLE in more than one block"); c.ple_layer = il; }
+        if (c.ple_layer >= 0) {
+            c.ple_ngram = (int) f.get_int(".ple.ngram_size");
+            c.ple_heads_per = (int) f.get_int(".ple.heads_per_ngram");
+            c.ple_conv = (int) f.get_int(".ple.conv_kernel");
+            c.ple_dim = (int) f.get_int(".embedding_length_per_layer_input");
+            c.ple_eos = (int) f.get_int(".ple.eos_token_id");
+            c.ple_img = (int) f.get_int(".ple.image_token_id", c.ple_eos);   // upstream: EOS when the key is absent
+            for (int64_t m : f.get_int_arr(".ple.layer_multipliers")) c.ple_mult.push_back((uint64_t) m);
+            c.ple_off = f.get_int_arr(".ple.head_offsets");
+            c.ple_vocab = f.get_int_arr(".ple.head_vocab_sizes");
+            need(c.ple_ngram >= 2 && c.ple_ngram <= 4 && (int) c.ple_mult.size() >= c.ple_ngram, "ple ngram / multipliers");
+            need((int) c.ple_off.size() == c.ple_heads() && (int) c.ple_vocab.size() == c.ple_heads(), "ple heads");
+            need((int64_t) c.ple_heads() * c.ple_dim == c.n_embd, "ple heads x dim != n_embd (ple_key / ple_value input)");
+            need(c.ple_conv >= 1 && c.ple_conv <= 8, "ple conv kernel");
+        }
+        // QSA indexer (compress_ratios: the pool size of the attention layers, 0 for GDN layers)
+        if (f.has(".attention.indexer.head_count")) {
+            c.idx_heads = (int) f.get_int(".attention.indexer.head_count");
+            c.idx_dim = (int) f.get_int(".attention.indexer.key_length");
+            c.idx_topk = (int) f.get_int(".attention.indexer.top_k");
+            for (int64_t r : f.get_int_arr(".attention.compress_ratios")) if (r) { need(!c.idx_pool || c.idx_pool == r, "compress ratios differ"); c.idx_pool = (int) r; }
+            need(c.idx_pool > 0 && c.idx_topk % c.idx_pool == 0, "indexer pool / top_k");
+            need(c.idx_dim == 128 && c.idx_heads <= 8, "indexer kernels built for head dim 128, <= 8 heads");
+        }
+        need(c.n_head / c.n_head_kv <= 8 && c.head_dim == 256, "qwen4 attention: gqa <= 8, head_dim 256");
+    }
     return c;
 }
 
@@ -243,7 +287,7 @@ static InklingConfig load_inkling(const GGUFFile & f) {
 
 ModelConfig load_config(const GGUFFile & f) {
     ModelConfig m;
-    if (f.arch() == "qwen35" || f.arch() == "qwen35moe") {
+    if (f.arch() == "qwen35" || f.arch() == "qwen35moe" || f.arch() == "qwen4exp") {   // qwen4exp: QwenConfig::qwen4
         m.arch = Arch::QWEN35;
         m.qwen = load_qwen(f);
     } else if (f.arch() == "inkling2" || f.arch() == "inkling2_loop") {
@@ -259,7 +303,7 @@ std::string ModelConfig::summary() const {
     std::ostringstream o;
     if (arch == Arch::QWEN35) {
         const auto & c = qwen;
-        o << (c.moe ? "qwen35moe: " : "qwen35: ") << c.n_layer << " layers (+" << c.n_nextn << " nextn, mtp " << (c.has_mtp ? "present" : "absent") << ")"
+        o << (c.qwen4 ? "qwen4exp: " : c.moe ? "qwen35moe: " : "qwen35: ") << c.n_layer << " layers (+" << c.n_nextn << " nextn, mtp " << (c.has_mtp ? "present" : "absent") << ")"
           << ", embd " << c.n_embd << ", ff " << c.n_ff << ", vocab " << c.n_vocab << ", ctx " << c.n_ctx_train << "\n"
           << "  attention: " << c.n_attn_layers() << " layers, " << c.n_head << " q / " << c.n_head_kv << " kv heads x " << c.head_dim
           << ", rope " << c.rope_dims << " dims base " << c.rope_base << " sections [" << c.rope_sections[0] << "," << c.rope_sections[1]
@@ -269,6 +313,10 @@ std::string ModelConfig::summary() const {
           << (c.moe ? "  moe: " + std::to_string(c.n_expert) + " experts, top " + std::to_string(c.n_expert_used) +
                       " (softmax, renormalised), expert ff " + std::to_string(c.expert_ff) + ", shared expert ff " +
                       std::to_string(c.shexp_ff) + " (sigmoid gate)\n" : std::string())
+          << (c.qwen4 ? "  qwen4: " + std::to_string(c.hc) + " hc streams (rank " + std::to_string(c.hc_rank) + "), ple at blk." +
+                        std::to_string(c.ple_layer) + " (" + std::to_string(c.ple_heads()) + " heads x " + std::to_string(c.ple_dim) +
+                        "), indexer " + std::to_string(c.idx_heads) + " x " + std::to_string(c.idx_dim) + " top " +
+                        std::to_string(c.idx_topk) + " pool " + std::to_string(c.idx_pool) + "\n" : std::string())
           << "  state per sequence " << c.gdn_state_bytes() / 1e6 << " MB, f16 KV " << c.kv_bytes_per_token(4, 4) / 1024.0 << " KiB/token"
           << ", eps " << c.eps << "\n  attention blocks:";
         for (int i = 0; i < c.n_layer_all; ++i) if (!c.is_recr[i]) o << " " << i;

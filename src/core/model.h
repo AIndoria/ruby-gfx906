@@ -17,6 +17,9 @@ public:
     void load(const GGUFFile & f, const std::function<bool(const TensorInfo &)> & is_mat,
               const std::function<bool(const TensorInfo &)> & skip, bool verbose = true);
 
+    // rows [r0, r0 + n) of a loaded matrix under a new name (qwen4exp's merged attn_qkv_gate / ssm_beta_alpha). v4: r0
+    // a multiple of 64 (whole row groups, rg-major: v4_word_offset); ROW: any r0. One matrix (no experts).
+    void add_row_view(const std::string & src, const std::string & name, int64_t r0, int64_t n);
     const DevMat & mat(const std::string & name) const;
     const DevMat * find_mat(const std::string & name) const;
     const float * vec(const std::string & name) const;

@@ -334,9 +334,10 @@ private:
                 m.forward_n(&T[a], n);
                 m.commit(n);
                 if (mtp_d_ > 0) {
-                    G9_CK(hipMemcpyAsync(m.hcat(), m.hpend(), E * 4, hipMemcpyDeviceToDevice, st));
-                    if (n > 1) G9_CK(hipMemcpyAsync(m.hcat() + E, m.h_n(0), (size_t) (n - 1) * E * 4, hipMemcpyDeviceToDevice, st));
-                    G9_CK(hipMemcpyAsync(m.hpend(), m.h_n(n - 1), E * 4, hipMemcpyDeviceToDevice, st));
+                    const int HW = m.h_width();   // qwen4exp: the hc-wide residual
+                    G9_CK(hipMemcpyAsync(m.hcat(), m.hpend(), HW * 4, hipMemcpyDeviceToDevice, st));
+                    if (n > 1) G9_CK(hipMemcpyAsync(m.hcat() + HW, m.h_n(0), (size_t) (n - 1) * HW * 4, hipMemcpyDeviceToDevice, st));
+                    G9_CK(hipMemcpyAsync(m.hpend(), m.h_n(n - 1), HW * 4, hipMemcpyDeviceToDevice, st));
                     m.mtp(m.hcat(), &T[a], n, a, false);
                 }
                 nl = n; a += n;
