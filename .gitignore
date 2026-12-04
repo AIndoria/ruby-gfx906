@@ -42,3 +42,4 @@ NIGHT.md
 
 # per-machine dev settings (scripts/run.sh, scripts/build.sh)
 scripts/local.env
+__pycache__/

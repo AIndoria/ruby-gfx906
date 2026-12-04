@@ -37,7 +37,7 @@ release checks are running. Follow along in the [progress thread](https://github
 
 | | v1.0 scope |
 |---|---|
-| Models | Qwen3.8-27B and its fine-tunes, Inkling 2 Mini (UD-Q4_K_XL) and its fine-tune Caveling 2 Mini (Q4_K_M) |
+| Models | Qwen3.8-27B, Inkling 2 Mini (UD-Q4_K_XL), and the tested fine-tunes in [docs/fine-tunes.md](docs/fine-tunes.md) |
 | Decoding | MTP speculative decoding (lossless), GPU sampling |
 | Server | OpenAI-compatible, streaming, tool calls, thinking |
 | Context | Up to 262K, f16 or q8_0 KV cache; q8_0 is the faster one at long context |
@@ -50,12 +50,11 @@ release checks are running. Follow along in the [progress thread](https://github
 - **Done for Inkling 2 Mini:** decode and prefill kernels, a captured decode graph, split attention past 2K keys,
   an optional q8_0 KV cache, MoE prefill on int8 MMQ, chat with thinking and tool calls, and the Caveling 2 Mini
   fine-tune (KLD 0.0046, same top 98 %)
-- **Before v1.0:** a long-context quality check (KLD at 128K+), a sustained-load test, a speed and quality table
-  for popular Qwen and Inkling fine-tunes, then the public release
-- **v1.1:** Qwen3.6-35B-A3B (MoE: groundwork for Qwen 4) and the Qwen3.5-9B family; Qwen's main decode kernel
-  handles several tokens per weight read (cheaper MTP, better scaling to 8 slots), then n-gram drafting; faster
-  Qwen prefill; the image encoder on the GPU; speed fixes for fine-tunes that run slower than llama.cpp
-- **Later:** Qwen 4 when it ships
+- **v1.0:** a long-context quality check (KLD at 128K), a sustained-load test and a
+  [fine-tune table](docs/fine-tunes.md)
+- **v1.1:** Qwen4-35B-A3B first, then the Qwen3.5-9B family; Qwen's main decode kernel handles several tokens per
+  weight read (cheaper MTP, better scaling to 8 slots), then n-gram drafting; faster Qwen prefill; the image
+  encoder on the GPU; more fine-tunes in the table
 
 ## How it works
 

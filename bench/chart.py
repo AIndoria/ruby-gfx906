@@ -272,7 +272,8 @@ def page(data, rows):
     o += ["## Method", "",
           "- Idle GPU, 120 s cool-down, one warm-up run, then two measured runs (see [CONTRIBUTING.md](../CONTRIBUTING.md)).",
           "- Long prefill on the MI50 is power-bound, so 8K prefill is reported from the second, warmed-up run.",
-          "- MTP numbers use a prose prompt; code prompts accept more drafts and run faster.", ""]
+          "- MTP numbers use a 128-token prose prompt. Acceptance depends on the text, so other prompts can be slower "
+          "(Qwen UD-IQ3_XXS: 55.1 on a code prompt, 50.3 on a 256-token prompt).", ""]
     return "\n".join(o)
 
 
