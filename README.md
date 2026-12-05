@@ -30,17 +30,25 @@ an OpenAI-compatible API.
 
 Every kernel is checked against llama.cpp on the same file with a KLD gate, at short context and at 128K.
 
-<a href="https://github.com/G0ldd1/ruby-gfx906/discussions/4">
+<a href="models/qwen4-35b-a3b/README.md">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/qwen4-dark.svg">
-    <img alt="Qwen4-35B-A3B on gfx906, coming in v1.1: on one MI50, 150 tok/s decode with MTP (2.5x llama.cpp), 118 without (2.0x), 1713 tok/s prefill (1.5x)." src="assets/qwen4-light.svg" width="100%">
+    <img alt="New in v1.1: Qwen4-35B-A3B on one MI50. 150 tok/s decode with MTP (2.5x llama.cpp), 118 without (2.0x), 1713 tok/s prefill (1.5x). MTP is lossless, quality matches llama.cpp, more Qwen4 quants coming soon." src="assets/qwen4-light.svg" width="100%">
   </picture>
 </a>
 
-**Qwen4-35B-A3B** is coming in v1.1. On one MI50 32 GB (UD-Q4_K_XL, measured in the same session as llama.cpp
+**Qwen4-35B-A3B** is new in v1.1. On one MI50 32 GB (UD-Q4_K_XL, measured in the same session as llama.cpp
 15dd330): 150 tok/s decode with MTP, 2.5x llama.cpp; 118 tok/s without MTP, 2.0x; 1713 tok/s prefill (pp512),
-1.5x. It isn't released yet: the v1.0 regression run, server testing and a slower first request come first.
-Progress: [Qwen4-35B-A3B progress](https://github.com/G0ldd1/ruby-gfx906/discussions/4).
+1.5x. This release supports the UD-Q4_K_XL file; more Qwen4 quants are coming soon. Details:
+[Qwen4-35B-A3B](models/qwen4-35b-a3b/README.md).
+
+## Help Ruby grow
+
+Ruby is a one-person project. If it's useful to you, please star it and share it with anyone running MI50s or other
+gfx906 cards; that's the best way to help it improve.
+
+Sorry if something doesn't work for you. If you get stuck, hit a bug, or see numbers that don't match, please
+[open an issue](https://github.com/G0ldd1/ruby-gfx906/issues). Every report helps, and I read them all.
 
 ## Speed
 

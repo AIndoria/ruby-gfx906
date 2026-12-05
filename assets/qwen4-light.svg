@@ -1,19 +1,27 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 150" width="960" height="150" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
-<title>Qwen4-35B-A3B on Ruby: faster than llama.cpp, release checks for v1.1</title>
-<rect x="0.5" y="0.5" width="959" height="149" rx="8" fill="#FCFCFB" stroke="#E1E0D9"/>
-<rect x="0" y="0" width="6" height="150" rx="3" fill="#D4143F"/>
-<text x="28" y="40" font-size="12" font-weight="600" letter-spacing="1.2" fill="#D4143F">COMING IN v1.1</text>
-<text x="28" y="70" font-size="24" font-weight="700" fill="#0B0B0B">Qwen4-35B-A3B on gfx906</text>
-<text x="28" y="94" font-size="13" fill="#52514E">One MI50, UD-Q4_K_XL, same session as llama.cpp: decode 150 tok/s with MTP (2.5x), 118 without (2.0x); prefill 1713 tok/s (1.5x).</text>
-<line x1="193.1" y1="122" x2="247.0" y2="122" stroke="#1A7F4B" stroke-width="2"/>
-<circle cx="36.0" cy="122" r="7" fill="#1A7F4B"/><path d="M32.5 122 l2.5 2.5 l4.5 -5" fill="none" stroke="#FCFCFB" stroke-width="2"/>
-<text x="50.0" y="126" font-size="13" font-weight="400" fill="#0B0B0B">Loads and generates</text>
-<line x1="443.7" y1="122" x2="470.0" y2="122" stroke="#1A7F4B" stroke-width="2"/>
-<circle cx="259.0" cy="122" r="7" fill="#1A7F4B"/><path d="M255.5 122 l2.5 2.5 l4.5 -5" fill="none" stroke="#FCFCFB" stroke-width="2"/>
-<text x="273.0" y="126" font-size="13" font-weight="400" fill="#0B0B0B">Matches llama.cpp (KLD)</text>
-<line x1="646.0" y1="122" x2="693.0" y2="122" stroke="#E1E0D9" stroke-width="2"/>
-<circle cx="482.0" cy="122" r="7" fill="#1A7F4B"/><path d="M478.5 122 l2.5 2.5 l4.5 -5" fill="none" stroke="#FCFCFB" stroke-width="2"/>
-<text x="496.0" y="126" font-size="13" font-weight="400" fill="#0B0B0B">2x+ llama.cpp decode</text>
-<circle cx="705.0" cy="122" r="7" fill="none" stroke="#D4143F" stroke-width="2"/><circle cx="705.0" cy="122" r="3" fill="#D4143F"/>
-<text x="719.0" y="126" font-size="13" font-weight="600" fill="#0B0B0B">Release checks, then v1.1</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 250" width="960" height="250" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<title>Qwen4-35B-A3B on Ruby: 150 tok/s decode with MTP (2.5× llama.cpp), 118 without (2.0×), 1713 tok/s prefill (1.5×)</title>
+<rect x="0.5" y="0.5" width="959" height="249" rx="8" fill="#FCFCFB" stroke="#E1E0D9"/>
+<rect x="0" y="0" width="6" height="250" rx="3" fill="#D4143F"/>
+<text x="28" y="38" font-size="12" font-weight="600" letter-spacing="1.2" fill="#D4143F">NEW IN v1.1</text>
+<text x="28" y="70" font-size="28" font-weight="700" fill="#0B0B0B">Qwen4-35B-A3B on one MI50</text>
+<text x="932" y="70" font-size="13" text-anchor="end" fill="#52514E">UD-Q4_K_XL · same session as llama.cpp</text>
+<rect x="28" y="92" width="292" height="118" rx="6" fill="#F4F3EF"/>
+<text x="46" y="120" font-size="13" font-weight="600" fill="#52514E">Decode with MTP</text>
+<text x="46" y="164" fill="#0B0B0B"><tspan font-size="40" font-weight="700">150</tspan><tspan font-size="15" font-weight="600" fill="#52514E" dx="6">tok/s</tspan></text>
+<rect x="232" y="134" width="70" height="30" rx="15" fill="#E3F2EA"/>
+<text x="267" y="154" font-size="16" font-weight="700" text-anchor="middle" fill="#1A7F4B">2.5×</text>
+<text x="46" y="192" font-size="12" fill="#898781">llama.cpp 60.2 tok/s</text>
+<rect x="334" y="92" width="292" height="118" rx="6" fill="#F4F3EF"/>
+<text x="352" y="120" font-size="13" font-weight="600" fill="#52514E">Decode</text>
+<text x="352" y="164" fill="#0B0B0B"><tspan font-size="40" font-weight="700">118</tspan><tspan font-size="15" font-weight="600" fill="#52514E" dx="6">tok/s</tspan></text>
+<rect x="538" y="134" width="70" height="30" rx="15" fill="#E3F2EA"/>
+<text x="573" y="154" font-size="16" font-weight="700" text-anchor="middle" fill="#1A7F4B">2.0×</text>
+<text x="352" y="192" font-size="12" fill="#898781">llama.cpp 60.2 tok/s</text>
+<rect x="640" y="92" width="292" height="118" rx="6" fill="#F4F3EF"/>
+<text x="658" y="120" font-size="13" font-weight="600" fill="#52514E">Prefill, 512 tokens</text>
+<text x="658" y="164" fill="#0B0B0B"><tspan font-size="40" font-weight="700">1713</tspan><tspan font-size="15" font-weight="600" fill="#52514E" dx="6">tok/s</tspan></text>
+<rect x="844" y="134" width="70" height="30" rx="15" fill="#E3F2EA"/>
+<text x="879" y="154" font-size="16" font-weight="700" text-anchor="middle" fill="#1A7F4B">1.5×</text>
+<text x="658" y="192" font-size="12" fill="#898781">llama.cpp 1142 tok/s</text>
+<text x="28" y="232" font-size="13" fill="#52514E">MTP is lossless · quality matches llama.cpp · more Qwen4 quants coming soon</text>
 </svg>
