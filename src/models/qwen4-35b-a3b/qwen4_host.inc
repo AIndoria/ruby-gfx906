@@ -450,7 +450,9 @@ bool Qwen35::q4_moe(int il, int nt) {
 // GDN decode: qkv and z are row views of one matrix (attn_qkv_gate): one launch over all its rows into qkv_ (z right after
 // the conv_dim qkv rows) instead of two. Each row's arithmetic is the same kernel's, so forward_n (two views, NT columns)
 // is unchanged against decode. G9_QKVZ=0: two launches. Returns z (null: not applicable, the caller runs the views).
-float * Qwen35::q4_qkvz(int il) {
+// q4_qkvz_mat: the checks and the one-time tune entry; the merged matrix, or null (not applicable: run the two views).
+// Also the verify's (forward_n) entry point (layer_gdn_n: one mv over nt columns, qkv and z at stride C + inner).
+const DevMat * Qwen35::q4_qkvz_mat(int il) {
     static const bool on = !getenv("G9_QKVZ") || atoi(getenv("G9_QKVZ")) != 0;
     const QwenConfig & c = c_;
     if (!on || !c.qwen4 || !fuse_) return nullptr;   // the unfused GDN path reads z_
@@ -475,7 +477,14 @@ float * Qwen35::q4_qkvz(int il) {
                tune_set("mv_s", std::string(ggml_type_name(Wm->L.type)) + "/" + std::to_string(Wm->L.N) + "x" + std::to_string(Wm->L.K), sq) ? 1 : 0;
         if (rule(Wm->L) != sq) s_ok = 0;
     }
-    if (!s_ok) return nullptr;
+    return s_ok ? Wm : nullptr;
+}
+
+float * Qwen35::q4_qkvz(int il) {
+    const DevMat * Wm = q4_qkvz_mat(il);
+    if (!Wm) return nullptr;
+    const QwenConfig & c = c_;
+    const int64_t C = c.conv_dim();
     const float * x = xn_.as<float>();
     if (q8_src_ != x) { quantize_q8_1(x, q8_.p, c.n_embd, 1, st_); q8_src_ = x; }
     mvq(*Wm, qkv_.as<float>());
