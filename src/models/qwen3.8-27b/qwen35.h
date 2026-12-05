@@ -198,6 +198,10 @@ private:
     hipEvent_t pin_ev_ = nullptr;
     int pin_cap_ = 0;
     void hc_post(int nt);                                        // hres_ += t_ x 2 sigmoid(hinj_)
+    float * q4_inj();                                            // the hinj_ half with the latest inject
+    int hinj_p_ = 0;                                             // hinj_ ping-pong (fused mixer: reads one half, writes the other)
+    bool q4_moe(int il, int nt);                                 // the fused decode MoE (qwen4_host.inc); false: not applicable
+    float * q4_qkvz(int il);                                     // GDN decode qkv + z in one matvec; returns z (null: not applicable)
     void ple_prep(const int32_t * toks, int n);                  // host: the n-gram windows (ple_all_); ple_apply gathers
     void ple_gather();                                           // host: hash + gather of ple_all_ -> pemb_ (overlaps layer 0)
     std::vector<int64_t> ple_all_;                               // ngram - 1 history tokens + the ple_n_ pending ones
