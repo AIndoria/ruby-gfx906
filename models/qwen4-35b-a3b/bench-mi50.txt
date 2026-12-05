@@ -1,0 +1,15 @@
+== 18:29 3a2578e qwen4 MTP verify: batched GDN head and the merged qkv + z matvec; tree: 0 changed
+ruby build ok
+r1 llama.cpp (32 C): pp512 1106.99±15.50  tg128 58.89±0.11  
+r1 ruby pp512 (39 C): run 0: 4.841 s (105.8 tok/s) run 1: 0.298 s (1719.2 tok/s) run 2: 0.298 s (1720.9 tok/s) 
+r1 ruby tg128 mtp 0 (37 C): decode 128 tokens 1.02 s (124.9 tok/s) 
+r1 ruby tg128 mtp 1 (37 C): decode 128 tokens 0.80 s (160.0 tok/s) 
+r2 llama.cpp (37 C): pp512 1153.98±15.39  tg128 59.93±0.08  
+r2 ruby pp512 (39 C): run 0: 1.348 s (379.7 tok/s) run 1: 0.299 s (1711.1 tok/s) run 2: 0.298 s (1717.2 tok/s) 
+r2 ruby tg128 mtp 0 (40 C): decode 128 tokens 1.01 s (127.3 tok/s) 
+r2 ruby tg128 mtp 1 (39 C): decode 128 tokens 0.80 s (160.9 tok/s) 
+r3 llama.cpp (39 C): pp512 1150.30±14.48  tg128 60.66±0.08  
+r3 ruby pp512 (40 C): run 0: 1.364 s (375.5 tok/s) run 1: 0.298 s (1717.8 tok/s) run 2: 0.298 s (1717.9 tok/s) 
+r3 ruby tg128 mtp 0 (40 C): decode 128 tokens 1.01 s (127.2 tok/s) 
+r3 ruby tg128 mtp 1 (40 C): decode 128 tokens 0.80 s (161.0 tok/s) 
+== 18:32 SAME-SESSION DONE

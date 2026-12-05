@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <img alt="v1.0" src="https://img.shields.io/badge/release-v1.0-d4143f">
+  <img alt="v1.1" src="https://img.shields.io/badge/release-v1.1-d4143f">
   <img alt="gfx906" src="https://img.shields.io/badge/GPU-MI50%20%2F%20MI60%20%2F%20Radeon%20VII-d4143f">
   <img alt="ROCm 7.14" src="https://img.shields.io/badge/ROCm-7.14-informational">
   <img alt="tested on MI50 32 GB" src="https://img.shields.io/badge/tested%20on-MI50%2032%20GB-success">
@@ -53,6 +53,9 @@ One Instinct MI50 32 GB, both engines measured in the same session on the same G
 
 | Model | Test | Ruby | llama.cpp | Speed-up | Compared with | Details |
 |---|---|--:|--:|--:|---|---|
+| **Qwen4-35B-A3B** UD-Q4_K_XL | Decode | 127.2 tok/s | 59.9 tok/s | **2.12×** | upstream llama.cpp | [qwen4-35b-a3b](models/qwen4-35b-a3b) |
+| **Qwen4-35B-A3B** UD-Q4_K_XL | Decode with MTP | 160.9 tok/s | 59.9 tok/s | **2.68×** | upstream llama.cpp | [qwen4-35b-a3b](models/qwen4-35b-a3b) |
+| **Qwen4-35B-A3B** UD-Q4_K_XL | Prefill, 512 tokens | 1718 tok/s | 1150 tok/s | **1.49×** | upstream llama.cpp | [qwen4-35b-a3b](models/qwen4-35b-a3b) |
 | **Qwen3.8-27B** UD-IQ3_XXS | Decode | 38.9 tok/s | 30.3 tok/s | **1.28×** | llama.cpp-gfx906 | [qwen3.8-27b](models/qwen3.8-27b) |
 | **Qwen3.8-27B** UD-IQ3_XXS | Decode with MTP | 57.6 tok/s | 30.3 tok/s | **1.90×** | llama.cpp-gfx906 | [qwen3.8-27b](models/qwen3.8-27b) |
 | **Qwen3.8-27B** UD-IQ3_XXS | Prefill, 512 tokens | 336 tok/s | 235 tok/s | **1.43×** | llama.cpp-gfx906 | [qwen3.8-27b](models/qwen3.8-27b) |
@@ -103,9 +106,10 @@ path. That tuning is on hold for now: a Qwen4 27B model is expected soon, and th
 
 Model files are not in this repository; the links go to where each one is published on Hugging Face.
 
-## What's in v1.0
+## What's in v1.1
 
-- **Models:** Qwen3.8-27B (text and images) and Inkling 2 Mini (text; for images use [mi50-playground](https://github.com/G0ldd1/mi50-playground) for
+- **Models:** Qwen4-35B-A3B (new in v1.1: text and MTP, UD-Q4_K_XL, one request at a time), Qwen3.8-27B (text and
+  images) and Inkling 2 Mini (text; for images use [mi50-playground](https://github.com/G0ldd1/mi50-playground) for
   now), plus [7 tested fine-tunes](#fine-tunes) of the two
 - **Speculative decoding:** MTP, lossless (the output is what the model would pick anyway)
 - **Server:** OpenAI-compatible, streaming, tool calls, thinking
@@ -122,6 +126,9 @@ docker run --rm -it --device=/dev/kfd --device=/dev/dri --group-add video \
   --group-add $(getent group render | cut -d: -f3) --security-opt seccomp=unconfined \
   -p 127.0.0.1:8080:8080 -v ~/models:/models -e MODEL=Qwen3.8-27B-UD-IQ3_XXS.gguf ghcr.io/g0ldd1/ruby-gfx906:latest
 ```
+
+For Qwen4-35B-A3B, put both parts of the file in `~/models` and set `MODEL` to the first
+(`Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf`); it needs about 12 GB of free system RAM besides the GPU.
 
 Then point any OpenAI client at `http://127.0.0.1:8080/v1`. The prebuilt image runs on any x86-64 CPU with AVX. To
 tune the CPU side (tokenizer, sampler, image encoder) for your own CPU, build it instead: `docker build -t ruby .` in
@@ -148,10 +155,10 @@ build/bin/g9-server Qwen3.8-27B-UD-IQ3_XXS.gguf --mtp 1
 model across several gfx906 cards: bigger models and quants, and more context. Follow it in
 [Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions).
 
-**Several requests at once for Inkling is coming too.** Qwen already decodes up to 4 requests together (`SLOTS`);
-Inkling serves one at a time for now and queues the rest.
+**Several requests at once for Inkling and Qwen4 is coming too.** Qwen3.8 already decodes up to 4 requests
+together (`SLOTS`); Inkling serves one at a time for now and queues the rest, and Qwen4 needs `SLOTS` unset or 1.
 
-Qwen4-35B-A3B comes first in v1.1, then the Qwen3.5-9B family. Also planned: cheaper MTP (one weight read for several
+More Qwen4-35B-A3B quants come next, then the Qwen3.5-9B family. Also planned: cheaper MTP (one weight read for several
 tokens), n-gram drafting, faster Qwen prefill, and the image encoder on the GPU (v1.0 encodes images on the CPU, a
 few seconds an image).
 
