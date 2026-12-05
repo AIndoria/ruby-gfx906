@@ -687,7 +687,9 @@ int mv_mmq_cols(const DevMat & W) {
     const V4Layout & L = W.L;
     if (L.row || !W.quant() || L.rem != 0 || g_generic) return 0;
     static const bool iq4 = !getenv("G9_MMQ_IQ4") || atoi(getenv("G9_MMQ_IQ4")) != 0;   // 0: IQ4_XS experts on the items matvec
-    const bool kq = L.type == GGML_TYPE_Q4_K || L.type == GGML_TYPE_Q5_K || L.type == GGML_TYPE_Q6_K || (iq4 && L.type == GGML_TYPE_IQ4_XS);
+    static const bool iq3 = !getenv("G9_MMQ_IQ3") || atoi(getenv("G9_MMQ_IQ3")) != 0;   // 0: IQ3_XXS / IQ3_S experts on the items matvec
+    const bool kq = L.type == GGML_TYPE_Q4_K || L.type == GGML_TYPE_Q5_K || L.type == GGML_TYPE_Q6_K || (iq4 && L.type == GGML_TYPE_IQ4_XS) ||
+                    (iq3 && (L.type == GGML_TYPE_IQ3_XXS || L.type == GGML_TYPE_IQ3_S));
     if (L.type != GGML_TYPE_NVFP4 && L.type != GGML_TYPE_Q8_0 && !(kq && g_mmq_k)) return 0;
     if (tune_get(TUNE_MMQ_ON, L.type, L.N, L.K) == 0) return 0;
     const int tv = tune_get(TUNE_MMQ_NC, L.type, L.N, L.K);
@@ -700,7 +702,7 @@ static void launch_mmqk(const DevMat & W, int nc, const int2 * it, int n, const 
     const V4Layout & L = W.L;
     static const int kq_env = getenv("G9_MMQ_KQ") ? atoi(getenv("G9_MMQ_KQ")) : 0;
     const int tk = tune_get(TUNE_MMQ_K, L.type, L.N, L.K);
-    if constexpr (T != GGML_TYPE_IQ4_XS)   // k_mmq_kq: K-quants only
+    if constexpr (T == GGML_TYPE_Q4_K || T == GGML_TYPE_Q5_K || T == GGML_TYPE_Q6_K)   // k_mmq_kq: K-quants only
     if ((tk >= 0 ? tk : kq_env) == 1) {   // k_mmq_kq: 128-row tiles, 256 threads
         for (int i0 = 0; i0 < n; i0 += 65535) {
             const dim3 grid((unsigned) (L.n_rg + 1) / 2, (unsigned) std::min(65535, n - i0)), blk(64, KQ_NW);
@@ -750,6 +752,8 @@ bool mv_mmq_items(const DevMat & W, const int * items, int n, const void * y, in
         case GGML_TYPE_Q5_K:  launch_mmqk<GGML_TYPE_Q5_K>(W, nc, it, n, yb, ys, out, os, s); return true;
         case GGML_TYPE_Q6_K:  launch_mmqk<GGML_TYPE_Q6_K>(W, nc, it, n, yb, ys, out, os, s); return true;
         case GGML_TYPE_IQ4_XS: launch_mmqk<GGML_TYPE_IQ4_XS>(W, nc, it, n, yb, ys, out, os, s); return true;
+        case GGML_TYPE_IQ3_XXS: launch_mmqk<GGML_TYPE_IQ3_XXS>(W, nc, it, n, yb, ys, out, os, s); return true;
+        case GGML_TYPE_IQ3_S: launch_mmqk<GGML_TYPE_IQ3_S>(W, nc, it, n, yb, ys, out, os, s); return true;
         default: return false;
     }
 }

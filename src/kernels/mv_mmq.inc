@@ -292,6 +292,72 @@ template <> struct Mmqk<GGML_TYPE_IQ4_XS> {
     }
 };
 
+// codebook-grid types: the grid sits in LDS (k_mmqk_items loads it), decode takes it as lds
+template <ggml_type T> constexpr int mmqk_lds = 0;
+template <> constexpr int mmqk_lds<GGML_TYPE_IQ3_XXS> = 256;
+template <> constexpr int mmqk_lds<GGML_TYPE_IQ3_S> = 512;
+
+// IQ3_XXS (98 bytes): d (half) @0, qs[64] @2 (grid indices, 8 a sub-block), aux32[8] @66 (4 x 7 sign bits + 4-bit ls).
+// Sub-block j: 8 grid words (4 weights each), signs from aux_j; scale d (ls + 0.5) / 2 (ggml dequant). No mins.
+template <> struct Mmqk<GGML_TYPE_IQ3_XXS> {
+    static constexpr bool ok = true;
+    static __device__ __forceinline__ void decode(const uint32_t * w, int B0, int c, int (&q)[16], float (&s)[4], const uint32_t * lds) {
+        const float d = h2f_bits(rd16_(w, B0));
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int j = 2 * c + k;
+            const uint32_t aux = rd32_(w, B0 + 66 + 4 * j);
+            const uint32_t qa = rd32_(w, B0 + 2 + 8 * j), qb = rd32_(w, B0 + 6 + 8 * j);
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t qq = l < 2 ? qa : qb;
+                const uint32_t s8 = ksigns8(__builtin_amdgcn_ubfe(aux, 7 * l, 7));
+                q[8 * k + 2 * l] = apply_sgn(lds[(qq >> (16 * (l & 1))) & 0xFF], s8 & 15);
+                q[8 * k + 2 * l + 1] = apply_sgn(lds[(qq >> (16 * (l & 1) + 8)) & 0xFF], s8 >> 4);
+            }
+            s[k] = d * (0.5f * (float) (aux >> 28) + 0.25f);
+        }
+        s[2] = s[3] = 0.0f;
+    }
+    static __device__ __forceinline__ void dot(const int (&q)[16], const float (&s)[4], const CAS int * yq, float & acc) {
+        Mmqk<GGML_TYPE_IQ4_XS>::dot(q, s, yq, acc);
+    }
+};
+
+// IQ3_S (110 bytes): d @0, qs[64] @2, qh[8] @66, signs[32] @74, scales[4] @106. Sub-block j: 9-bit indices (qs byte |
+// qh_j bit << 8), sign bytes signs[4j .. 4j + 3]; scale d (1 + 2 sc_j). No mins.
+template <> struct Mmqk<GGML_TYPE_IQ3_S> {
+    static constexpr bool ok = true;
+    static __device__ __forceinline__ void decode(const uint32_t * w, int B0, int c, int (&q)[16], float (&s)[4], const uint32_t * lds) {
+        const float d = h2f_bits(rd16_(w, B0));
+        const uint32_t sc = rd8_(w, B0 + 106 + c);
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int j = 2 * c + k;
+            const uint32_t qh = rd8_(w, B0 + 66 + j), sg = rd32_(w, B0 + 74 + 4 * j);
+            const uint32_t qa = rd32_(w, B0 + 2 + 8 * j), qb = rd32_(w, B0 + 6 + 8 * j);
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t qq = l < 2 ? qa : qb;
+                const uint32_t i1 = ((qq >> (16 * (l & 1))) & 0xFF) | ((qh << (8 - 2 * l)) & 0x100);
+                const uint32_t i2 = ((qq >> (16 * (l & 1) + 8)) & 0xFF) | ((qh << (7 - 2 * l)) & 0x100);
+                const uint32_t sp = (sg >> (8 * l)) & 0xFF;
+                q[8 * k + 2 * l] = apply_sgn(lds[i1], sp & 15);
+                q[8 * k + 2 * l + 1] = apply_sgn(lds[i2], sp >> 4);
+            }
+            s[k] = d * (float) (1 + 2 * (int) ((sc >> (4 * k)) & 0x0F));
+        }
+        s[2] = s[3] = 0.0f;
+    }
+    static __device__ __forceinline__ void dot(const int (&q)[16], const float (&s)[4], const CAS int * yq, float & acc) {
+        Mmqk<GGML_TYPE_IQ4_XS>::dot(q, s, yq, acc);
+    }
+};
+template <ggml_type T> static __device__ __forceinline__ void mmqk_lds_init(uint32_t * lds) {
+    if constexpr (T == GGML_TYPE_IQ3_XXS) for (int i = threadIdx.x; i < 256; i += blockDim.x) lds[i] = iq3xxs_grid[i];
+    if constexpr (T == GGML_TYPE_IQ3_S) for (int i = threadIdx.x; i < 512; i += blockDim.x) lds[i] = iq3s_grid[i];
+}
+
 #undef MQ
 #undef MD
 #undef MS
@@ -317,7 +383,8 @@ static __device__ __forceinline__ void mmqk_load(const uint8_t * sb, int lane, u
 
 // block b of a v4 superblock: decode its 4 chunks, dot each against the nr columns
 template <ggml_type T, int NC, int b>
-static __device__ __forceinline__ void mmqk_block(const uint8_t * sb, int lane, const CAS int * yb, int64_t yc, int nr, float (&acc)[NC]) {
+static __device__ __forceinline__ void mmqk_block(const uint8_t * sb, int lane, const CAS int * yb, int64_t yc, int nr, float (&acc)[NC],
+        const uint32_t * lds) {
     constexpr int BS = QT<T>::bs, W = g_of(BS) * BS / 4;
     constexpr int A = (b * BS / 4) / 4 * 4, END = ((b + 1) * BS + 3) / 4;
     constexpr int NW = (END <= W / 4 * 4 ? (END + 3) / 4 * 4 : END) - A;
@@ -327,7 +394,8 @@ static __device__ __forceinline__ void mmqk_block(const uint8_t * sb, int lane, 
     for (int c = 0; c < 4; ++c) {
         int q[16];
         float s[4];
-        Mmqk<T>::decode(wv, b * BS - 4 * A, c, q, s);
+        if constexpr (mmqk_lds<T> > 0) Mmqk<T>::decode(wv, b * BS - 4 * A, c, q, s, lds);
+        else Mmqk<T>::decode(wv, b * BS - 4 * A, c, q, s);
         const CAS int * yj = yb + (b * 8 + 2 * c) * 9;
 #pragma unroll
         for (int cc = 0; cc < NC / 8; ++cc)
@@ -351,14 +419,17 @@ __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(G9_MMQK
     const uint8_t * base = W0 + (size_t) e * mat_bytes + (size_t) blockIdx.x * rg_bytes;
     const CAS int * y0 = (const CAS int *) (y + (int64_t) r0 * ys);
     const int64_t yc = ys * 9;
+    constexpr int LW = mmqk_lds<T>;
+    __shared__ uint32_t lgrid[LW > 0 ? LW : 1];
+    if constexpr (LW > 0) { mmqk_lds_init<T>(lgrid); __syncthreads(); }
     float acc[NC];
 #pragma unroll
     for (int t = 0; t < NC; ++t) acc[t] = 0.0f;
     for (int j = 0; j < nsb; ++j) {
         const uint8_t * sb = base + (size_t) j * W * 256;
         const CAS int * yj = y0 + (int64_t) j * G * 8 * 9;
-        mmqk_block<T, NC, 0>(sb, lane, yj, yc, nr, acc);
-        if constexpr (G > 1) mmqk_block<T, NC, 1>(sb, lane, yj, yc, nr, acc);
+        mmqk_block<T, NC, 0>(sb, lane, yj, yc, nr, acc, lgrid);
+        if constexpr (G > 1) mmqk_block<T, NC, 1>(sb, lane, yj, yc, nr, acc, lgrid);
         static_assert(G <= 2, "K-quant MMQ: at most 2 blocks a v4 superblock");
     }
     const int row = blockIdx.x * 64 + lane;
