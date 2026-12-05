@@ -1,0 +1,5 @@
+# g9-lab tune table: key type[/NxK] value
+mv_s q8_0 3
+mv_s bf16 3
+mmq_nc q4_K 8
+ks q8_0/260x8192 8

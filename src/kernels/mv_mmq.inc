@@ -252,6 +252,46 @@ template <> struct Mmqk<GGML_TYPE_Q6_K> {
         }
     }
 };
+// IQ4_XS (136 bytes): d (half) @0, scales_h (u16) @2, scales_l[4] @4, qs[128] @8. Sub-block j (32 weights): qs bytes
+// 16j .. 16j + 15, low nibbles = weights 0 .. 15, high = 16 .. 31, each an index into kvalues_iq4nl; scale d (ls_j - 32),
+// ls_j = 4 bits of scales_l[j / 2] | 2 bits of scales_h << 4. Chunk c = sub-blocks 2c, 2c + 1. No mins.
+static __device__ __forceinline__ int iq4nl_lut(uint32_t ix) {   // 4 nibble indices (one a byte) -> 4 int8 values
+    const uint32_t s = ix & 0x07070707u, m = ((ix >> 3) & 0x01010101u) * 0xFFu;
+    const uint32_t lo = __builtin_amdgcn_perm(0xF6EADDCFu, 0xBFAD9881u, s);   // -127 -104 -83 -65 | -49 -35 -22 -10
+    const uint32_t hi = __builtin_amdgcn_perm(0x71594535u, 0x26190D01u, s);   //    1   13  25  38 |  53  69  89 113
+    return (int) ((lo & ~m) | (hi & m));
+}
+template <> struct Mmqk<GGML_TYPE_IQ4_XS> {
+    static constexpr bool ok = true;
+    static __device__ __forceinline__ void decode(const uint32_t * w, int B0, int c, int (&q)[16], float (&s)[4]) {
+        const uint32_t w0 = rd32_(w, B0), sl = rd32_(w, B0 + 4);
+        const float d = h2f_bits(w0 & 0xFFFFu);
+        const uint32_t sh = w0 >> 16;
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int j = 2 * c + k;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t v = rd32_(w, B0 + 8 + 16 * j + 4 * i);
+                q[8 * k + i] = iq4nl_lut(v & 0x0F0F0F0Fu);
+                q[8 * k + 4 + i] = iq4nl_lut((v >> 4) & 0x0F0F0F0Fu);
+            }
+            const int ls = (int) ((sl >> (8 * (j / 2) + 4 * (j % 2))) & 0xFu) | (int) (((sh >> (2 * j)) & 3u) << 4);
+            s[k] = d * (float) (ls - 32);
+        }
+        s[2] = s[3] = 0.0f;
+    }
+    static __device__ __forceinline__ void dot(const int (&q)[16], const float (&s)[4], const CAS int * yq, float & acc) {
+#pragma unroll
+        for (int ib = 0; ib < 2; ++ib) {
+            int t = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) t = __builtin_amdgcn_sdot4(q[8 * ib + i], MQ(ib, i), t, false);
+            acc = fmaf(s[ib] * (float) t, MD(ib), acc);
+        }
+    }
+};
+
 #undef MQ
 #undef MD
 #undef MS
