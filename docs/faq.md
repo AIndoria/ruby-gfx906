@@ -16,6 +16,7 @@ Something broken? See [troubleshooting](troubleshooting.md) first.
 
 | Card | Model | File |
 |---|---|---|
+| 32 GB | **Qwen4-35B-A3B** | UD-Q4_K_XL, both parts (36 GB on disk: 24.5 GB goes on the GPU, the 11.5 GB of per-layer embeddings stay in system RAM) from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF): 161 tok/s decode with MTP, 2.7x llama.cpp |
 | 16 GB | Qwen3.8-27B | `Qwen3.8-27B-UD-IQ3_XXS.gguf` (11 GB) from [unsloth/Qwen3.8-27B-GGUF](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF), with `--kv q8_0` |
 | 32 GB | Qwen3.8-27B | The same UD-IQ3_XXS, or Q4_K_M (16.6 GB) for a little more quality |
 | 32 GB | Inkling 2 Mini | UD-Q4_K_XL (17.6 GB) |
@@ -61,7 +62,8 @@ Any GGUF of a Qwen3.8-27B or Inkling 2 Mini fine-tune should work, as long as it
 quant types Ruby supports. `g9-info MODEL.gguf` checks both. Fine-tunes measured so far are in
 [bench/README.md](../bench/README.md), for example Caveling 2 Mini and a Huihui Qwen3.8-27B Q4_K_M.
 
-Other architectures, including other Qwen sizes, are not supported in v1.0.
+Qwen4-35B-A3B needs a 32 GB card; more of its quants are coming soon. Other architectures, including other Qwen
+sizes, are not supported in v1.1.
 
 A compatibility checker that tells you whether a file works, and how its output compares with llama.cpp, is coming
 soon.
@@ -70,8 +72,8 @@ soon.
 
 Docker, unless you already have a ROCm with gfx906 support. Official ROCm has dropped gfx906; the Docker image
 brings a community ROCm 7.14 build that still has it, so the host only needs the `amdgpu` driver.
-[docs/quickstart.md](quickstart.md) has the steps. There is no prebuilt image yet: you build it yourself, on the
-machine that will run it.
+[docs/quickstart.md](quickstart.md) has the steps. A prebuilt image is on GHCR
+(`docker pull ghcr.io/g0ldd1/ruby-gfx906:latest`); building it yourself tunes the CPU side for your own CPU.
 
 Ruby is developed on Linux. Windows and WSL are untested.
 
@@ -87,9 +89,10 @@ The published speeds come from a cool card. A card that runs hot for a long time
 
 ## How does it compare with llama.cpp?
 
-Ruby loads the same GGUF files. Every kernel has to pass a KLD check against a llama.cpp reference on the same file
+On Qwen4-35B-A3B (UD-Q4_K_XL, one MI50 32 GB, same session as llama.cpp) Ruby decodes at 161 tok/s with MTP, 2.7x
+llama.cpp, and 127 tok/s without, 2.1x; prefill is 1718 tok/s, 1.5x. Ruby loads the same GGUF files. Every kernel has to pass a KLD check against a llama.cpp reference on the same file
 before it ships, so the output should match llama.cpp's closely. The speed-ups are in
 [bench/README.md](../bench/README.md).
 
-Use llama.cpp for other models, other GPUs, several GPUs or CPU offload. Use Ruby for Qwen3.8-27B or Inkling 2 Mini
-on one gfx906 card.
+Use llama.cpp for other models, other GPUs, several GPUs or CPU offload. Use Ruby for Qwen4-35B-A3B, Qwen3.8-27B or
+Inkling 2 Mini on one gfx906 card.
