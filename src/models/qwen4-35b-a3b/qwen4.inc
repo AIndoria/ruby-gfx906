@@ -158,21 +158,21 @@ __global__ void k_ple_hist(const float * __restrict__ hist, const float * __rest
 // is (re)computed whenever its last member is written, so rows rolled back after a rejected draft are recomputed, never
 // kept (open question 4 of the plan, resolved this way).
 
-// raw keys of nt tokens at rows pbase .. : f16. Grid nt, block DI.
-__global__ void k_idx_raw(const float * __restrict__ kr, __half * __restrict__ ik, int pbase, int DI) {
+// raw keys of nt tokens at rows pbase .. : f16, row r at r % R (host KV: a ring). Grid nt, block DI.
+__global__ void k_idx_raw(const float * __restrict__ kr, __half * __restrict__ ik, int pbase, int DI, int R) {
     const int t = blockIdx.x, i = threadIdx.x;
-    ik[(int64_t) (pbase + t) * DI + i] = __float2half(kr[(int64_t) t * DI + i]);
+    ik[(int64_t) ((pbase + t) % R) * DI + i] = __float2half(kr[(int64_t) t * DI + i]);
 }
 
 // pooled keys of blocks j0 .. j0 + gridDim.x - 1 (each complete: rows j P .. j P + P - 1 written). Block DI (= 128) threads.
 // pos: the KV row's RoPE position minus the row (pos_off; image rows: TODO, open question 5). The mean is a sum in
 // member order, then / P (ggml_mean / pool_1d avg: to check against upstream's op, open question 6).
 __global__ void __launch_bounds__(128) k_idx_pool(const __half * __restrict__ ik, const float * __restrict__ kn, __half * __restrict__ ip,
-                                                  int j0, int P, int DI, float eps, RopeP rp, int pos_off) {
+                                                  int j0, int P, int DI, float eps, RopeP rp, int pos_off, int R) {
     __shared__ float sh[128 + 8];
     const int j = j0 + blockIdx.x, t = threadIdx.x;
     float m = 0.0f;
-    for (int r = 0; r < P; ++r) m += __half2float(ik[((int64_t) j * P + r) * DI + t]);
+    for (int r = 0; r < P; ++r) m += __half2float(ik[(((int64_t) j * P + r) % R) * DI + t]);
     m *= 1.0f / (float) P;
     float s = m * m;
 #pragma unroll

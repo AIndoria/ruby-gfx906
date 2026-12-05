@@ -228,22 +228,21 @@ void Qwen35::qsa_index(int il, int nt, int pbase) {
     const QwenConfig & c = c_;
     const int DI = c.idx_dim, P = c.idx_pool;
     mv(L(il, "indexer.k_proj.weight"), xn_.as<float>(), c.n_embd, kidx_.as<float>(), nt);   // BF16: mv_f32, q8_ untouched
-    k_idx_raw<<<nt, DI, 0, st_>>>(kidx_.as<float>(), ik_[il].as<__half>(), pbase, DI);
+    k_idx_raw<<<nt, DI, 0, st_>>>(kidx_.as<float>(), ik_[il].as<__half>(), pbase, DI, qsa_W_);
     const int j0 = pbase / P, j1 = (pbase + nt) / P;
     if (j1 > j0) {
         RopeP rp{powf(c.rope_base, -2.0f / c.rope_dims), c.rope_dims, {c.rope_sections[0], c.rope_sections[1], c.rope_sections[2], c.rope_sections[3]}};
         k_idx_pool<<<j1 - j0, 128, 0, st_>>>(ik_[il].as<__half>(), Vv(L(il, "indexer.k_norm.weight")), ip_[il].as<__half>(), j0, P, DI,
-                                             c.eps, rp, pos_off_);
+                                             c.eps, rp, pos_off_, qsa_W_);
     }
-    // phase 2: q_idx = rope(rms(q_proj . x per head) q_norm); scores sum_h relu(q_h . k_pool) / sqrt(DI) over the
-    // visible blocks; top idx_topk / P blocks; attention over their cells + the tail (k_attn_split<8> on a block list)
+    // the selection itself: q4_attn (qwen4_qsa.inc)
 }
 
 void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode) {
     const QwenConfig & c = c_;
     const int HW = c.hcw();
     const int lim = c.idx_pool > 0 ? c.idx_topk + c.idx_pool - 1 : o_.n_ctx;   // dense == upstream's selection up to here
-    if (pbase + nt > lim && !qsa_dense_)
+    if (pbase + nt > lim && !qsa_dense_ && !qsa_on_)
         throw std::runtime_error("qwen4: past " + std::to_string(lim) + " tokens QSA selects blocks (phase 2, not drafted; G9_QSA_DENSE=1 runs dense)");
     // each block's combine (R += out 2 sigmoid(inject)) runs inside the next mixer's norm (hc_pre bo); PLE needs it first
     const float * pend = nullptr;
@@ -278,6 +277,7 @@ const float * Qwen35::q4_decode(int token, const float * embd, const int * pos4i
     mv(q4_lm(f_), xn_.as<float>(), E, logits_.as<float>());
     if (c.ple_layer >= 0) ple_commit(&tk, 1);
     ++n_past_;
+    kvh_flush();
     return logits_.as<float>();
 }
 
@@ -347,6 +347,7 @@ const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, fl
         if (s + P == n) mv(q4_lm(f_), xn_.as<float>() + (size_t) (P - 1) * E, E, logits_.as<float>(), 1);   // before the MTP pass reuses xn_
         if (mtp_on_ && mtp_pairs) pairs(hbuf_.as<float>(), P, toks + s, n_past_);
         n_past_ += P;
+        kvh_flush();
     }
     last_n_ = 0;
     return logits_.as<float>();
@@ -361,7 +362,7 @@ const float * Qwen35::q4_mtp(const float * h, const int32_t * toks, int n, int p
     if (!mtp_on_) throw std::runtime_error("qwen4: no MTP head loaded");
     if (n < 1 || n > std::max(NMAX, pm_)) throw std::runtime_error("qwen4: mtp 1..NMAX (prefill: chunk) pairs");
     const int lim = c.idx_pool > 0 ? c.idx_topk + c.idx_pool - 1 : o_.n_ctx;
-    if (pos0 + n > lim && !qsa_dense_) throw std::runtime_error("qwen4: MTP past the dense-exact range (QSA phase 2)");
+    if (pos0 + n > lim && !qsa_dense_ && !qsa_on_) throw std::runtime_error("qwen4: MTP past the dense-exact range (QSA phase 2)");
     if (!embd) { for (int i = 0; i < n; ++i) embed_row(f_, *emb_, toks[i], hrow_.data() + (size_t) i * E); embd = hrow_.data(); }
     G9_CK(hipMemcpyAsync(mtpe_.p, embd, (size_t) n * E * 4, hipMemcpyHostToDevice, st_));
     const std::string nx = "blk." + std::to_string(il) + ".nextn.";

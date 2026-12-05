@@ -32,12 +32,18 @@ int main(int argc, char ** argv) {
     bool check_n = false;
     std::string mtp_file, image, mmproj;
     int depth = 0, pp = 0, batch = 0;
-    bool kv_q8 = false;
+    bool kv_q8 = false, kv_host = false, pfile = false;
     SamplerParams sp;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() { return std::string(argv[++i]); };
         if (a == "-p") prompt = next();
+        else if (a == "-f") {   // the prompt from a file (long contexts: argv caps an argument at 128 KB)
+            std::ifstream fp(next(), std::ios::binary);
+            if (!fp) { fprintf(stderr, "g9-gen: cannot read the prompt file\n"); return 1; }
+            std::stringstream ss; ss << fp.rdbuf(); prompt = ss.str(); pfile = true;
+        }
+        else if (a == "--kv-host") kv_host = true;   // qwen4exp: K / V in host RAM, a VRAM cache of the selected blocks
         else if (a == "--chat") chat = true;
         else if (a == "--no-think") think = false;
         else if (a == "--show-prompt") show = true;
@@ -64,6 +70,10 @@ int main(int argc, char ** argv) {
     std::string rendered;
     if (chat) toks = tx.chat_tokens({{"user", prompt}}, true, think, &rendered);
     else { toks = tx.tokenize(prompt, true, true); rendered = prompt; }
+    if (getenv("G9_PROMPT_MAX")) {   // bench: the first N prompt tokens (long-context runs from a text file)
+        const size_t mx = (size_t) std::max(1, atoi(getenv("G9_PROMPT_MAX")));
+        if (toks.size() > mx) toks.resize(mx);
+    }
     if (show) fprintf(stderr, "--- prompt (%zu tokens) ---\n%s\n---\n", toks.size(), rendered.c_str());
     if (getenv("G9_DUMP_IDS")) {   // the prompt token ids, comma separated (feeds other engines the same prompt)
         for (size_t i = 0; i < toks.size(); ++i) fprintf(stderr, "%s%d", i ? "," : "ids: ", (int) toks[i]);
@@ -94,7 +104,7 @@ int main(int argc, char ** argv) {
         for (int32_t t : toks) smp.accept(t);
         m.logits_to_host(lg.data());
         auto t1 = clk::now();
-        if (!chat) printf("%s", prompt.c_str());
+        if (!chat && !pfile) printf("%s", prompt.c_str());
         fflush(stdout);
         int n = 0;
         for (; n < n_gen; ++n) {
@@ -115,6 +125,7 @@ int main(int argc, char ** argv) {
         return 0;
     }
     if (mc.arch != Arch::QWEN35) { fprintf(stderr, "g9-gen: unsupported architecture\n"); return 1; }
+    if (kv_host) setenv("G9_KV_HOST", "1", 1);   // fit_qwen and the constructor read it
     try {
         vram_limit_from_env();
         fit_ctx(fit_qwen(f, mc.qwen, mtp_d > 0, kv_q8, 0, mtp_file), n_ctx, true, batch > 0 ? batch : 1, argv[1]);
@@ -271,7 +282,7 @@ int main(int argc, char ** argv) {
         int32_t y; float yv;
         m.topk_rows(lg0 ? lg0 : m.logits_n(nl - 1), 0, 1, 1, &y, &yv);
         auto t1 = clk::now();
-        if (!chat) printf("%s", prompt.c_str());
+        if (!chat && !pfile) printf("%s", prompt.c_str());
         fflush(stdout);
         // pending MTP pairs: h rows (device, contiguous) and their tokens; the last pair's logits give draft 0
         const float * ph = m.hpend();
@@ -378,7 +389,7 @@ int main(int argc, char ** argv) {
     auto next = [&]() { if (K) m.topk_to_host(K, tki.data(), tkv.data()); else m.logits_to_host(lg.data()); };
     next();
     auto t1 = clk::now();
-    if (!chat) printf("%s", prompt.c_str());
+    if (!chat && !pfile) printf("%s", prompt.c_str());
     fflush(stdout);
     int n = 0;
     for (; n < n_gen; ++n) {
