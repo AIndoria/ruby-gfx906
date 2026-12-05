@@ -31,10 +31,17 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
         const int64_t ps = (int64_t) nt * NL;
         float * io = q4_inj(), * inw = hinj_.as<float>() + (size_t) (hinj_p_ ^ 1) * (hinj_.n / 8);
         const float * nw = Vv(p + "norm.weight");
-        k_q4_hcdown<<<dim3((unsigned) Wd.L.n_rg, 4 * m, nt), 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, R, bo, io, nw, hli_.as<float>(), ps, NL,
-                                                                           hxn_.as<float>(), m, c.eps);
-        k_q4_hcup<<<dim3(E / 64, nt), 256, 0, st_>>>(Wu.mat(0), Wu.L.rg_bytes, hli_.as<float>(), 4 * m, ps, NL, R, bo, io, inject ? inw : nullptr, nw,
-                                                    hxn_.as<float>(), xn_.as<float>(), (block_q8_1 *) q8_.p);
+        const dim3 gd((unsigned) Wd.L.n_rg, 4 * m, nt), gu(E / 64, nt);
+        float * hl = hli_.as<float>(), * sc = hxn_.as<float>(), * xo = xn_.as<float>();
+        block_q8_1 * qo = (block_q8_1 *) q8_.p;
+        float * inn = inject ? inw : nullptr;
+        switch (m) {
+#define Q4_HC_CASE(M_) case M_: \
+            k_q4_hcdown<M_><<<gd, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, R, bo, io, nw, hl, ps, NL, sc, c.eps); \
+            k_q4_hcup<4 * M_><<<gu, 256, 0, st_>>>(Wu.mat(0), Wu.L.rg_bytes, hl, ps, NL, R, bo, io, inn, nw, sc, xo, qo); break;
+        Q4_HC_CASE(1) Q4_HC_CASE(2) Q4_HC_CASE(3) default: Q4_HC_CASE(4)
+#undef Q4_HC_CASE
+        }
         if (inject) hinj_p_ ^= 1;
         q8_src_ = xn_.as<float>();
         return;
@@ -412,8 +419,11 @@ bool Qwen35::q4_moe(int il, int nt) {
     float * wts = (float *) (ids + (size_t) mnb_ * K), * sg = wts + (size_t) mnb_ * K;
     static const bool r1 = !getenv("G9_ROUTE1") || atoi(getenv("G9_ROUTE1")) != 0;   // 0: router and route as 2 launches
     if (r1 && NE <= 256 && nt <= 64)
-        k_q4_router<<<dim3((NE + 3) / 4, nt), 256, 0, st_>>>(Vv(L(il, "ffn_gate_inp.weight")), x, E, NE, mlog_.as<float>(), K, c.expert_weights_scale,
-                                                            Vv(L(il, "ffn_gate_inp_shexp.weight")), ids, wts, sg);
+    {
+        const float * ws = Vv(L(il, "ffn_gate_inp_shexp.weight"));
+        k_q4_router<<<dim3((NE + (ws ? 1 : 0) + 3) / 4, nt), 256, 0, st_>>>(Vv(L(il, "ffn_gate_inp.weight")), x, NE, mlog_.as<float>(), K,
+                                                                           c.expert_weights_scale, ws, ids, wts, sg);
+    }
     else {
         k_router_f32<<<dim3((NE + 3) / 4, nt), 256, 0, st_>>>(Vv(L(il, "ffn_gate_inp.weight")), x, E, NE, mlog_.as<float>());
         k_moe_route2<<<nt, 256, 0, st_>>>(mlog_.as<float>(), NE, K, c.expert_weights_scale, Vv(L(il, "ffn_gate_inp_shexp.weight")), x, E, ids, wts, sg);

@@ -67,10 +67,24 @@ static __device__ __forceinline__ void q8v4_dot(const uint32_t (&w)[17], const i
 // s m + p (the hli_ layout of k_hc_lo2: part[(s m + p) ps + t NL + row]). sc of (t, s) -> scb[t hc + s].
 constexpr int Q4_E = 2048, Q4_HC = 4, Q4_RK = 256;
 
+// The wave's weight superblocks are loaded first (before the norm), so their latency hides behind it.
+template <int m>
 __global__ void __launch_bounds__(256) k_q4_hcdown(const uint8_t * __restrict__ Wd, size_t rg_bytes, const float * __restrict__ R,
         const float * __restrict__ bo, const float * __restrict__ inj, const float * __restrict__ w, float * __restrict__ part, int64_t ps,
-        int NL, float * __restrict__ scb, int m, float eps) {
+        int NL, float * __restrict__ scb, float eps) {
     __shared__ float sh[4];
+    constexpr int NSB = Q4_E / 64, NI = (NSB + 4 * m - 1) / (4 * m);   // superblocks of one stream; a wave's count (max)
+    const int wave = threadIdx.x / 64, lane = threadIdx.x % 64;
+    uint32_t wv[NI][17];
+    {
+        const int s_ = blockIdx.y / m, p_ = blockIdx.y % m;
+        const uint8_t * base = Wd + (size_t) blockIdx.x * rg_bytes;
+#pragma unroll
+        for (int i = 0; i < NI; ++i) {
+            const int js = p_ * 4 + wave + i * 4 * m;
+            if (js < NSB) q8v4_load(base + (size_t) (s_ * NSB + js) * 17 * 256, lane, wv[i]);
+        }
+    }
     __shared__ block_q8_1 yq[Q4_E / 32];
     __shared__ float red[4][64];
     const int t = blockIdx.z, s = blockIdx.y / m, p = blockIdx.y % m, tid = threadIdx.x;
@@ -94,14 +108,11 @@ __global__ void __launch_bounds__(256) k_q4_hcdown(const uint8_t * __restrict__ 
         q8_1_store(sc * v[j] * wr[i], yq, i);
     }
     __syncthreads();
-    const int wave = tid / 64, lane = tid % 64;
-    const uint8_t * base = Wd + (size_t) blockIdx.x * rg_bytes;
     float acc = 0.0f;
-    constexpr int NSB = Q4_E / 64;   // superblocks of one stream
-    for (int js = p * 4 + wave; js < NSB; js += 4 * m) {
-        uint32_t wv[17];
-        q8v4_load(base + (size_t) (s * NSB + js) * 17 * 256, lane, wv);
-        q8v4_dot(wv, (const int *) (yq + 2 * js), acc);
+#pragma unroll
+    for (int i = 0; i < NI; ++i) {
+        const int js = p * 4 + wave + i * 4 * m;
+        if (js < NSB) q8v4_dot(wv[i], (const int *) (yq + 2 * js), acc);
     }
     red[wave][lane] = acc;
     __syncthreads();
@@ -117,42 +128,51 @@ __global__ void __launch_bounds__(256) k_q4_hcdown(const uint8_t * __restrict__ 
 // inj_old); wave s: gate rows s E + c0 .. + 63 (up, K = rank); then R[t][s][c] += bo 2 sigmoid(inj_old) (the combine the
 // down kernel left), xn = sc x w, and the block input x = (sum over s in order of xn sigmoid(gate)) / hc (k_hc_mix's
 // math), fp32 and q8_1.
-__global__ void __launch_bounds__(256) k_q4_hcup(const uint8_t * __restrict__ Wu, size_t rg_bytes, const float * __restrict__ part, int ks,
+// All global loads (weights, the column's R / bo / w, the ks partials) are issued before the first sum.
+template <int ks>
+__global__ void __launch_bounds__(256) k_q4_hcup(const uint8_t * __restrict__ Wu, size_t rg_bytes, const float * __restrict__ part,
         int64_t ps, int NL, float * __restrict__ R, const float * __restrict__ bo, const float * __restrict__ inj_old, float * __restrict__ inj_new,
         const float * __restrict__ w, const float * __restrict__ scb, float * __restrict__ xo, block_q8_1 * __restrict__ qo) {
     __shared__ block_q8_1 yl[Q4_RK / 32];
     __shared__ float gs[Q4_HC][64];
     const int t = blockIdx.y, tid = threadIdx.x;
-    {
-        const float * b = part + (int64_t) t * NL;
-        float a = 0.0f;
-        for (int q = 0; q < ks; ++q) a += b[q * ps + tid];
-        const float v = a * (1.0f / (float) Q4_HC);
-        q8_1_store(v / (1.0f + expf(-v)), yl, tid);
-        if (inj_new && blockIdx.x == 0 && tid < Q4_HC) {
-            float c = 0.0f;
-            for (int q = 0; q < ks; ++q) c += b[q * ps + Q4_RK + tid];
-            inj_new[t * Q4_HC + tid] = c * (1.0f / (float) Q4_HC);
-        }
-    }
-    __syncthreads();
     const int s = tid / 64, lane = tid % 64, c = blockIdx.x * 64 + lane;
-    const uint8_t * base = Wu + (size_t) (s * (Q4_E / 64) + blockIdx.x) * rg_bytes;
-    float g = 0.0f;
+    uint32_t wv[Q4_RK / 64][17];
+    {
+        const uint8_t * base = Wu + (size_t) (s * (Q4_E / 64) + blockIdx.x) * rg_bytes;
 #pragma unroll
-    for (int j = 0; j < Q4_RK / 64; ++j) {
-        uint32_t wv[17];
-        q8v4_load(base + (size_t) j * 17 * 256, lane, wv);
-        q8v4_dot(wv, (const int *) (yl + 2 * j), g);
+        for (int j = 0; j < Q4_RK / 64; ++j) q8v4_load(base + (size_t) j * 17 * 256, lane, wv[j]);
     }
     float * xr = R + ((int64_t) t * Q4_HC + s) * Q4_E + c;
     float x = *xr;
+    const float bov = bo ? bo[(int64_t) t * Q4_E + c] : 0.0f, wc = w[(int64_t) s * Q4_E + c];
+    {
+        const float * b = part + (int64_t) t * NL;
+        float pv[ks];
+#pragma unroll
+        for (int q = 0; q < ks; ++q) pv[q] = b[q * ps + tid];
+        float a = 0.0f;
+#pragma unroll
+        for (int q = 0; q < ks; ++q) a += pv[q];
+        const float v = a * (1.0f / (float) Q4_HC);
+        q8_1_store(v / (1.0f + expf(-v)), yl, tid);
+        if (inj_new && blockIdx.x == 0 && tid < Q4_HC) {
+            float ci = 0.0f;
+#pragma unroll
+            for (int q = 0; q < ks; ++q) ci += b[q * ps + Q4_RK + tid];
+            inj_new[t * Q4_HC + tid] = ci * (1.0f / (float) Q4_HC);
+        }
+    }
+    __syncthreads();
+    float g = 0.0f;
+#pragma unroll
+    for (int j = 0; j < Q4_RK / 64; ++j) q8v4_dot(wv[j], (const int *) (yl + 2 * j), g);
     if (bo) {
         const float wi = 2.0f * (1.0f / (1.0f + expf(-inj_old[t * Q4_HC + s])));
-        x += bo[(int64_t) t * Q4_E + c] * wi;
+        x += bov * wi;
         *xr = x;
     }
-    const float xn = scb[t * Q4_HC + s] * x * w[(int64_t) s * Q4_E + c];
+    const float xn = scb[t * Q4_HC + s] * x * wc;
     gs[s][lane] = xn * (1.0f / (1.0f + expf(-g)));
     __syncthreads();
     if (s == 0) {
@@ -359,18 +379,29 @@ __global__ void __launch_bounds__(576) k_q4_down(const uint8_t * __restrict__ Wd
 // per token, reset by that block) runs k_moe_route2's selection on the logits (read at agent scope: other CUs wrote them).
 __device__ unsigned int q4_route_cnt[64];
 
-__global__ void __launch_bounds__(256) k_q4_router(const float * __restrict__ W, const float * __restrict__ x, int E, int N, float * lg, int K,
+// rows: a wave a row, E = Q4_E, all 8 float4 loads of the row and of x issued before the sums (the loop with a runtime
+// bound waited one memory round trip an iteration); row N (when ws) is the shared-expert gate: sg[t] = sigmoid(ws . x).
+// Grid ((N + (ws ? 1 : 0) + 3) / 4, nt).
+__global__ void __launch_bounds__(256) k_q4_router(const float * __restrict__ W, const float * __restrict__ x, int N, float * lg, int K,
         float scale, const float * __restrict__ ws, int * __restrict__ ids, float * __restrict__ wts, float * __restrict__ sg) {
     const int t = blockIdx.y;
     {
         const int n = blockIdx.x * 4 + threadIdx.x / 64, l = threadIdx.x % 64;
-        if (n < N) {
-            const float * wr = W + (int64_t) n * E, * xr = x + (int64_t) t * E;
+        const float * wr = n < N ? W + (int64_t) n * Q4_E : (n == N ? ws : nullptr);
+        if (wr) {
+            const float4 * w4 = (const float4 *) wr, * x4 = (const float4 *) (x + (int64_t) t * Q4_E);
+            float4 a4[Q4_E / 256], b4[Q4_E / 256];
+#pragma unroll
+            for (int k = 0; k < Q4_E / 256; ++k) { a4[k] = w4[k * 64 + l]; b4[k] = x4[k * 64 + l]; }
             float a = 0.0f;
-            for (int k = l; k < E; k += 64) a += wr[k] * xr[k];
+#pragma unroll
+            for (int k = 0; k < Q4_E / 256; ++k) { a += a4[k].x * b4[k].x; a += a4[k].y * b4[k].y; a += a4[k].z * b4[k].z; a += a4[k].w * b4[k].w; }
 #pragma unroll
             for (int o = 32; o > 0; o >>= 1) a += __shfl_xor(a, o, 64);
-            if (l == 0) lg[(int64_t) t * N + n] = a;
+            if (l == 0) {
+                if (n < N) lg[(int64_t) t * N + n] = a;
+                else sg[t] = 1.0f / (1.0f + expf(-a));
+            }
         }
     }
     __shared__ bool last;
@@ -382,8 +413,7 @@ __global__ void __launch_bounds__(256) k_q4_router(const float * __restrict__ W,
     __threadfence();
     if (threadIdx.x == 0) q4_route_cnt[t] = 0;
     // k_moe_route2's body (n = N experts, block 256)
-    __shared__ float sh[4], pw[32], rv[4];
-    __shared__ int pid[32], ri[4];
+    __shared__ float sh[4];
     const int e = threadIdx.x;
     const float * lgt = lg + (int64_t) t * N;
     ids += t * K; wts += t * K;
@@ -391,32 +421,31 @@ __global__ void __launch_bounds__(256) k_q4_router(const float * __restrict__ W,
     const float mx = block_max<256>(l, sh);
     const float ex = e < N ? expf(l - mx) : 0.0f;
     const float p = ex * (1.0f / block_sum<256>(ex, sh));
-    float key = e < N ? p : -INFINITY;
-    for (int k = 0; k < K; ++k) {
-        float bv = key; int bi = e < N ? e : 0x7fffffff;
-#pragma unroll
-        for (int o = 32; o > 0; o >>= 1) {
-            const float a = __shfl_xor(bv, o, 64); const int ai = __shfl_xor(bi, o, 64);
-            if (a > bv || (a == bv && ai < bi)) { bv = a; bi = ai; }
-        }
-        __syncthreads();
-        if ((e & 63) == 0) { rv[e >> 6] = bv; ri[e >> 6] = bi; }
-        __syncthreads();
-        bv = rv[0]; bi = ri[0];
-        for (int w = 1; w < 4; ++w) if (rv[w] > bv || (rv[w] == bv && ri[w] < bi)) { bv = rv[w]; bi = ri[w]; }
-        if (e == bi) { pid[k] = e; pw[k] = p; key = -INFINITY; }
-    }
+    // top-K in wave 0 alone (no block barriers): lane l holds experts l, l + 64, l + 128, l + 192; the same pick as
+    // k_moe_route2 (largest p, the lower index on ties), the weights normalised by their sum in pick order.
+    __shared__ float pv[256];
+    pv[e] = e < N ? p : -INFINITY;
     __syncthreads();
-    if (e < K) {
-        float s = 0.0f;
-        for (int k = 0; k < K; ++k) s += pw[k];
-        ids[e] = pid[e]; wts[e] = pw[e] / fmaxf(s, 6.103515625e-5f) * scale;
-    }
-    if (ws) {
-        const float * xt = x + (int64_t) t * E;
-        float d = 0.0f;
-        for (int i = e; i < E; i += 256) d += ws[i] * xt[i];
-        d = block_sum<256>(d, sh);
-        if (e == 0) sg[t] = 1.0f / (1.0f + expf(-d));
+    if (e < 64) {
+        float kv[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) kv[j] = pv[e + 64 * j];
+        int myid = 0; float myw = 0.0f, s = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            float bv = kv[0]; int bj = 0;
+#pragma unroll
+            for (int j = 1; j < 4; ++j) if (kv[j] > bv) { bv = kv[j]; bj = j; }
+            int bi = bv == -INFINITY ? 0x7fffffff : e + 64 * bj;
+#pragma unroll
+            for (int o = 32; o > 0; o >>= 1) {
+                const float a = __shfl_xor(bv, o, 64); const int ai = __shfl_xor(bi, o, 64);
+                if (a > bv || (a == bv && ai < bi)) { bv = a; bi = ai; }
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) if (bi == e + 64 * j) kv[j] = -INFINITY;
+            if (e == k) { myid = bi; myw = bv; }
+            s += bv;
+        }
+        if (e < K) { ids[e] = myid; wts[e] = myw / fmaxf(s, 6.103515625e-5f) * scale; }
     }
 }
