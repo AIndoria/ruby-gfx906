@@ -394,7 +394,7 @@ const float * Qwen35::q4_mtp(const float * h, const int32_t * toks, int n, int p
 
 // qwen4 MoE FFN for nt <= mv_cols_ (decode, forward_n) in 3 launches: router + route (k_q4_router), k_q4_gu (experts +
 // shared gate / up / SwiGLU -> q8_1), k_q4_down (experts + shared down + weighted sum -> t_). G9_MOE_FUSE=0: layer_moe's
-// 9-launch path. False when a tensor's type / layout is not the one the kernels take (blk.40's Q5_K shared expert).
+// 9-launch path. False when a tensor's type / layout is not the one the kernels take.
 bool Qwen35::q4_moe(int il, int nt) {
     static const bool on = !getenv("G9_MOE_FUSE") || atoi(getenv("G9_MOE_FUSE")) != 0;
     const QwenConfig & c = c_;
@@ -412,7 +412,10 @@ bool Qwen35::q4_moe(int il, int nt) {
     };
     if (!(tg == GGML_TYPE_Q4_K || tg == GGML_TYPE_Q5_K) || !(td == GGML_TYPE_Q5_K || td == GGML_TYPE_Q6_K)) return false;
     if (!kq(Wg, tg, E, F) || !kq(Wu, tg, E, F) || Wg.L.mat_bytes != Wu.L.mat_bytes || Wg.L.rg_bytes != Wu.L.rg_bytes || !kq(Wd, td, F, E)) return false;
-    if (!q8(Sg, E, F) || !q8(Su, E, F) || !q8(Sd, F, E) || Sg.L.rg_bytes != Su.L.rg_bytes) return false;
+    const ggml_type ts = Sg.L.type;   // the shared expert: Q8_0, or Q5_K (blk.40, the MTP layer)
+    if (ts == GGML_TYPE_Q8_0) { if (!q8(Sg, E, F) || !q8(Su, E, F) || !q8(Sd, F, E)) return false; }
+    else if (ts != GGML_TYPE_Q5_K || !kq(Sg, ts, E, F) || !kq(Su, ts, E, F) || !kq(Sd, ts, F, E)) return false;
+    if (Sg.L.rg_bytes != Su.L.rg_bytes) return false;
     const float * x = xn_.as<float>();
     if (q8_src_ != x) { quantize_q8_1(x, q8_.p, E, nt, st_); q8_src_ = x; }
     int * ids = msel_.as<int>();
@@ -430,18 +433,17 @@ bool Qwen35::q4_moe(int il, int nt) {
     }
     const int nz = nt * K;
     block_q8_1 * hq = (block_q8_1 *) mhq_.p, * shq = (block_q8_1 *) q8b_.p;
-    if (tg == GGML_TYPE_Q4_K)
-        k_q4_gu<GGML_TYPE_Q4_K><<<dim3(F / 64, nz + nt), 512, 0, st_>>>(Wg.d, Wu.d, Wg.L.mat_bytes, Wg.L.rg_bytes, ids, nz, K, (const block_q8_1 *) q8_.p,
-            Sg.mat(0), Su.mat(0), Sg.L.rg_bytes, F, hq, shq);
-    else
-        k_q4_gu<GGML_TYPE_Q5_K><<<dim3(F / 64, nz + nt), 512, 0, st_>>>(Wg.d, Wu.d, Wg.L.mat_bytes, Wg.L.rg_bytes, ids, nz, K, (const block_q8_1 *) q8_.p,
-            Sg.mat(0), Su.mat(0), Sg.L.rg_bytes, F, hq, shq);
-    if (td == GGML_TYPE_Q5_K)
-        k_q4_down<GGML_TYPE_Q5_K><<<dim3(E / 64, nt), 64 * (K + 1), 0, st_>>>(Wd.d, Wd.L.mat_bytes, Wd.L.rg_bytes, ids, wts, sg, K, F, hq, Sd.mat(0),
-            Sd.L.rg_bytes, shq, t_.as<float>());
-    else
-        k_q4_down<GGML_TYPE_Q6_K><<<dim3(E / 64, nt), 64 * (K + 1), 0, st_>>>(Wd.d, Wd.L.mat_bytes, Wd.L.rg_bytes, ids, wts, sg, K, F, hq, Sd.mat(0),
-            Sd.L.rg_bytes, shq, t_.as<float>());
+    const block_q8_1 * y8 = (const block_q8_1 *) q8_.p;
+    float * out = t_.as<float>();
+#define Q4_GU(TG_, TS_) k_q4_gu<TG_, TS_><<<dim3(F / 64, nz + nt), 512, 0, st_>>>(Wg.d, Wu.d, Wg.L.mat_bytes, Wg.L.rg_bytes, ids, nz, K,         y8, Sg.mat(0), Su.mat(0), Sg.L.rg_bytes, F, hq, shq)
+#define Q4_DN(TD_, TS_) k_q4_down<TD_, TS_><<<dim3(E / 64, nt), 64 * (K + 1), 0, st_>>>(Wd.d, Wd.L.mat_bytes, Wd.L.rg_bytes, ids, wts, sg,         K, F, hq, Sd.mat(0), Sd.L.rg_bytes, shq, out)
+    const bool s8 = ts == GGML_TYPE_Q8_0;
+    if (tg == GGML_TYPE_Q4_K) { if (s8) Q4_GU(GGML_TYPE_Q4_K, GGML_TYPE_Q8_0); else Q4_GU(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K); }
+    else { if (s8) Q4_GU(GGML_TYPE_Q5_K, GGML_TYPE_Q8_0); else Q4_GU(GGML_TYPE_Q5_K, GGML_TYPE_Q5_K); }
+    if (td == GGML_TYPE_Q5_K) { if (s8) Q4_DN(GGML_TYPE_Q5_K, GGML_TYPE_Q8_0); else Q4_DN(GGML_TYPE_Q5_K, GGML_TYPE_Q5_K); }
+    else { if (s8) Q4_DN(GGML_TYPE_Q6_K, GGML_TYPE_Q8_0); else Q4_DN(GGML_TYPE_Q6_K, GGML_TYPE_Q5_K); }
+#undef Q4_GU
+#undef Q4_DN
     return true;
 }
 

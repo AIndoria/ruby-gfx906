@@ -67,6 +67,32 @@ static __device__ __forceinline__ void q8v4_dot(const uint32_t (&w)[17], const i
 // s m + p (the hli_ layout of k_hc_lo2: part[(s m + p) ps + t NL + row]). sc of (t, s) -> scb[t hc + s].
 constexpr int Q4_E = 2048, Q4_HC = 4, Q4_RK = 256;
 
+// q8_1 of 8 consecutive values y = elements 8 g .. 8 g + 7 of row (g: the thread's group; the 4 lanes 4 b .. 4 b + 3 of a
+// wave hold block b). q8_1_store's formula (d = amax / 127, q = round(y / d), ds = (d, d sum q)) with 2 + 2 lane
+// shuffles a thread instead of 10 a value (q8_1_store's 5-step butterflies were 2 / 3 of k_q4_hcdown's time).
+static __device__ __forceinline__ void q8_1_store8(const float (&y)[8], block_q8_1 * __restrict__ row, int g) {
+    float amax = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) amax = fmaxf(amax, fabsf(y[k]));
+    amax = fmaxf(amax, __shfl_xor(amax, 1, 64));
+    amax = fmaxf(amax, __shfl_xor(amax, 2, 64));
+    const float d = amax / 127.0f;
+    uint32_t pk[2] = {0u, 0u};
+    int sum = 0;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int8_t q = amax == 0.0f ? 0 : roundf(y[k] / d);
+        sum += q;
+        pk[k / 4] |= (uint32_t) (uint8_t) q << (8 * (k % 4));
+    }
+    sum += __shfl_xor(sum, 1, 64);
+    sum += __shfl_xor(sum, 2, 64);
+    block_q8_1 * b = row + g / 4;
+    uint32_t * qw = (uint32_t *) b->qs + (g % 4) * 2;
+    qw[0] = pk[0]; qw[1] = pk[1];
+    if (g % 4 == 0) b->ds = make_half2(d, d * sum);
+}
+
 // The wave's weight superblocks are loaded first (before the norm), so their latency hides behind it.
 template <int m>
 __global__ void __launch_bounds__(256) k_q4_hcdown(const uint8_t * __restrict__ Wd, size_t rg_bytes, const float * __restrict__ R,
@@ -90,22 +116,30 @@ __global__ void __launch_bounds__(256) k_q4_hcdown(const uint8_t * __restrict__ 
     const int t = blockIdx.z, s = blockIdx.y / m, p = blockIdx.y % m, tid = threadIdx.x;
     const float * xr = R + ((int64_t) t * Q4_HC + s) * Q4_E, * wr = w + (int64_t) s * Q4_E;
     const float wi = bo ? 2.0f * (1.0f / (1.0f + expf(-inj[t * Q4_HC + s]))) : 0.0f;
-    float v[Q4_E / 256];
+    // thread tid: elements 8 tid .. 8 tid + 7 (x, bo and w all loaded before the reduction)
+    static_assert(Q4_E == 8 * 256, "k_q4_hcdown: 8 values a thread");
+    const float4 * x4 = (const float4 *) xr + 2 * tid, * w4 = (const float4 *) wr + 2 * tid;
+    const float4 xa = x4[0], xb = x4[1], wa = w4[0], wb = w4[1];
+    float v[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+    const float wv8[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
+    if (bo) {
+        const float4 * b4 = (const float4 *) (bo + (int64_t) t * Q4_E) + 2 * tid;
+        const float4 ba = b4[0], bb = b4[1];
+        const float bv[8] = {ba.x, ba.y, ba.z, ba.w, bb.x, bb.y, bb.z, bb.w};
+#pragma unroll
+        for (int k = 0; k < 8; ++k) v[k] += bv[k] * wi;
+    }
     float ss = 0.0f;
 #pragma unroll
-    for (int j = 0; j < Q4_E / 256; ++j) {
-        const int i = j * 256 + tid;
-        float x = xr[i];
-        if (bo) x += bo[(int64_t) t * Q4_E + i] * wi;
-        v[j] = x; ss += x * x;
-    }
+    for (int k = 0; k < 8; ++k) ss += v[k] * v[k];
     ss = block_sum<256>(ss, sh);
     const float sc = rsqrtf(ss / Q4_E + eps);
     if (blockIdx.x == 0 && p == 0 && tid == 0) scb[t * Q4_HC + s] = sc;
+    {
+        float y[8];
 #pragma unroll
-    for (int j = 0; j < Q4_E / 256; ++j) {
-        const int i = j * 256 + tid;
-        q8_1_store(sc * v[j] * wr[i], yq, i);
+        for (int k = 0; k < 8; ++k) y[k] = sc * v[k] * wv8[k];
+        q8_1_store8(y, yq, tid);
     }
     __syncthreads();
     float acc = 0.0f;
@@ -284,7 +318,8 @@ static __device__ __forceinline__ void q4_yload(const block_q8_1 * __restrict__ 
 // gate + up + SwiGLU -> q8_1, experts and the shared expert in one launch. Grid (F / 64, nz + nt), block 512 (8 waves).
 // Row z < nz: expert ids[z] of token z / K (TG: the gate / up type, K-quant), else the shared expert (Q8_0) of token
 // z - nz. h = silu(g) u (k_swiglu_q8's formula) -> hq row z (F / 32 blocks) or shq row t.
-template <ggml_type TG>
+// TS: the shared expert's type, Q8_0 (v4 Q8_0, 4 superblocks a wave) or a K-quant (blk.40's Q5_K: one a wave).
+template <ggml_type TG, ggml_type TS>
 __global__ void __launch_bounds__(512) k_q4_gu(const uint8_t * __restrict__ Wg, const uint8_t * __restrict__ Wu, size_t mat_bytes, size_t rg_bytes,
         const int * __restrict__ ids, int nz, int K, const block_q8_1 * __restrict__ y, const uint8_t * __restrict__ Sg, const uint8_t * __restrict__ Su,
         size_t srg_bytes, int F, block_q8_1 * __restrict__ hq, block_q8_1 * __restrict__ shq) {
@@ -301,6 +336,13 @@ __global__ void __launch_bounds__(512) k_q4_gu(const uint8_t * __restrict__ Wg, 
         for (int sb = wave; sb < NSB; sb += 8) {
             kq_sb<TG>(Wg + off + (size_t) sb * W * 256, lane, yi + sb * 8 * G * 9, ysum + sb * 8 * G, ys16 + sb * 16 * G, ag);
             kq_sb<TG>(Wu + off + (size_t) sb * W * 256, lane, yi + sb * 8 * G * 9, ysum + sb * 8 * G, ys16 + sb * 16 * G, au);
+        }
+    } else if constexpr (TS != GGML_TYPE_Q8_0) {
+        constexpr int G = Q4K<TS>::G, W = Q4K<TS>::W, NSB = Q4_E / (256 * G);
+        const size_t off = (size_t) blockIdx.x * srg_bytes;
+        for (int sb = wave; sb < NSB; sb += 8) {
+            kq_sb<TS>(Sg + off + (size_t) sb * W * 256, lane, yi + sb * 8 * G * 9, ysum + sb * 8 * G, ys16 + sb * 16 * G, ag);
+            kq_sb<TS>(Su + off + (size_t) sb * W * 256, lane, yi + sb * 8 * G * 9, ysum + sb * 8 * G, ys16 + sb * 16 * G, au);
         }
     } else {
         const size_t off = (size_t) blockIdx.x * srg_bytes;
@@ -324,7 +366,7 @@ __global__ void __launch_bounds__(512) k_q4_gu(const uint8_t * __restrict__ Wg, 
 
 // down of the K experts and the shared expert + the weighted sum (k_moe_out's math). Grid (E / 64, nt), block 64 (K + 1):
 // wave k < K expert ids[t K + k] (TD: Q5_K / Q6_K), wave K the shared expert (Q8_0); out[t] = sum_k w dn_k + sh sg[t].
-template <ggml_type TD>
+template <ggml_type TD, ggml_type TS>
 __global__ void __launch_bounds__(576) k_q4_down(const uint8_t * __restrict__ Wd, size_t mat_bytes, size_t rg_bytes, const int * __restrict__ ids,
         const float * __restrict__ wts, const float * __restrict__ sg, int K, int F, const block_q8_1 * __restrict__ hq, const uint8_t * __restrict__ Sd,
         size_t srg_bytes, const block_q8_1 * __restrict__ shq, float * __restrict__ out) {
@@ -355,6 +397,12 @@ __global__ void __launch_bounds__(576) k_q4_down(const uint8_t * __restrict__ Wd
 #pragma unroll
         for (int sb = 0; sb < NSB; ++sb)
             kq_sb<TD>(base + (size_t) sb * W * 256, lane, yb + sb * 8 * G * 9, ysum + k * NB + sb * 8 * G, ys16 + 2 * k * NB + sb * 16 * G, a);
+    } else if constexpr (TS != GGML_TYPE_Q8_0) {
+        constexpr int G = Q4K<TS>::G, W = Q4K<TS>::W, NSB = 512 / (256 * G);
+        const uint8_t * base = Sd + (size_t) blockIdx.x * srg_bytes;
+#pragma unroll
+        for (int sb = 0; sb < NSB; ++sb)
+            kq_sb<TS>(base + (size_t) sb * W * 256, lane, yb + sb * 8 * G * 9, ysum + k * NB + sb * 8 * G, ys16 + 2 * k * NB + sb * 16 * G, a);
     } else {
         const uint8_t * base = Sd + (size_t) blockIdx.x * srg_bytes;
 #pragma unroll
