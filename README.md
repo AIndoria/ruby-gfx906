@@ -42,14 +42,6 @@ Every kernel is checked against llama.cpp on the same file with a KLD gate, at s
 1.5x. This release supports the UD-Q4_K_XL file; more Qwen4 quants are coming soon. Details:
 [Qwen4-35B-A3B](models/qwen4-35b-a3b/README.md).
 
-## Help Ruby grow
-
-Ruby is a one-person project. If it's useful to you, please star it and share it with anyone running MI50s or other
-gfx906 cards; that's the best way to help it improve.
-
-Sorry if something doesn't work for you. If you get stuck, hit a bug, or see numbers that don't match, please
-[open an issue](https://github.com/G0ldd1/ruby-gfx906/issues). Every report helps, and I read them all.
-
 ## Speed
 
 <picture>
@@ -166,36 +158,30 @@ few seconds an image).
 ## How it works
 
 Ruby repacks the GGUF weights at load, runs decode, prefill and MTP on its own gfx906 kernels, and serves the
-result over an OpenAI-compatible API. See the [architecture diagram](docs/architecture.md).
+result over an OpenAI-compatible API. [How Ruby runs a model](docs/architecture.md) has the diagram and a map of the
+code.
 
-| Folder | What it holds |
-|---|---|
-| [`models/`](models) | One folder a model: results against llama.cpp, the KLD gate, and scripts to reproduce both |
-| [`src/models/`](src/models) | Each model's forward pass (`qwen3.8-27b/qwen35.hip`, `inkling-2-mini/inkling.hip`) |
-| [`src/kernels/`](src/kernels) | Shared GPU kernels: decode matvecs for the GGUF quant types, MoE expert kernels, int8 prefill GEMMs |
-| [`src/core/`](src/core) | GGUF reader, lossless weight repacking, memory fit check, state checkpoints |
-| [`src/text/`](src/text) | Tokenizer, chat templates, sampler and the CPU image encoder (llama.cpp's CPU code) |
-| [`tools/`](tools) | The server, the KLD gate (`g9-kld`), command-line generation (`g9-gen`) and tests |
-| [`bench/`](bench/README.md) | Every benchmark run over time, with commit and notes |
+## Help and feedback
 
-## Help
+Ruby is a one-person project. If it's useful to you, please star it and share it with anyone running MI50s or other
+gfx906 cards; that's the best way to help it improve.
+
+Sorry if something doesn't work for you. If you get stuck, hit a bug, or see numbers that don't match, please
+[open an issue](https://github.com/G0ldd1/ruby-gfx906/issues). Every report helps, and I read them all. Questions,
+results from your own card and model requests go in [Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions).
 
 - [Troubleshooting](docs/troubleshooting.md): GPU not found, out of memory, model won't load, server unreachable,
   slow speed.
 - [FAQ](docs/faq.md): which file to download, other GPUs, several GPUs, RAM offload, fine-tunes, apps.
 - [Security](SECURITY.md): API key, binding, and how to report a vulnerability.
 
-Questions, results from your own card and model requests go in
-[Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions). Bugs go in Issues. If Ruby saves you time or
-money, you can [support it on Ko-fi](https://ko-fi.com/g0ldd1).
+If Ruby saves you time or money, you can [support it on Ko-fi](https://ko-fi.com/g0ldd1).
 
 ## Credits
 
-Ruby vendors [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT, CPU only) for the GGUF reader, the reference
-dequantisers, the tokenizer, chat templates, the sampler and the image encoder (mtmd, run on the CPU); see
-[third_party/README.md](third_party/README.md) for the version, the local changes and the libraries it brings.
-Ruby's GPU kernels are its own, built on ggml's quant formats, lookup tables and per-block dot products
-(`vecdotq.cuh`). The decode matvec in `src/kernels/mv_row.inc` is ported from the gfx906 patch in
+Ruby vendors [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT) for CPU-side code: the GGUF reader,
+tokenizer, chat templates, sampler and image encoder ([details](third_party/README.md)). The GPU kernels are Ruby's
+own, built on ggml's quant formats; the decode matvec in `src/kernels/mv_row.inc` is ported from
 [mi50-playground](https://github.com/G0ldd1/mi50-playground) and keeps the ggml MIT notice.
 
 ## Licence
