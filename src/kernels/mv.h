@@ -74,7 +74,7 @@ int mv_splits(const DevMat & W);   // a good ks for mv_q8 (1 unless the matrix h
 //   mv_s    waves a block of the matvecs and items (1..8)      ids_s   waves a block of the MoE decode matvecs
 //   ks      split-K of the one-column matvecs (mv_splits)       mmq_on  0: no MMQ items for this type (the matvec items)
 //   mmq_nc  columns an MMQ item (8 / 16 / 32 / 64)
-enum TuneKey { TUNE_MV_S, TUNE_IDS_S, TUNE_KS, TUNE_MMQ_ON, TUNE_MMQ_NC, TUNE_MMQ_K, TUNE_NKEYS };   // mmq_k: K-quant MMQ kernel, 0 k_mmqk_items, 1 k_mmq_kq (llama.cpp tiles)
+enum TuneKey { TUNE_MV_S, TUNE_IDS_S, TUNE_KS, TUNE_MMQ_ON, TUNE_MMQ_NC, TUNE_MMQ_K, TUNE_GKS, TUNE_NKEYS };   // mmq_k: K-quant MMQ kernel, 0 k_mmqk_items, 1 k_mmq_kq (llama.cpp tiles); gks: dense k_mmq split-K
 int tune_get(TuneKey k, ggml_type t, int64_t N = 0, int64_t K = 0);   // -1: unset
 bool tune_set(const std::string & key, const std::string & type, int v, std::string * err = nullptr);   // v < 0: unset
 int tune_load(const std::string & path);   // entries read ("key type value" lines), -1: no file

@@ -679,6 +679,70 @@ __global__ void __launch_bounds__(512) k_gdn_pf_scan(int nt, float * __restrict_
     }
 }
 
+// scan, split by value columns (ruby): a value column's recurrence only reads its own state row, so block (h, y) runs
+// columns y * TB / 16 .. + TB / 16 of head h with k_gdn_pf_scan's lanes and sum order. k, q, v, g come in chunks of TC
+// tokens through LDS, the next chunk loaded into registers while this one runs (the one-step register prefetch left
+// a global load's latency in every step of the serial loop)
+template <int SV, int TB, int TC>
+__global__ void __launch_bounds__(TB) k_gdn_pf_scan_c(int nt, float * __restrict__ S, const float * __restrict__ qs,
+        const float * __restrict__ ks, const float * __restrict__ vs, const float * __restrict__ gs, float * __restrict__ so,
+        int Hk, int H, float scale) {
+    constexpr int LPC = 16, RPL = SV / LPC, CPP = TB / LPC, NKQ = TC * SV / TB;
+    static_assert(TC * SV % TB == 0 && TC * CPP <= TB && 2 * TC <= TB, "scan_c staging");
+    __shared__ float lk[TC][SV], lq[TC][SV], lv[TC][CPP], lg[TC][2];
+    const int t = threadIdx.x, h = blockIdx.x, hk = h % Hk, lc = t % LPC, cb = blockIdx.y * CPP, col = cb + t / LPC;
+    float m[RPL];
+    {
+        const float * row = S + ((int64_t) h * SV + col) * SV;
+#pragma unroll
+        for (int r = 0; r < RPL; ++r) m[r] = row[r * LPC + lc];
+    }
+    float rk[NKQ], rq[NKQ], rv = 0.0f, rg = 0.0f;
+    auto fetch = [&](int c0) {
+#pragma unroll
+        for (int u = 0; u < NKQ; ++u) {
+            const int i = t + TB * u, tk = c0 + i / SV;
+            const int64_t o = ((int64_t) tk * Hk + hk) * SV + i % SV;
+            rk[u] = tk < nt ? ks[o] : 0.0f;
+            rq[u] = tk < nt ? qs[o] : 0.0f;
+        }
+        if (t < TC * CPP) { const int tk = c0 + t / CPP; rv = tk < nt ? vs[((int64_t) tk * H + h) * SV + cb + t % CPP] : 0.0f; }
+        if (t < 2 * TC) { const int tk = c0 + t / 2; rg = tk < nt ? gs[((int64_t) tk * H + h) * 2 + t % 2] : 0.0f; }
+    };
+    fetch(0);
+    for (int c0 = 0; c0 < nt; c0 += TC) {
+        __syncthreads();   // the previous chunk's LDS reads are done
+#pragma unroll
+        for (int u = 0; u < NKQ; ++u) { const int i = t + TB * u; lk[i / SV][i % SV] = rk[u]; lq[i / SV][i % SV] = rq[u]; }
+        if (t < TC * CPP) lv[t / CPP][t % CPP] = rv;
+        if (t < 2 * TC) lg[t / 2][t % 2] = rg;
+        __syncthreads();
+        if (c0 + TC < nt) fetch(c0 + TC);
+        const int n = min(TC, nt - c0);
+        for (int tt = 0; tt < n; ++tt) {
+            float k[RPL], q[RPL];
+#pragma unroll
+            for (int r = 0; r < RPL; ++r) { k[r] = lk[tt][r * LPC + lc]; q[r] = lq[tt][r * LPC + lc]; }
+            const float v = lv[tt][t / LPC], eg = expf(lg[tt][0]), be = lg[tt][1];
+            float kv = 0.0f;
+#pragma unroll
+            for (int r = 0; r < RPL; ++r) kv += m[r] * k[r];
+#pragma unroll
+            for (int o = LPC / 2; o > 0; o >>= 1) kv += __shfl_xor(kv, o, 64);
+            const float delta = (v - eg * kv) * be;
+            float at = 0.0f;
+#pragma unroll
+            for (int r = 0; r < RPL; ++r) { m[r] = eg * m[r] + k[r] * delta; at += m[r] * q[r]; }
+#pragma unroll
+            for (int o = LPC / 2; o > 0; o >>= 1) at += __shfl_xor(at, o, 64);
+            if (lc == 0) so[((int64_t) (c0 + tt) * H + h) * SV + col] = at * scale;
+        }
+    }
+    float * row = S + ((int64_t) h * SV + col) * SV;
+#pragma unroll
+    for (int r = 0; r < RPL; ++r) row[r * LPC + lc] = m[r];
+}
+
 // post: step 5 of k_gdn_head_n (gated rms norm + q8_1) for block (h, tk); SV threads
 template <int SV>
 __global__ void __launch_bounds__(SV) k_gdn_pf_post(const float * __restrict__ so, const float * __restrict__ z,
@@ -2154,7 +2218,15 @@ void Qwen35::layer_moe(int il, int nt) {
     // 1. router logits in fp32 (the file's fp32 / bf16 weights; an fp16 GEMM could reorder near ties), softmax top K
     static const bool rgemm = !getenv("G9_ROUTER_GEMM") || atoi(getenv("G9_ROUTER_GEMM")) != 0;   // prefill: tiled GEMM router (0: the matvec, A/B)
     if (Wr32 && rgemm && nt > mv_cols_ && E % 32 == 0)
-        k_router_gemm<<<dim3((NE + 63) / 64, (nt + 63) / 64), 256, 0, st_>>>(Wr32, x, E, NE, nt, mlog_.as<float>());
+    {   // G9_ROUTER_T=64: 64 x 64 tiles; default 32 x 32 (same sums, 4x the blocks: 256 experts x 512 tokens was 32 blocks)
+        static const int rt = getenv("G9_ROUTER_T") ? atoi(getenv("G9_ROUTER_T")) : 32;   // G9_ROUTER_PF=0: no tile prefetch
+        static const bool rpf = !getenv("G9_ROUTER_PF") || atoi(getenv("G9_ROUTER_PF")) != 0;
+        const dim3 g64((NE + 63) / 64, (nt + 63) / 64), g32((NE + 31) / 32, (nt + 31) / 32);
+        float * lg = mlog_.as<float>();
+        if (rt == 64) { if (rpf) k_router_gemm<64, 64, true><<<g64, 256, 0, st_>>>(Wr32, x, E, NE, nt, lg); else k_router_gemm<64, 64, false><<<g64, 256, 0, st_>>>(Wr32, x, E, NE, nt, lg); }
+        else if (rpf) k_router_gemm<32, 32, true><<<g32, 256, 0, st_>>>(Wr32, x, E, NE, nt, lg);
+        else k_router_gemm<32, 32, false><<<g32, 256, 0, st_>>>(Wr32, x, E, NE, nt, lg);
+    }
     else if (Wr32) k_router_f32<<<dim3((NE + 3) / 4, nt), 256, 0, st_>>>(Wr32, x, E, NE, mlog_.as<float>());
     else mv_f32(*Wrp, 0, x, E, mlog_.as<float>(), NE, nt, st_);
     int * ids = msel_.as<int>();
@@ -2332,7 +2404,12 @@ void Qwen35::layer_gdn_pf(int il, int nt) {
         pre<<<dim3(H, nt), 512, 0, st_>>>(nt, (const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0), E / 32,
             (int64_t) Wa.L.row_bytes, Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkv_.as<float>(), c.conv_dim(), cs + pin * half,
             Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, KD, qs, ks, vs, gs, Hk, H, c.eps, cs + (pin ^ 1) * half);
-        k_gdn_pf_scan<128><<<H, 512, 0, st_>>>(nt, ssm_[il].as<float>(), qs, ks, vs, gs, so, Hk, H, 1.0f / sqrtf((float) SV));
+        static const int stb = getenv("G9_GDN_SCAN") ? atoi(getenv("G9_GDN_SCAN")) : 256;   // 0: one block a head
+        const float isq = 1.0f / sqrtf((float) SV);
+        if (stb == 512) k_gdn_pf_scan_c<128, 512, 16><<<dim3(H, 4), 512, 0, st_>>>(nt, ssm_[il].as<float>(), qs, ks, vs, gs, so, Hk, H, isq);
+        else if (stb == 256) k_gdn_pf_scan_c<128, 256, 8><<<dim3(H, 8), 256, 0, st_>>>(nt, ssm_[il].as<float>(), qs, ks, vs, gs, so, Hk, H, isq);
+        else if (stb == 257) k_gdn_pf_scan_c<128, 256, 16><<<dim3(H, 8), 256, 0, st_>>>(nt, ssm_[il].as<float>(), qs, ks, vs, gs, so, Hk, H, isq);
+        else k_gdn_pf_scan<128><<<H, 512, 0, st_>>>(nt, ssm_[il].as<float>(), qs, ks, vs, gs, so, Hk, H, isq);
         k_gdn_pf_post<128><<<dim3(H, nt), 128, 0, st_>>>(so, z_.as<float>(), Vv(L(il, "ssm_norm.weight")), gn_.as<float>(),
             (block_q8_1 *) q8b_.p, H, c.eps);
     } else {

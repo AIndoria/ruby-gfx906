@@ -265,42 +265,62 @@ __global__ void __launch_bounds__(256) k_router_f32(const float * __restrict__ W
 
 // prefill chunks: the router logits as a tiled fp32 GEMM (64 experts x 64 tokens a block, k steps of 32; 4 x 4 a
 // thread). Two-level sums (32-term tile partials); not bit-equal to k_router_f32 (prefill only, G9_ROUTER_GEMM=0 turns it off; E % 32 == 0).
+template <int BN, int BT, bool PF>   // tile BN experts x BT tokens, 256 threads, (BN / 16) x (BT / 16) outputs a thread; PF: prefetch
 __global__ void __launch_bounds__(256) k_router_gemm(const float * __restrict__ W, const float * __restrict__ x, int E, int N, int nt,
                                                      float * __restrict__ out) {
-    __shared__ float ws[32][65], xs[32][65];
-    const int n0 = blockIdx.x * 64, t0 = blockIdx.y * 64, tid = threadIdx.x, tx = tid % 16, ty = tid / 16;
-    float acc[4][4] = {};
-    for (int k0 = 0; k0 < E; k0 += 32) {
-        float tp[4][4] = {};   // two-level sum: 32-term tile partials, then the running sum
+    constexpr int RN = BN / 16, RT = BT / 16;
+    __shared__ float ws[32][BN + 1], xs[32][BT + 1];
+    const int n0 = blockIdx.x * BN, t0 = blockIdx.y * BT, tid = threadIdx.x, tx = tid % 16, ty = tid / 16;
+    float acc[RN][RT] = {};
+    // the next k tile is loaded into registers while this one is summed (a load, a barrier and a sum a tile left
+    // every tile's global latency exposed); same values, same sums
+    float rw[BN * 32 / 256], rx[BT * 32 / 256];
+    auto fetch = [&](int k0) {
 #pragma unroll
-        for (int l = tid; l < 64 * 32; l += 256) {
-            const int r = l / 32, k = l % 32;
-            ws[k][r] = n0 + r < N ? W[(int64_t) (n0 + r) * E + k0 + k] : 0.0f;
-            xs[k][r] = t0 + r < nt ? x[(int64_t) (t0 + r) * E + k0 + k] : 0.0f;
+        for (int u = 0; u < BN * 32 / 256; ++u) {
+            const int l = tid + 256 * u, r = l / 32, k = l % 32;
+            rw[u] = n0 + r < N ? W[(int64_t) (n0 + r) * E + k0 + k] : 0.0f;
         }
+#pragma unroll
+        for (int u = 0; u < BT * 32 / 256; ++u) {
+            const int l = tid + 256 * u, r = l / 32, k = l % 32;
+            rx[u] = t0 + r < nt ? x[(int64_t) (t0 + r) * E + k0 + k] : 0.0f;
+        }
+    };
+    if (PF) fetch(0);
+    for (int k0 = 0; k0 < E; k0 += 32) {
+        float tp[RN][RT] = {};   // two-level sum: 32-term tile partials, then the running sum
+        if (!PF) fetch(k0);
+#pragma unroll
+        for (int u = 0; u < BN * 32 / 256; ++u) { const int l = tid + 256 * u; ws[l % 32][l / 32] = rw[u]; }
+#pragma unroll
+        for (int u = 0; u < BT * 32 / 256; ++u) { const int l = tid + 256 * u; xs[l % 32][l / 32] = rx[u]; }
         __syncthreads();
+        if (PF && k0 + 32 < E) fetch(k0 + 32);
 #pragma unroll 8
         for (int k = 0; k < 32; ++k) {
-            float a[4], b[4];
+            float a[RN], c[RT];
 #pragma unroll
-            for (int i = 0; i < 4; ++i) { a[i] = ws[k][tx + 16 * i]; b[i] = xs[k][ty + 16 * i]; }
+            for (int i = 0; i < RN; ++i) a[i] = ws[k][tx + 16 * i];
 #pragma unroll
-            for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < RT; ++j) c[j] = xs[k][ty + 16 * j];
 #pragma unroll
-                for (int j = 0; j < 4; ++j) tp[i][j] = fmaf(a[i], b[j], tp[i][j]);
+            for (int i = 0; i < RN; ++i)
+#pragma unroll
+                for (int j = 0; j < RT; ++j) tp[i][j] = fmaf(a[i], c[j], tp[i][j]);
         }
 #pragma unroll
-        for (int i = 0; i < 4; ++i)
+        for (int i = 0; i < RN; ++i)
 #pragma unroll
-            for (int j = 0; j < 4; ++j) acc[i][j] += tp[i][j];
+            for (int j = 0; j < RT; ++j) acc[i][j] += tp[i][j];
         __syncthreads();
     }
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
+    for (int j = 0; j < RT; ++j) {
         const int t = t0 + ty + 16 * j;
         if (t >= nt) continue;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < RN; ++i) {
             const int n = n0 + tx + 16 * i;
             if (n < N) out[(int64_t) t * N + n] = acc[i][j];
         }

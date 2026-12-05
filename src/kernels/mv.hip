@@ -219,7 +219,7 @@ void mv_force_generic(bool on) { g_generic = on; }
 static int g_tune[TUNE_NKEYS][GGML_TYPE_COUNT];
 static std::unordered_map<uint64_t, int> g_tune_shape;   // (key, type, N, K) entries
 static bool g_tune_init = [] { for (auto & r : g_tune) for (int & v : r) v = -1; return true; }();
-static const char * const g_tune_names[TUNE_NKEYS] = {"mv_s", "ids_s", "ks", "mmq_on", "mmq_nc", "mmq_k"};
+static const char * const g_tune_names[TUNE_NKEYS] = {"mv_s", "ids_s", "ks", "mmq_on", "mmq_nc", "mmq_k", "gks"};
 static uint64_t tune_shape_key(int k, int t, int64_t N, int64_t K) {
     return (uint64_t) k << 56 | (uint64_t) t << 48 | ((uint64_t) N & 0xFFFFFF) << 24 | ((uint64_t) K & 0xFFFFFF);
 }
