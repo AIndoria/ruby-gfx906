@@ -12,3 +12,25 @@ to reproduce both.
 [`kld.sh`](kld.sh) is the quality gate for any file; each folder's `bench.sh` runs its speed comparison. Every run
 over time is in [bench/](../bench/README.md). Model files are not in this repository: each folder links to where
 its file is published.
+
+## Quality
+
+Mean KL divergence of Ruby's next-token distribution against llama.cpp's on the same file, with how often both pick
+the same top token. 0 is identical. The gate is a KLD of at most 0.01 and the same top token at least 95 % of the
+time; every file below passes. Qwen4-35B-A3B's own quantisation noise is
+larger (llama.cpp differs from itself by 0.018), so its gate is relative to that noise; see [its page](qwen4-35b-a3b).
+Decode feeds one token at a time, prefill a whole prompt at once.
+
+| Model | File | Decode KLD (same top) | Prefill KLD (same top) | 128K decode KLD (same top) | 128K prefill KLD (same top) |
+|---|---|--:|--:|--:|--:|
+| Qwen4-35B-A3B | [unsloth UD-Q4_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | 0.01641 (96.1 %) | 0.01757 (96.0 %) | | |
+| Qwen3.8-27B | [unsloth UD-IQ3_XXS](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) | 0.00052 (98.0 %) | 0.00049 (98.4 %) | 0.00311 (98.9 %) | 0.00315 (98.6 %) |
+| Qwen3.8-27B | [GSQ-RCO IQ2_S](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF) | 0.00033 (98.8 %) | 0.00034 (99.1 %) | | |
+| Qwen3.8-27B | [GSQ-RCO IQ3_XXS](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF) | 0.00045 (98.0 %) | 0.00045 (98.3 %) | | |
+| Qwen3.8-27B | Huihui abliterated UD-DW-Q4_K_M | 0.00045 (99.2 %) | 0.00047 (98.7 %) | | |
+| Inkling 2 Mini | [unsloth UD-Q4_K_XL](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) | 0.00589 (97.2 %) | 0.00541 (97.1 %) | 0.00278 (99.1 %) | 0.00284 (99.2 %) |
+| Inkling 2 Mini | [GSQ-RCO IQ3_S](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) | 0.00532 (96.4 %) | 0.00479 (96.8 %) | | |
+
+Short context is 4 × 512 tokens; 128K is one 131,072-token window, scored at its end.
+
+Fine-tunes that pass the same checks: [docs/fine-tunes.md](../docs/fine-tunes.md).
