@@ -20,6 +20,7 @@ struct QwenOptions {
     bool load_mtp = true;
     std::string mtp_path;   // a GGUF holding blk.<n_layer> (nextn), for files without one
     bool kv_q8 = false;     // q8_0 KV cache (272-byte rows; G9_KV=q8_0 also turns it on)
+    bool kv_host = false;   // qwen4exp: K / V in pinned host RAM, a VRAM cache of the selected blocks (G9_KV_HOST=1 also)
     int prefill_chunk = 1024;  // batched GEMM prefill: tokens a chunk, halved until it fits in memory (0: off; G9_PCHUNK sets it exactly)
     int n_slots = 1;        // independent sequences, each with its own KV cache, GDN / conv state and MTP h (use_slot)
     std::string ple_path;   // qwen4exp: the GGUF holding per_layer_token_embd (default: G9_PLE, else the model's split siblings)
@@ -72,7 +73,7 @@ public:
     int h_width() const { return c_.qwen4 ? c_.hcw() : c_.n_embd; }   // floats an MTP h row (qwen4exp: the hc-wide residual)
     bool has_mtp() const { return mtp_on_; }
     std::vector<StateRegion> state_regions();       // recurrent state + the pending MTP h (CheckpointStore)
-    void set_n_past(int n) { n_past_ = n; last_n_ = 0; }
+    void set_n_past(int n) { n_past_ = n; last_n_ = 0; if (kvh_) kvh_rewind(n); }   // host KV: rows past n come from the ring again
     void bench_depth(int n);                        // bench only: n zero KV rows before the prompt (attention cost of depth n)   // after restoring a checkpoint taken at n tokens
     // the MTP head on n (1..NMAX) pairs (h rows on the device, n_embd apart; tokens) at MTP positions pos0 ..
     // pos0 + n - 1 (its own KV cache). Leaves the last pair's shared-head-normed hidden in mtp_h(); returns the
@@ -223,6 +224,35 @@ private:
     DevBuf kidx_;
     bool idx_on_ = false;                                        // G9_QSA_IDX=1: fill the indexer cache (unused until phase 2)
     bool qsa_dense_ = false;                                     // G9_QSA_DENSE=1: dense past the exact range (not upstream's math)
+    // QSA selection past the dense-exact range and the host-RAM KV cache (qwen4_qsa.inc)
+    bool q4_attn(int il, const int pos4[4], int nt, int pbase);  // layer_attn's QSA path; false: every token in the dense range
+    void qsa_init(const QwenOptions & o, size_t NB);
+    void qsa_free();
+    void qsa_attn_q(int il, int qt0, int a, int n);
+    void qsa_bench_depth(int n);
+    bool kvh_get(int il, int a, int n);
+    void kvh_reset();
+    void kvh_flush();
+    void kvh_rewind(int n);
+    static bool qsa_kv_host_env();
+    static int qsa_half(const QwenOptions & o);
+    static int qsa_slots();
+    static int qsa_group();
+public:
+    static size_t qsa_kv_rows(const QwenConfig & c, const QwenOptions & o);   // rows of an attention layer's K / V buffers
+    bool kv_host() const { return kvh_; }
+private:
+    bool qsa_on_ = false;                                        // selection past the dense-exact range (n_ctx > top_k + P - 1; G9_QSA=0: off)
+    bool kvh_ = false;                                           // host KV (G9_KV_HOST=1, QwenOptions::kv_host)
+    int qsa_kb_ = 0, qsa_H_ = 0, qsa_W_ = 0, qsa_S_ = 0;         // blocks picked; host KV ring half / ring rows (n_ctx without host KV) / cache slots
+    int64_t qsa_ldsc_ = 0;
+    int qsa_ldsel_ = 0;
+    DevBuf qir_, qiq_, qsc_, qsel_, qpart_;                      // indexer q (raw, normed + rotated), scores, lists, attention partials
+    std::vector<uint8_t *> hk_, hv_, hik_, hkd_, hvd_;           // host KV: pinned K / V / raw indexer rows (n_ctx), device views
+    std::vector<DevBuf> kmap_, krev_, kstamp_;                   // host KV per layer: block -> slot, slot -> block, slot's last step
+    DevBuf kneed_, kst_, kmiss_;
+    int * kflag_ = nullptr;                                      // pinned copy of kst_
+    int kstep_ = 0, hc_ = 0;                                     // host KV: step counter; rows [0, hc_) are in host RAM
 };
 
 } // namespace g9

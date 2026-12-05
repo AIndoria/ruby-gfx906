@@ -2074,14 +2074,14 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) 
         if (!mf_->find(pre + "nextn.eh_proj.weight")) throw std::runtime_error("qwen35: " + o.mtp_path + " has no " + pre + "nextn block");
         mw_.load(*mf_, [](const TensorInfo & t) { return t.n_dims >= 2; },
                  [&](const TensorInfo & t) { return t.name.rfind(pre, 0) != 0; });
-        kv_k_[c.n_layer].alloc((size_t) o.n_ctx * c.n_head_kv * kv_rb_);
-        kv_v_[c.n_layer].alloc((size_t) o.n_ctx * c.n_head_kv * kv_rb_);
+        kv_k_[c.n_layer].alloc(qsa_kv_rows(c, o) * c.n_head_kv * kv_rb_);
+        kv_v_[c.n_layer].alloc(qsa_kv_rows(c, o) * c.n_head_kv * kv_rb_);
     }
     for (int il = 0; il < c.n_layer_all; ++il) {
         if (!c.is_recr[il]) {
             if (il >= c.n_layer && !o.load_mtp) continue;
-            kv_k_[il].alloc((size_t) o.n_ctx * c.n_head_kv * kv_rb_);
-            kv_v_[il].alloc((size_t) o.n_ctx * c.n_head_kv * kv_rb_);
+            kv_k_[il].alloc(qsa_kv_rows(c, o) * c.n_head_kv * kv_rb_);
+            kv_v_[il].alloc(qsa_kv_rows(c, o) * c.n_head_kv * kv_rb_);
         } else {
             ssm_[il].alloc((size_t) c.ssm_v_heads * c.ssm_state * c.ssm_state * 4);
             conv_[il].alloc((size_t) c.conv_dim() * (c.ssm_conv - 1) * 4 * 2);   // ping-pong halves (k_gdn_head; the old path uses half 0)
@@ -2160,18 +2160,13 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) 
             pconv_.alloc(2 * HN * HW * 4);
             prow_.resize(NB * E);
         }
+        qsa_dense_ = getenv("G9_QSA_DENSE") && atoi(getenv("G9_QSA_DENSE"));
         if (c.idx_pool > 0) {
             idx_on_ = getenv("G9_QSA_IDX") && atoi(getenv("G9_QSA_IDX"));
             ik_.resize(nl); ip_.resize(nl);
-            if (idx_on_)
-                for (int il = 0; il < nl; ++il)
-                    if (kv_k_[il].n) {
-                        ik_[il].alloc((size_t) o.n_ctx * c.idx_dim * 2);
-                        ip_[il].alloc(((size_t) o.n_ctx / c.idx_pool + 1) * c.idx_dim * 2);
-                    }
             kidx_.alloc(NB * c.idx_dim * 4);
+            qsa_init(o, NB);   // qwen4_qsa.inc: indexer cache, selection buffers, host KV
         }
-        qsa_dense_ = getenv("G9_QSA_DENSE") && atoi(getenv("G9_QSA_DENSE"));
     }
     park_.resize(std::max(1, o.n_slots));
     for (size_t s = 1; s < park_.size(); ++s) {   // the other slots: the same state buffers, zeroed
@@ -2230,6 +2225,7 @@ Qwen35::~Qwen35() {
     if (tk_host_) (void) hipHostFree(tk_host_);
     if (pin_) (void) hipHostFree(pin_);
     if (pin_ev_) (void) hipEventDestroy(pin_ev_);
+    qsa_free();
     if (st_) (void) hipStreamDestroy(st_);
 }
 
@@ -2241,6 +2237,7 @@ void Qwen35::reset() {
     pcp_ = 0;
     ptok_.assign(std::max(0, c_.ple_ngram - 1), -1);
     n_past_ = 0; pos_off_ = 0;
+    kvh_reset();
     G9_CK(hipStreamSynchronize(st_));
 }
 
@@ -2357,6 +2354,7 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     mvm({{L(il, "attn_q.weight"), qg_.as<float>()}, {L(il, "attn_k.weight"), kk_.as<float>()}, {L(il, "attn_v.weight"), vv_.as<float>()}},
         xn_.as<float>(), E, nt);
     if (pbase + nt > o_.n_ctx) throw std::runtime_error("qwen35: context full");
+    if (c.qwen4 && q4_attn(il, pos4, nt, pbase)) return;   // QSA past the dense-exact range (qwen4_qsa.inc)
     uint8_t * kc = (uint8_t *) kv_k_[il].p + (size_t) pbase * c.n_head_kv * kv_rb_;
     uint8_t * vc = (uint8_t *) kv_v_[il].p + (size_t) pbase * c.n_head_kv * kv_rb_;
     RopeP rp{powf(c.rope_base, -2.0f / c.rope_dims), c.rope_dims, {c.rope_sections[0], c.rope_sections[1], c.rope_sections[2], c.rope_sections[3]}};
@@ -3006,6 +3004,7 @@ void Qwen35::bench_depth(int n) {
     if (n >= o_.n_ctx) throw std::runtime_error("qwen35: depth >= ctx");
     for (auto & b : kv_k_) if (b.p) G9_CK(hipMemsetAsync(b.p, 0, b.n, st_));
     for (auto & b : kv_v_) if (b.p) G9_CK(hipMemsetAsync(b.p, 0, b.n, st_));
+    if (idx_on_) qsa_bench_depth(n);
     G9_CK(hipStreamSynchronize(st_));
     n_past_ = n;
 }
@@ -3028,6 +3027,7 @@ void Qwen35::commit(int a) {
     if (c.qwen4 && c.ple_layer >= 0) ple_commit(fwd_toks_.data(), a);
     n_past_ += a;
     last_n_ = 0;
+    kvh_flush();
 }
 
 const float * Qwen35::mtp(const float * h, const int32_t * toks, int n, int pos0, bool want_logits, const float * embd) {
@@ -3133,5 +3133,6 @@ void Qwen35::logits_to_host(float * out) const {
 }
 
 #include "qwen4_host.inc"
+#include "qwen4_qsa.inc"
 
 } // namespace g9
