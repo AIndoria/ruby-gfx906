@@ -14,7 +14,7 @@
 set -u
 RB=$1; LB=$2; M=$3
 COOL=${COOL:-40}; RUN=${RUN:-}
-D=$(ls -d /sys/class/drm/card*/device | head -1); H=$(ls -d $D/hwmon/hwmon* | head -1)
+D=$(for c in /sys/class/drm/card[0-9]*/device; do [ -f $c/gpu_busy_percent ] || continue; [ -n "${ROCR_VISIBLE_DEVICES:-}" ] && [ "GPU-$(cat $c/unique_id 2>/dev/null)" != "${ROCR_VISIBLE_DEVICES%%,*}" ] && continue; echo $c; break; done); H=$(ls -d $D/hwmon/hwmon* | head -1)
 tl() { for t in $H/temp*_label; do [ "$(cat $t)" = $1 ] && cat ${t%_label}_input && return; done; echo 0; }
 rest() { [ "$COOL" = 0 ] && return
   while [ "$(cat $D/gpu_busy_percent)" -ge 10 ]; do sleep 5; done; sleep 60
