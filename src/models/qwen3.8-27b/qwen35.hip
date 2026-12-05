@@ -617,6 +617,77 @@ __global__ void __launch_bounds__(512) k_gdn_pf_pre(int nt, const block_q8_1 * _
     }
 }
 
+// pre, a block a token (ruby): k_gdn_pf_pre's steps for every head of token blockIdx.x, Q8_0 alpha / beta (nbE <= 64)
+// and SV 128 only. The same sums: one wave a dot (the 64-lane butterfly; the other waves' zero partials dropped) and a
+// wave a q / k vector (its two 64-element halves summed as k_gdn_pf_pre's two waves). 32 x nt blocks of 512 threads,
+// most of them idle in each step, were ~0.55 ms a layer at nt 512. Dynamic LDS: 2 key_dim floats.
+template <int SV>
+__global__ void __launch_bounds__(256) k_gdn_pf_pre2(int nt, const block_q8_1 * __restrict__ xq, const uint8_t * __restrict__ wa,
+        const uint8_t * __restrict__ wb, int nbE, int64_t rowb, const float * __restrict__ dt, const float * __restrict__ sa,
+        const float * __restrict__ qkv, int conv_dim, const float * __restrict__ sin, const float * __restrict__ cw, int KC, int key_dim,
+        float * __restrict__ qs, float * __restrict__ ks, float * __restrict__ vs, float * __restrict__ gs, int Hk, int H, float eps,
+        float * __restrict__ sout) {
+    static_assert(SV == 128, "pre2: two 64-element halves a vector");
+    extern __shared__ float sqk[];   // conv + silu of the q and k channels [2 key_dim]
+    const int t = threadIdx.x, tk = blockIdx.x, wv = t / 64, ln = t % 64;
+    // 1. alpha (d even) / beta (d odd) of head d / 2
+    for (int d = wv; d < 2 * H; d += 4) {
+        const int h = d / 2;
+        float p = 0.0f;
+        if (ln < nbE) {
+            const uint8_t * w = (d & 1 ? wb : wa) + (int64_t) h * rowb + (int64_t) ln * 34;
+            const block_q8_1 & xb = xq[(int64_t) tk * nbE + ln];
+            __half_raw hr; hr.x = *(const uint16_t *) w;
+            const float d8_0 = __half2float(__half(hr));
+            int sumi = 0;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) sumi = __builtin_amdgcn_sdot4(*(const int *) (w + 2 + 4 * k), *(const int *) (xb.qs + 4 * k), sumi, false);
+            p = d8_0 * __low2float(xb.ds) * (float) sumi;
+        }
+#pragma unroll
+        for (int o = 32; o > 0; o >>= 1) p += __shfl_xor(p, o, 64);
+        if (ln == 0) {
+            float * g = gs + ((int64_t) tk * H + h) * 2;
+            if (!(d & 1)) { const float x = p + dt[h]; const float sp = x > 20.0f ? x : log1pf(expf(x)); g[0] = sp * sa[h]; }
+            else g[1] = 1.0f / (1.0f + expf(-p));
+        }
+    }
+    // 2. conv + silu, every channel of the token (q, k to LDS, v out); the last token writes the new window
+    for (int ch = t; ch < conv_dim; ch += 256) {
+        float win[8];
+        for (int i = 0; i < KC; ++i) {
+            const int r = tk - (KC - 1) + i;
+            win[i] = r < 0 ? sin[ch * (KC - 1) + KC - 1 + r] : qkv[(int64_t) r * conv_dim + ch];
+        }
+        float s = 0.0f;
+        for (int i = 0; i < KC; ++i) s += win[i] * cw[ch * KC + i];
+        const float o = s / (1.0f + expf(-s));
+        if (ch < 2 * key_dim) sqk[ch] = o;
+        else vs[(int64_t) tk * H * SV + (ch - 2 * key_dim)] = o;
+        if (tk == nt - 1)
+            for (int i = 0; i < KC - 1; ++i) {
+                const int r = nt - (KC - 1) + i;
+                sout[ch * (KC - 1) + i] = r < 0 ? sin[ch * (KC - 1) + KC - 1 + r] : qkv[(int64_t) r * conv_dim + ch];
+            }
+    }
+    __syncthreads();
+    // 3. l2norm: vector u (u < Hk: q of head u, else k of head u - Hk)
+    for (int u = wv; u < 2 * Hk; u += 4) {
+        const int hk = u < Hk ? u : u - Hk;
+        const float * src = sqk + (u < Hk ? 0 : key_dim) + hk * SV;
+        const float a = src[ln], c = src[ln + 64];
+        float s0 = a * a, s1 = c * c;
+#pragma unroll
+        for (int o = 32; o > 0; o >>= 1) { s0 += __shfl_xor(s0, o, 64); s1 += __shfl_xor(s1, o, 64); }
+        float ss = 0.0f;
+        ss += s0; ss += s1;
+        const float sc = rsqrtf(ss / SV + eps / SV);
+        float * dst = (u < Hk ? qs : ks) + ((int64_t) tk * Hk + hk) * SV;
+        dst[ln] = (a * sc) * (1.0f / sqrtf((float) SV));
+        dst[ln + 64] = (c * sc) * (1.0f / sqrtf((float) SV));
+    }
+}
+
 // scan: the recurrence of k_gdn_head_n step 4 (same lanes, same order), the state in registers; reads S, writes it back
 template <int SV>
 __global__ void __launch_bounds__(512) k_gdn_pf_scan(int nt, float * __restrict__ S, const float * __restrict__ qs,
@@ -679,16 +750,26 @@ __global__ void __launch_bounds__(512) k_gdn_pf_scan(int nt, float * __restrict_
     }
 }
 
+// sum over a 16-lane DPP row with the xor 8, 4, 2, 1 butterfly's pairs and order (bit-identical to __shfl_xor, which
+// is a ds_bpermute through LDS a step): row_ror 8 is xor 8; on 8-periodic values row_ror 4 is xor 4, and so on
+static __device__ __forceinline__ float row16_sum(float v) {
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x128, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x124, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x122, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x121, 0xF, 0xF, false));
+    return v;
+}
+
 // scan, split by value columns (ruby): a value column's recurrence only reads its own state row, so block (h, y) runs
 // columns y * TB / 16 .. + TB / 16 of head h with k_gdn_pf_scan's lanes and sum order. k, q, v, g come in chunks of TC
 // tokens through LDS, the next chunk loaded into registers while this one runs (the one-step register prefetch left
 // a global load's latency in every step of the serial loop)
-template <int SV, int TB, int TC>
+template <int SV, int TB, int TC, bool DPP>   // DPP: row16_sum for the two 16-lane sums
 __global__ void __launch_bounds__(TB) k_gdn_pf_scan_c(int nt, float * __restrict__ S, const float * __restrict__ qs,
         const float * __restrict__ ks, const float * __restrict__ vs, const float * __restrict__ gs, float * __restrict__ so,
         int Hk, int H, float scale) {
     constexpr int LPC = 16, RPL = SV / LPC, CPP = TB / LPC, NKQ = TC * SV / TB;
-    static_assert(TC * SV % TB == 0 && TC * CPP <= TB && 2 * TC <= TB, "scan_c staging");
+    static_assert(TC * SV % TB == 0 && TC * CPP <= TB && 2 * TC <= TB && LPC == 16, "scan_c staging");
     __shared__ float lk[TC][SV], lq[TC][SV], lv[TC][CPP], lg[TC][2];
     const int t = threadIdx.x, h = blockIdx.x, hk = h % Hk, lc = t % LPC, cb = blockIdx.y * CPP, col = cb + t / LPC;
     float m[RPL];
@@ -727,14 +808,18 @@ __global__ void __launch_bounds__(TB) k_gdn_pf_scan_c(int nt, float * __restrict
             float kv = 0.0f;
 #pragma unroll
             for (int r = 0; r < RPL; ++r) kv += m[r] * k[r];
+            kv = DPP ? row16_sum(kv) : kv;
+            if (!DPP)
 #pragma unroll
-            for (int o = LPC / 2; o > 0; o >>= 1) kv += __shfl_xor(kv, o, 64);
+                for (int o = LPC / 2; o > 0; o >>= 1) kv += __shfl_xor(kv, o, 64);
             const float delta = (v - eg * kv) * be;
             float at = 0.0f;
 #pragma unroll
             for (int r = 0; r < RPL; ++r) { m[r] = eg * m[r] + k[r] * delta; at += m[r] * q[r]; }
+            at = DPP ? row16_sum(at) : at;
+            if (!DPP)
 #pragma unroll
-            for (int o = LPC / 2; o > 0; o >>= 1) at += __shfl_xor(at, o, 64);
+                for (int o = LPC / 2; o > 0; o >>= 1) at += __shfl_xor(at, o, 64);
             if (lc == 0) so[((int64_t) (c0 + tt) * H + h) * SV + col] = at * scale;
         }
     }
@@ -2400,15 +2485,24 @@ void Qwen35::layer_gdn_pf(int il, int nt) {
         const int HS = H * SV, KD = c.key_dim();
         float * qs = gpf_.as<float>(), * ks = qs + (size_t) nt * KD, * vs = ks + (size_t) nt * KD, * gs = vs + (size_t) nt * HS,
               * so = gs + (size_t) nt * H * 2;
+        static const bool pre2 = !getenv("G9_GDN_PRE") || atoi(getenv("G9_GDN_PRE")) != 0;   // 0: a block a (head, token)
+        if (pre2 && fq8 && E / 32 <= 64)
+            k_gdn_pf_pre2<128><<<nt, 256, (size_t) 2 * KD * sizeof(float), st_>>>(nt, (const block_q8_1 *) q8_.p, Wa.mat(0), Wb.mat(0),
+                E / 32, (int64_t) Wa.L.row_bytes, Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkv_.as<float>(), c.conv_dim(),
+                cs + pin * half, Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, KD, qs, ks, vs, gs, Hk, H, c.eps, cs + (pin ^ 1) * half);
+        else {
         auto * pre = (ff32 ? k_gdn_pf_pre<128, 2> : fbf ? k_gdn_pf_pre<128, 1> : k_gdn_pf_pre<128, 0>);
         pre<<<dim3(H, nt), 512, 0, st_>>>(nt, (const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0), E / 32,
             (int64_t) Wa.L.row_bytes, Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkv_.as<float>(), c.conv_dim(), cs + pin * half,
             Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, KD, qs, ks, vs, gs, Hk, H, c.eps, cs + (pin ^ 1) * half);
+        }
         static const int stb = getenv("G9_GDN_SCAN") ? atoi(getenv("G9_GDN_SCAN")) : 256;   // 0: one block a head
         const float isq = 1.0f / sqrtf((float) SV);
-        if (stb == 512) k_gdn_pf_scan_c<128, 512, 16><<<dim3(H, 4), 512, 0, st_>>>(nt, ssm_[il].as<float>(), qs, ks, vs, gs, so, Hk, H, isq);
-        else if (stb == 256) k_gdn_pf_scan_c<128, 256, 8><<<dim3(H, 8), 256, 0, st_>>>(nt, ssm_[il].as<float>(), qs, ks, vs, gs, so, Hk, H, isq);
-        else if (stb == 257) k_gdn_pf_scan_c<128, 256, 16><<<dim3(H, 8), 256, 0, st_>>>(nt, ssm_[il].as<float>(), qs, ks, vs, gs, so, Hk, H, isq);
+        static const bool dpp = !getenv("G9_GDN_DPP") || atoi(getenv("G9_GDN_DPP")) != 0;   // 0: __shfl_xor sums
+        float * S0 = ssm_[il].as<float>();
+        if (stb == 512) k_gdn_pf_scan_c<128, 512, 16, true><<<dim3(H, 4), 512, 0, st_>>>(nt, S0, qs, ks, vs, gs, so, Hk, H, isq);
+        else if (stb == 256 && dpp) k_gdn_pf_scan_c<128, 256, 8, true><<<dim3(H, 8), 256, 0, st_>>>(nt, S0, qs, ks, vs, gs, so, Hk, H, isq);
+        else if (stb == 256) k_gdn_pf_scan_c<128, 256, 8, false><<<dim3(H, 8), 256, 0, st_>>>(nt, S0, qs, ks, vs, gs, so, Hk, H, isq);
         else k_gdn_pf_scan<128><<<H, 512, 0, st_>>>(nt, ssm_[il].as<float>(), qs, ks, vs, gs, so, Hk, H, isq);
         k_gdn_pf_post<128><<<dim3(H, nt), 128, 0, st_>>>(so, z_.as<float>(), Vv(L(il, "ssm_norm.weight")), gn_.as<float>(),
             (block_q8_1 *) q8b_.p, H, c.eps);
