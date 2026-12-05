@@ -1,0 +1,31 @@
+== llama.cpp 15dd330, default batch vs its own one-token reference, 64 x 512 tokens (the noise floor)
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+Mean    KLD:   0.017575 ±   0.000543
+Maximum KLD:   2.873656
+99.0%   KLD:   0.244952
+99.0%   Δp: 11.275%
+Same top p: 95.925 ± 0.155 %
+
+== Ruby 3a2578e decode vs the same reference
+  Mean KLD: 0.016410 +- 0.000488
+  99.0% KLD: 0.225311
+  Maximum KLD: 2.612229
+  Same top p: 96.121 %
+  PPL(ours) 3.5759  PPL(base) 3.5769  RMS dp 3.5930 %
+
+== Ruby 3a2578e prefill vs the same reference
+  Mean KLD: 0.017572 +- 0.000545
+  99.0% KLD: 0.244528
+  Maximum KLD: 2.842307
+  Same top p: 95.950 %
+  PPL(ours) 3.5685  PPL(base) 3.5769  RMS dp 3.7827 %
+
+(the GATE line g9-kld prints uses the fixed 0.01 limit of the other models; Qwen4 uses the relative gate above)
+
+== MTP check (g9-gen --check-n --mtp 1)
+check-n: 0 of 2113 columns differ from decode() (max |diff| 0) -> PASS
+
+== greedy text md5 with --mtp 0 / 1 / 2
+bb17f80dc1801b0c68cc4ede2e32a0f9  qwen4-mtp0.txt
+bb17f80dc1801b0c68cc4ede2e32a0f9  qwen4-mtp1.txt
+bb17f80dc1801b0c68cc4ede2e32a0f9  qwen4-mtp2.txt

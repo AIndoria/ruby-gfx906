@@ -40,8 +40,8 @@ itself, so the gate for this model is relative: Ruby's mean KLD must be within l
 | 64 × 512 tokens | Mean KLD | Same top |
 |---|--:|--:|
 | llama.cpp, default batch (the noise floor) | 0.017575 ± 0.000543 | 95.93 % |
-| **Ruby decode** | **{RB_KLD_D}** | **{RB_TOP_D} %** |
-| **Ruby prefill** | **{RB_KLD_P}** | **{RB_TOP_P} %** |
+| **Ruby decode** | **0.016410 ± 0.000488** | **96.12 %** |
+| **Ruby prefill** | **0.017572 ± 0.000545** | **95.95 %** |
 
 MTP is lossless: `g9-gen --check-n --mtp 1` checks every multi-token column against one-token decode (0 of 2113
 columns differ), and greedy text is identical with `--mtp 0`, `1` and `2`. Log: [kld-mi50.txt](kld-mi50.txt).

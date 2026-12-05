@@ -72,10 +72,12 @@ reproduce these numbers; every run over time, with its commit and notes, is in [
 
 Mean KL divergence of Ruby's next-token distribution against llama.cpp's on the same file, with how often both pick
 the same top token. 0 is identical. The gate is a KLD of at most 0.01 and the same top token at least 95 % of the
-time; every file below passes. Decode feeds one token at a time, prefill a whole prompt at once.
+time; every file below passes. Qwen4-35B-A3B's own quantisation noise is larger (llama.cpp differs from
+itself by 0.018), so its gate is relative to that noise; see [its page](models/qwen4-35b-a3b). Decode feeds one token at a time, prefill a whole prompt at once.
 
 | Model | File | Decode KLD (same top) | Prefill KLD (same top) | 128K decode KLD (same top) | 128K prefill KLD (same top) |
 |---|---|--:|--:|--:|--:|
+| Qwen4-35B-A3B | [unsloth UD-Q4_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | 0.01641 (96.1 %) | 0.01757 (96.0 %) | | |
 | Qwen3.8-27B | [unsloth UD-IQ3_XXS](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) | 0.00052 (98.0 %) | 0.00049 (98.4 %) | 0.00311 (98.9 %) | 0.00315 (98.6 %) |
 | Qwen3.8-27B | [GSQ-RCO IQ2_S](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF) | 0.00033 (98.8 %) | 0.00034 (99.1 %) | | |
 | Qwen3.8-27B | [GSQ-RCO IQ3_XXS](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF) | 0.00045 (98.0 %) | 0.00045 (98.3 %) | | |
