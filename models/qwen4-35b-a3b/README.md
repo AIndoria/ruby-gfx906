@@ -8,6 +8,10 @@ release; they're coming soon.
 Several requests at once (`SLOTS` above 1) isn't supported for this model yet: the server stops at load with
 `n_slots > 1 not drafted` if you set it. It's coming soon; until then leave `SLOTS` unset or at 1.
 
+The first request after the server starts is slower: about 1.2 to 1.4 s extra before the reply begins, because the
+GPU kernels load on first use. Decode speed is not affected, and every later request runs at full speed. The next
+version warms the server up at load, so the first request is as fast as the rest.
+
 The code is in [src/models/qwen4-35b-a3b](../../src/models/qwen4-35b-a3b): `qwen4_dec.inc` holds the fused one-token
 decode step (mixer, router, fused MoE experts), `qwen4.inc` and `qwen4_host.inc` the layers and the MTP draft and
 verify. It shares the Gated DeltaNet and attention code with Qwen3.8-27B and the K-quant MoE prefill kernels in
