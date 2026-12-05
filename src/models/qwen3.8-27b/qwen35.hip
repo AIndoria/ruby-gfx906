@@ -527,6 +527,177 @@ __global__ void __launch_bounds__(512) k_gdn_head_n(int nt, const block_q8_1 * _
     }
 }
 
+// k_gdn_head_n with the token-independent steps batched (ruby): steps 1-3 (alpha / beta, conv + silu, l2 norm) for
+// all nt tokens at once, then step 4 (the recurrence on the registers) token after token with no barrier between
+// tokens, then step 5 (gated rms norm + q8_1) for all tokens. Per token every value is computed by the same lanes in
+// the same order as k_gdn_head_n (and so k_gdn_head): only the barriers between tokens are gone (about 7 a launch
+// instead of 8 a token). Saves ks / vs / gs for k_gdn_commit like k_gdn_head_n; never writes S.
+template <int SV, int BF, int NT>
+__global__ void __launch_bounds__(512) k_gdn_head_nb(int nt, const block_q8_1 * __restrict__ xq, const float * __restrict__ xf,
+        const uint8_t * __restrict__ wa, const uint8_t * __restrict__ wb, int nbE, int64_t rowb, const float * __restrict__ dt,
+        const float * __restrict__ sa, const float * __restrict__ qkv, int conv_dim, const float * __restrict__ sin,
+        const float * __restrict__ cw, int KC, int key_dim, const float * __restrict__ S, const float * __restrict__ z,
+        const float * __restrict__ nw, float * __restrict__ y, block_q8_1 * __restrict__ yq, float * __restrict__ ks,
+        float * __restrict__ vs, float * __restrict__ gs, int Hk, int H, float eps, float scale, int64_t qst, int64_t zst) {
+    __shared__ float sq[NT][SV], sk[NT][SV], sv[NT][SV], so[NT][SV], red[NT][16], gb[NT][2];
+    constexpr int LPC = 16, RPL = SV / LPC, CPP = 512 / LPC, NP = SV / CPP;
+    const int t = threadIdx.x, h = blockIdx.x, hk = h % Hk, wv = t / 64, lc = t % LPC;
+    float m[NP][RPL];
+#pragma unroll
+    for (int pp = 0; pp < NP; ++pp) {
+        const float * row = S + ((int64_t) h * SV + pp * CPP + t / LPC) * SV;
+#pragma unroll
+        for (int r = 0; r < RPL; ++r) m[pp][r] = row[r * LPC + lc];
+    }
+    const int part = t / SV, j = t % SV;
+    const int ch = part == 0 ? hk * SV + j : part == 1 ? key_dim + hk * SV + j : 2 * key_dim + h * SV + j;
+    const int HS = H * SV;
+    // 1. alpha / beta, every token
+    for (int tk = 0; tk < nt; ++tk) {
+        const int i = t & 255;
+        float p = 0.0f;
+        if constexpr (BF == 2) {
+            const float * w = (const float *) ((t < 256 ? wa : wb) + (int64_t) h * rowb);
+            const float * x = xf + (int64_t) tk * 32 * nbE;
+            for (int jj = 2 * i; jj < 32 * nbE; jj += 512) { const float2 u = *(const float2 *) (w + jj); p += u.x * x[jj] + u.y * x[jj + 1]; }
+        } else if constexpr (BF) {
+            const uint8_t * w = (t < 256 ? wa : wb) + (int64_t) h * rowb;
+            const float * x = xf + (int64_t) tk * 32 * nbE;
+            for (int jj = 2 * i; jj < 32 * nbE; jj += 512) {
+                const uint32_t u = *(const uint32_t *) (w + 2 * jj);
+                p += __uint_as_float(u << 16) * x[jj] + __uint_as_float(u & 0xFFFF0000u) * x[jj + 1];
+            }
+        } else if (i < nbE) {
+            const uint8_t * w = (t < 256 ? wa : wb) + (int64_t) h * rowb + (int64_t) i * 34;
+            const block_q8_1 & xb = xq[(int64_t) tk * nbE + i];
+            __half_raw hr; hr.x = *(const uint16_t *) w;
+            const float d8_0 = __half2float(__half(hr));
+            int sumi = 0;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) sumi = __builtin_amdgcn_sdot4(*(const int *) (w + 2 + 4 * k), *(const int *) (xb.qs + 4 * k), sumi, false);
+            p = d8_0 * __low2float(xb.ds) * (float) sumi;
+        }
+#pragma unroll
+        for (int o = 32; o > 0; o >>= 1) p += __shfl_xor(p, o, 64);
+        if ((t & 63) == 0) red[tk][wv] = p;
+    }
+    // 2. conv + silu, every token (the window in registers, token after token)
+    if (t < 3 * SV) {
+        float st[8];
+        for (int i = 0; i < KC - 1; ++i) st[i] = sin[ch * (KC - 1) + i];
+        for (int tk = 0; tk < nt; ++tk) {
+            float win[8];
+            for (int i = 0; i < KC - 1; ++i) win[i] = st[i];
+            win[KC - 1] = qkv[(int64_t) tk * qst + ch];
+            float s = 0.0f;
+            for (int i = 0; i < KC; ++i) s += win[i] * cw[ch * KC + i];
+            const float o = s / (1.0f + expf(-s));
+            if (part == 0) sq[tk][j] = o; else if (part == 1) sk[tk][j] = o; else sv[tk][j] = o;
+            for (int i = 0; i < KC - 1; ++i) st[i] = win[i + 1];
+        }
+    }
+    __syncthreads();
+    if (t == 0 || t == 256)
+        for (int tk = 0; tk < nt; ++tk) {
+            float s = 0.0f;
+            for (int w = t / 64; w < t / 64 + 4; ++w) s += red[tk][w];
+            if (t == 0) { const float x = s + dt[h]; const float sp = x > 20.0f ? x : log1pf(expf(x)); gb[tk][0] = sp * sa[h]; }
+            else gb[tk][1] = 1.0f / (1.0f + expf(-s));
+        }
+    __syncthreads();
+    // 3. l2norm q, k, every token
+    float vv[NT];
+#pragma unroll
+    for (int tk = 0; tk < NT; ++tk) {
+        if (tk >= nt) break;
+        float v = 0.0f;
+        if (t < 2 * SV) v = t < SV ? sq[tk][t] : sk[tk][t - SV];
+        vv[tk] = v;
+        float s = v * v;
+#pragma unroll
+        for (int o = 32; o > 0; o >>= 1) s += __shfl_xor(s, o, 64);
+        if ((t & 63) == 0) red[tk][wv] = s;
+    }
+    __syncthreads();
+    if (t < 2 * SV) {
+        const int b0 = t < SV ? 0 : SV / 64;
+#pragma unroll
+        for (int tk = 0; tk < NT; ++tk) {
+            if (tk >= nt) break;
+            float ss = 0.0f;
+            for (int i = 0; i < SV / 64; ++i) ss += red[tk][b0 + i];
+            const float sc = rsqrtf(ss / SV + eps / SV);
+            const float r = (vv[tk] * sc) * (1.0f / sqrtf((float) SV));
+            if (t < SV) sq[tk][t] = r; else sk[tk][t - SV] = r;
+        }
+    }
+    __syncthreads();
+    if (t < SV)
+        for (int tk = 0; tk < nt; ++tk) {
+            if (h < Hk) ks[((int64_t) tk * Hk + hk) * SV + t] = sk[tk][t];
+            vs[(int64_t) tk * HS + h * SV + t] = sv[tk][t];
+        }
+    if (t == 0) for (int tk = 0; tk < nt; ++tk) { gs[((int64_t) tk * H + h) * 2] = gb[tk][0]; gs[((int64_t) tk * H + h) * 2 + 1] = gb[tk][1]; }
+    // 4. the steps on the registers, token after token
+    for (int tk = 0; tk < nt; ++tk) {
+        const float eg = expf(gb[tk][0]), be = gb[tk][1];
+#pragma unroll
+        for (int pp = 0; pp < NP; ++pp) {
+            const int col = pp * CPP + t / LPC;
+            float kv = 0.0f;
+#pragma unroll
+            for (int r = 0; r < RPL; ++r) kv += m[pp][r] * sk[tk][r * LPC + lc];
+#pragma unroll
+            for (int o = LPC / 2; o > 0; o >>= 1) kv += __shfl_xor(kv, o, 64);
+            const float delta = (sv[tk][col] - eg * kv) * be;
+            float at = 0.0f;
+#pragma unroll
+            for (int r = 0; r < RPL; ++r) { m[pp][r] = eg * m[pp][r] + sk[tk][r * LPC + lc] * delta; at += m[pp][r] * sq[tk][r * LPC + lc]; }
+#pragma unroll
+            for (int o = LPC / 2; o > 0; o >>= 1) at += __shfl_xor(at, o, 64);
+            if (lc == 0) so[tk][col] = at * scale;
+        }
+    }
+    __syncthreads();
+    // 5. gated rms norm + q8_1, every token
+    float v5[NT];
+#pragma unroll
+    for (int tk = 0; tk < NT; ++tk) {
+        if (tk >= nt) break;
+        const float v = t < SV ? so[tk][t] : 0.0f;
+        v5[tk] = v;
+        float s = v * v;
+#pragma unroll
+        for (int o = 32; o > 0; o >>= 1) s += __shfl_xor(s, o, 64);
+        if ((t & 63) == 0) red[tk][wv] = s;
+    }
+    __syncthreads();
+    if (t < SV) {
+#pragma unroll
+        for (int tk = 0; tk < NT; ++tk) {
+            if (tk >= nt) break;
+            float ss = 0.0f;
+            for (int i = 0; i < SV / 64; ++i) ss += red[tk][i];
+            const float sc = rsqrtf(ss / SV + eps);
+            const int i = tk * HS + h * SV + t;
+            const float zz = z[(int64_t) tk * zst + h * SV + t];
+            const float yi = (sc * v5[tk] * nw[t]) * gdn_gate(zz);
+            y[i] = yi;
+            float amax = fabsf(yi);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+            const float d = amax / 127.0f;
+            const int8_t q = amax == 0.0f ? 0 : roundf(yi / d);
+            int sum = q;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 32);
+            block_q8_1 * bq = yq + i / 32;
+            bq->qs[i % 32] = q;
+            if (i % 32 == 0) bq->ds = make_half2(d, d * sum);
+        }
+    }
+}
+
 // ---- GDN prefill, split (ruby) ----
 //   qs / ks [nt][Hk][SV] (normalised q, k), vs [nt][H][SV], gs [nt][H][2] (g, beta), so [nt][H][SV] (scaled output)
 // pre: block (h, tk) runs steps 1-3 of k_gdn_head_n for token tk (the conv window comes from qkv rows tk - KC + 1 ..
@@ -867,7 +1038,7 @@ __global__ void __launch_bounds__(SV) k_gdn_pf_post(const float * __restrict__ s
 struct GdnCommitL { float * S; float * conv; const float * qkv; const float * ks; const float * vs; const float * gs; };
 template <int SV>
 __global__ void __launch_bounds__(512) k_gdn_commit(const GdnCommitL * __restrict__ Ls, int a, int conv_dim, int KC, int key_dim,
-                                                    int64_t half, int pin, int pout, int Hk, int H) {
+                                                    int64_t half, int pin, int pout, int Hk, int H, int64_t qst) {
     constexpr int LPC = 16, RPL = SV / LPC, CPP = 512 / LPC, NP = SV / CPP;
     const GdnCommitL Lr = Ls[blockIdx.y];
     const int t = threadIdx.x, h = blockIdx.x, hk = h % Hk, lc = t % LPC;
@@ -904,7 +1075,7 @@ __global__ void __launch_bounds__(512) k_gdn_commit(const GdnCommitL * __restric
             for (int i = 0; i < KC - 1; ++i) st[i] = Lr.conv[pin * half + ch * (KC - 1) + i];
             for (int tk = 0; tk < a; ++tk) {
                 for (int i = 0; i + 1 < KC - 1; ++i) st[i] = st[i + 1];
-                st[KC - 2] = Lr.qkv[(int64_t) tk * conv_dim + ch];
+                st[KC - 2] = Lr.qkv[(int64_t) tk * qst + ch];
             }
             for (int i = 0; i < KC - 1; ++i) Lr.conv[pout * half + ch * (KC - 1) + i] = st[i];
         }
@@ -1965,7 +2136,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) 
     if (pm_ > 0) gpf_.alloc((size_t) pm_ * (2 * c.key_dim() + 2 * c.ssm_v_heads * c.ssm_state + 2 * c.ssm_v_heads) * 4);   // GDN prefill q k v g out
     {   // forward_n / commit scratch: per recurrent layer k / v / gates and the qkv rows of NMAX tokens
         const size_t SV = c.ssm_state, H = c.ssm_v_heads, Hk = c.ssm_k_heads;
-        gsv_per_ = NM * (Hk * SV + H * SV + 2 * H); qkvs_per_ = NM * c.conv_dim();
+        gsv_per_ = NM * (Hk * SV + H * SV + 2 * H); qkvs_per_ = NM * (c.conv_dim() + (c.qwen4 ? c.ssm_inner : 0));
         for (int il = 0; il < c.n_layer; ++il) n_recr_ += c.is_recr[il] ? 1 : 0;
         gsv_.alloc(gsv_per_ * n_recr_ * 4); qkvs_.alloc(qkvs_per_ * n_recr_ * 4);
         build_commit_table(ssm_, conv_, cl_);
@@ -2454,8 +2625,26 @@ void Qwen35::layer_gdn_n(int il, int nt) {
     int r = 0;
     for (int i = 0; i < il; ++i) r += c.is_recr[i] ? 1 : 0;
     float * qkvs = qkvs_.as<float>() + qkvs_per_ * r, * g = gsv_.as<float>() + gsv_per_ * r;
-    mv(L(il, "attn_qkv.weight"), xn_.as<float>(), E, qkvs, nt);
-    mv(L(il, "attn_gate.weight"), xn_.as<float>(), E, z_.as<float>(), nt);
+    static const bool nb = !getenv("G9_GDN_NB") || atoi(getenv("G9_GDN_NB")) != 0;   // 0: k_gdn_head_n (a barrier set a token)
+    // qwen4: qkv and z as one matvec over the merged attn_qkv_gate rows (decode's q4_qkvz shape and S), saved rows
+    // C + inner apart, z after each row's qkv. G9_QKVZ_N=0: two matvecs into qkvs (conv_dim apart) and z_
+    static const bool qzn = !getenv("G9_QKVZ_N") || atoi(getenv("G9_QKVZ_N")) != 0;
+    const DevMat * Wm = c.qwen4 && nb && qzn ? q4_qkvz_mat(il) : nullptr;
+    if (Wm && qkvs_per_ < (size_t) NMAX * Wm->L.N) Wm = nullptr;
+    int64_t qst = c.conv_dim(), zst = (int64_t) H * SV;
+    float * zp = z_.as<float>();
+    if (Wm) {
+        const float * x = xn_.as<float>();
+        if (q8_src_ != x) { quantize_q8_1(x, q8_.p, E, nt, st_); q8_src_ = x; }
+        mv_q8(*Wm, 0, q8_.p, E / QK8, qkvs, Wm->L.N, nt, st_);
+        qst = zst = Wm->L.N; zp = qkvs + c.conv_dim();
+    } else {
+        mv(L(il, "attn_qkv.weight"), xn_.as<float>(), E, qkvs, nt);
+        mv(L(il, "attn_gate.weight"), xn_.as<float>(), E, z_.as<float>(), nt);
+    }
+    // k_gdn_commit reads every layer's saved rows at one stride (qst_): the merged path must hold for all GDN layers or none
+    if (r > 0 && qst != qst_) throw std::runtime_error("qwen35: forward_n qkv row stride differs between GDN layers (G9_QKVZ_N=0)");
+    qst_ = qst;
     const DevMat & Wa = M(L(il, "ssm_alpha.weight")), & Wb = M(L(il, "ssm_beta.weight"));
     const bool fq8 = Wa.L.type == GGML_TYPE_Q8_0 && Wb.L.type == GGML_TYPE_Q8_0, fbf = Wa.L.type == GGML_TYPE_BF16 && Wb.L.type == GGML_TYPE_BF16,
                ff32 = Wa.L.type == GGML_TYPE_F32 && Wb.L.type == GGML_TYPE_F32;
@@ -2463,12 +2652,21 @@ void Qwen35::layer_gdn_n(int il, int nt) {
         throw std::runtime_error("qwen35: forward_n needs the fused GDN head (ROW alpha, beta)");
     const size_t half = (size_t) c.conv_dim() * (c.ssm_conv - 1);
     const int NM = NMAX;
+    if (nb) {
+        auto * kb = (ff32 ? k_gdn_head_nb<128, 2, NMAX> : fbf ? k_gdn_head_nb<128, 1, NMAX> : k_gdn_head_nb<128, 0, NMAX>);
+        kb<<<H, 512, 0, st_>>>(nt, (const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0), E / 32, (int64_t) Wa.L.row_bytes,
+            Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkvs, c.conv_dim(), conv_[il].as<float>() + (n_past_ & 1) * half,
+            Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), ssm_[il].as<float>(), zp,
+            Vv(L(il, "ssm_norm.weight")), gn_.as<float>(), (block_q8_1 *) q8b_.p, g, g + NM * Hk * SV, g + NM * (Hk * SV + H * SV),
+            Hk, H, c.eps, 1.0f / sqrtf((float) SV), qst, zst);
+    } else {
     auto * kern = (ff32 ? k_gdn_head_n<128, 2> : fbf ? k_gdn_head_n<128, 1> : k_gdn_head_n<128, 0>);
     kern<<<H, 512, 0, st_>>>(nt, (const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0), E / 32, (int64_t) Wa.L.row_bytes,
         Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkvs, c.conv_dim(), conv_[il].as<float>() + (n_past_ & 1) * half,
         Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), ssm_[il].as<float>(), z_.as<float>(),
         Vv(L(il, "ssm_norm.weight")), gn_.as<float>(), (block_q8_1 *) q8b_.p, g, g + NM * Hk * SV, g + NM * (Hk * SV + H * SV),
         Hk, H, c.eps, 1.0f / sqrtf((float) SV), nullptr);
+    }
     const DevMat & Wo = M(L(il, "ssm_out.weight"));
     mv_q8(Wo, 0, q8b_.p, Wo.L.K / QK8, t_.as<float>(), Wo.L.N, nt, st_);
 }
@@ -2826,7 +3024,7 @@ void Qwen35::commit(int a) {
     if (a < 1 || a > last_n_) throw std::runtime_error("qwen35: commit count");
     const int64_t half = (int64_t) c.conv_dim() * (c.ssm_conv - 1);
     k_gdn_commit<128><<<dim3(c.ssm_v_heads, n_recr_), 512, 0, st_>>>((const GdnCommitL *) cl_.p, a, c.conv_dim(), c.ssm_conv, c.key_dim(),
-        half, n_past_ & 1, (n_past_ + a) & 1, c.ssm_k_heads, c.ssm_v_heads);
+        half, n_past_ & 1, (n_past_ + a) & 1, c.ssm_k_heads, c.ssm_v_heads, qst_ > 0 ? qst_ : (int64_t) c.conv_dim());
     if (c.qwen4 && c.ple_layer >= 0) ple_commit(fwd_toks_.data(), a);
     n_past_ += a;
     last_n_ = 0;

@@ -158,6 +158,7 @@ private:
     DevBuf hbuf_, gsv_, qkvs_, cl_, mtpe_, cat_, mtph_, mtplog_, hpend_, hcat_;   // forward_n / commit / MTP
     int mtp_nlog_ = 0;
     size_t gsv_per_ = 0, qkvs_per_ = 0;
+    int64_t qst_ = 0;                      // floats between forward_n's saved qkv rows (k_gdn_commit); 0: conv_dim
     int n_recr_ = 0, last_n_ = 0;
     bool mtp_on_ = false;
     bool fuse_ = true;                     // fused small-op kernels (G9_NO_FUSE=1: the separate kernels, for A/B)
