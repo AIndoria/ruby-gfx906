@@ -7,6 +7,8 @@
 #include "mv.h"
 #include "device.h"
 #include <cstring>
+#include <string>
+#include <unordered_map>
 
 namespace g9 {
 
@@ -207,15 +209,99 @@ void quantize_q8_1(const float * x, void * y, int64_t K, int nt, hipStream_t s) 
 
 #include "mv_fast.inc"
 #include "mv_mmq.inc"
+#include "mmq_kq.inc"
 #include "mv_row.inc"
 
 static bool g_generic = getenv("G9_GENERIC") != nullptr;
 void mv_force_generic(bool on) { g_generic = on; }
 
+// ---- tune table (tune_get / tune_set / tune_load in mv.h): -1 = unset (the built-in rule)
+static int g_tune[TUNE_NKEYS][GGML_TYPE_COUNT];
+static std::unordered_map<uint64_t, int> g_tune_shape;   // (key, type, N, K) entries
+static bool g_tune_init = [] { for (auto & r : g_tune) for (int & v : r) v = -1; return true; }();
+static const char * const g_tune_names[TUNE_NKEYS] = {"mv_s", "ids_s", "ks", "mmq_on", "mmq_nc", "mmq_k"};
+static uint64_t tune_shape_key(int k, int t, int64_t N, int64_t K) {
+    return (uint64_t) k << 56 | (uint64_t) t << 48 | ((uint64_t) N & 0xFFFFFF) << 24 | ((uint64_t) K & 0xFFFFFF);
+}
+static bool g_tune_rec = false;
+static std::unordered_map<uint64_t, int64_t> g_tune_seen;   // tune_record: lookups by (key, type, N, K)
+void tune_record(bool on) { g_tune_rec = on; if (on) g_tune_seen.clear(); }
+std::string tune_seen() {
+    std::string s;
+    char b[256];
+    for (auto & e : g_tune_seen) {
+        const uint64_t x = e.first;
+        snprintf(b, sizeof b, "%s %s/%lldx%lld %lld\n", g_tune_names[x >> 56], ggml_type_name((ggml_type) (x >> 48 & 0xFF)),
+                 (long long) (x >> 24 & 0xFFFFFF), (long long) (x & 0xFFFFFF), (long long) e.second);
+        s += b;
+    }
+    return s;
+}
+int tune_get(TuneKey k, ggml_type t, int64_t N, int64_t K) {
+    if (g_tune_rec) ++g_tune_seen[tune_shape_key(k, t, N, K)];
+    if (!g_tune_shape.empty() && N > 0) {
+        auto it = g_tune_shape.find(tune_shape_key(k, t, N, K));
+        if (it != g_tune_shape.end()) return it->second;
+    }
+    return t >= 0 && t < GGML_TYPE_COUNT ? g_tune[k][t] : -1;
+}
+bool tune_set(const std::string & key, const std::string & type, int v, std::string * err) {
+    int k = -1;
+    for (int i = 0; i < TUNE_NKEYS; ++i) if (key == g_tune_names[i]) k = i;
+    if (k < 0) { if (err) *err = "unknown tune key " + key; return false; }
+    std::string tn = type;
+    int64_t N = 0, K = 0;
+    const size_t sl = type.find('/');   // TYPE/NxK: one matrix shape
+    if (sl != std::string::npos) {
+        tn = type.substr(0, sl);
+        if (sscanf(type.c_str() + sl + 1, "%lldx%lld", (long long *) &N, (long long *) &K) != 2) { if (err) *err = "bad shape " + type; return false; }
+    }
+    for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
+        const char * nm = ggml_type_name((ggml_type) t);
+        if (tn != "*" && (!nm || tn != nm)) continue;
+        if (N > 0) { if (v < 0) g_tune_shape.erase(tune_shape_key(k, t, N, K)); else g_tune_shape[tune_shape_key(k, t, N, K)] = v; }
+        else g_tune[k][t] = v;
+        if (tn != "*") return true;
+    }
+    if (tn != "*") { if (err) *err = "unknown type " + tn; return false; }
+    return true;
+}
+int tune_load(const std::string & path) {
+    FILE * f = fopen(path.c_str(), "r");
+    if (!f) return -1;
+    char line[512];
+    int n = 0;
+    while (fgets(line, sizeof line, f)) {
+        char key[64], type[128];
+        int v;
+        if (line[0] == '#' || sscanf(line, "%63s %127s %d", key, type, &v) != 3) continue;
+        std::string err;
+        if (tune_set(key, type, v, &err)) ++n; else fprintf(stderr, "tune %s: %s\n", path.c_str(), err.c_str());
+    }
+    fclose(f);
+    return n;
+}
+std::string tune_dump() {
+    std::string s;
+    char b[256];
+    for (int k = 0; k < TUNE_NKEYS; ++k)
+        for (int t = 0; t < GGML_TYPE_COUNT; ++t)
+            if (g_tune[k][t] >= 0) { snprintf(b, sizeof b, "%s %s %d\n", g_tune_names[k], ggml_type_name((ggml_type) t), g_tune[k][t]); s += b; }
+    for (auto & e : g_tune_shape) {
+        const uint64_t x = e.first;
+        snprintf(b, sizeof b, "%s %s/%lldx%lld %d\n", g_tune_names[x >> 56], ggml_type_name((ggml_type) (x >> 48 & 0xFF)),
+                 (long long) (x >> 24 & 0xFFFFFF), (long long) (x & 0xFFFFFF), e.second);
+        s += b;
+    }
+    return s;
+}
+
 static int waves_for(const V4Layout & L) {
     static const int64_t target = getenv("G9_WAVES") ? atoi(getenv("G9_WAVES")) : 960;   // total waves per matvec
     const int64_t want = (target + L.n_rg - 1) / L.n_rg;
     int64_t S = std::min<int64_t>(8, std::max<int64_t>(1, want));
+    const int tv = tune_get(TUNE_MV_S, L.type, L.N, L.K);
+    if (tv > 0) S = std::min(tv, 8);
     S = std::min<int64_t>(S, std::max<int64_t>(1, L.nsb()));
     return (int) S;
 }
@@ -236,6 +322,8 @@ bool row_possible(ggml_type t, int64_t K, int64_t n_mat) {
 }
 
 static bool g_multi = false;   // mv_set_multi
+static bool g_mmq_k = false;   // mv_set_mmq_k
+void mv_set_mmq_k(bool on) { g_mmq_k = on && !(getenv("G9_MMQ_K") && atoi(getenv("G9_MMQ_K")) == 0); }
 
 V4Layout pick_layout(ggml_type t, int64_t K, int64_t N, int64_t n_mat) {
     static const char * env0 = getenv("G9_LAYOUT");
@@ -284,6 +372,8 @@ void mv_set_multi(bool on) {
 int mv_splits(const DevMat & W) {
     const V4Layout & L = W.L;
     if (L.row) return 1;
+    const int tv = tune_get(TUNE_KS, L.type, L.N, L.K);   // callers size the partials from this (<= 16)
+    if (tv > 0) return std::min(tv, 16);
     if (L.n_rg >= 30) return 1;                       // enough row groups to fill the card
     const int S = waves_for(L);
     return (int) std::max<int64_t>(1, std::min<int64_t>(16, L.nsb() / S));
@@ -471,6 +561,24 @@ __global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(G9_FAS
     mv_fast_body<T, 1, 0>(W0 + (size_t) ids[z] * mat_bytes, y + z * yz, 0, out + z * oz, 0, N, nsb_full, rem, W_tail, rg_bytes, 0);
 }
 
+// two expert matrices of one type and layout (MoE gate and up) in one launch: blockIdx.z < nz the first, else the second
+template <ggml_type T>
+__global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(G9_FAST_WPE))) k_mv_fast_ids2(const uint8_t * __restrict__ Wa,
+        const uint8_t * __restrict__ Wb, size_t mat_bytes, const int * __restrict__ ids, int nz, const block_q8_1 * __restrict__ y, int64_t yz,
+        float * __restrict__ oa, float * __restrict__ ob, int64_t oz, int N, int nsb_full, int rem, int W_tail, size_t rg_bytes) {
+    const bool b = (int) blockIdx.z >= nz;
+    const int z = b ? blockIdx.z - nz : blockIdx.z;
+    mv_fast_body<T, 1, 0>((b ? Wb : Wa) + (size_t) ids[z] * mat_bytes, y + z * yz, 0, (b ? ob : oa) + z * oz, 0, N, nsb_full, rem, W_tail, rg_bytes, 0);
+}
+template <ggml_type T>
+__global__ void __launch_bounds__(512) k_mv_q8_ids2(const uint8_t * __restrict__ Wa, const uint8_t * __restrict__ Wb, size_t mat_bytes,
+        const int * __restrict__ ids, int nz, const block_q8_1 * __restrict__ y, int64_t yz, float * __restrict__ oa, float * __restrict__ ob,
+        int64_t oz, int N, int nsb_full, int rem, int W_tail, size_t rg_bytes) {
+    const bool b = (int) blockIdx.z >= nz;
+    const int z = b ? blockIdx.z - nz : blockIdx.z;
+    mv_q8_body<T, 1>((b ? Wb : Wa) + (size_t) ids[z] * mat_bytes, y + z * yz, 0, (b ? ob : oa) + z * oz, 0, N, nsb_full, rem, W_tail, rg_bytes, 0);
+}
+
 template <ggml_type T>
 __global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(G9_FAST_WPE))) k_mv_fast_pair(const uint8_t * __restrict__ W0,
         const uint8_t * __restrict__ W1, const block_q8_1 * __restrict__ y0, const block_q8_1 * __restrict__ y1, float * __restrict__ o0,
@@ -578,8 +686,40 @@ int mv_mmq_cols(const DevMat & W) {
     static const int env = getenv("G9_MMQ_NC") ? atoi(getenv("G9_MMQ_NC")) : 16;   // measured: 16 > 8 > 32 > 64 (Inkling UD prefill)
     const V4Layout & L = W.L;
     if (L.row || !W.quant() || L.rem != 0 || g_generic) return 0;
-    if (L.type != GGML_TYPE_NVFP4 && L.type != GGML_TYPE_Q8_0) return 0;
+    const bool kq = L.type == GGML_TYPE_Q4_K || L.type == GGML_TYPE_Q5_K || L.type == GGML_TYPE_Q6_K;
+    if (L.type != GGML_TYPE_NVFP4 && L.type != GGML_TYPE_Q8_0 && !(kq && g_mmq_k)) return 0;
+    if (tune_get(TUNE_MMQ_ON, L.type, L.N, L.K) == 0) return 0;
+    const int tv = tune_get(TUNE_MMQ_NC, L.type, L.N, L.K);
+    if (tv == 8 || tv == 16 || tv == 32 || tv == 64) return tv;
     return env == 8 || env == 32 || env == 64 ? env : 16;
+}
+
+template <ggml_type T>
+static void launch_mmqk(const DevMat & W, int nc, const int2 * it, int n, const block_q8_1 * y, int64_t ys, float * out, int64_t os, hipStream_t s) {
+    const V4Layout & L = W.L;
+    static const int kq_env = getenv("G9_MMQ_KQ") ? atoi(getenv("G9_MMQ_KQ")) : 0;
+    const int tk = tune_get(TUNE_MMQ_K, L.type, L.N, L.K);
+    if ((tk >= 0 ? tk : kq_env) == 1) {   // k_mmq_kq: 128-row tiles, 256 threads
+        for (int i0 = 0; i0 < n; i0 += 65535) {
+            const dim3 grid((unsigned) (L.n_rg + 1) / 2, (unsigned) std::min(65535, n - i0)), blk(64, KQ_NW);
+#define G9_KA W.d, L.mat_bytes, it + i0, y, ys, out, os, (int) L.N, (int) L.n_rg, (int) L.nsb_full, L.rg_bytes
+            if (nc == 8) k_mmq_kq<T, 8><<<grid, blk, 0, s>>>(G9_KA);
+            else if (nc == 16) k_mmq_kq<T, 16><<<grid, blk, 0, s>>>(G9_KA);
+            else if (nc == 64) k_mmq_kq<T, 64><<<grid, blk, 0, s>>>(G9_KA);
+            else k_mmq_kq<T, 32><<<grid, blk, 0, s>>>(G9_KA);
+#undef G9_KA
+        }
+        return;
+    }
+    for (int i0 = 0; i0 < n; i0 += 65535) {   // grid y <= 65535
+        const dim3 grid((unsigned) L.n_rg, (unsigned) std::min(65535, n - i0));
+#define G9_MA W.d, L.mat_bytes, it + i0, y, ys, out, os, (int) L.N, (int) L.nsb_full, L.rg_bytes
+        if (nc == 8) k_mmqk_items<T, 8><<<grid, 64, 0, s>>>(G9_MA);
+        else if (nc == 16) k_mmqk_items<T, 16><<<grid, 64, 0, s>>>(G9_MA);
+        else if (nc == 64) k_mmqk_items<T, 64><<<grid, 64, 0, s>>>(G9_MA);
+        else k_mmqk_items<T, 32><<<grid, 64, 0, s>>>(G9_MA);
+#undef G9_MA
+    }
 }
 
 template <ggml_type T>
@@ -604,13 +744,36 @@ bool mv_mmq_items(const DevMat & W, const int * items, int n, const void * y, in
     switch (W.L.type) {
         case GGML_TYPE_NVFP4: launch_mmq<GGML_TYPE_NVFP4>(W, nc, it, n, yb, ys, out, os, s); return true;
         case GGML_TYPE_Q8_0:  launch_mmq<GGML_TYPE_Q8_0>(W, nc, it, n, yb, ys, out, os, s); return true;
+        case GGML_TYPE_Q4_K:  launch_mmqk<GGML_TYPE_Q4_K>(W, nc, it, n, yb, ys, out, os, s); return true;
+        case GGML_TYPE_Q5_K:  launch_mmqk<GGML_TYPE_Q5_K>(W, nc, it, n, yb, ys, out, os, s); return true;
+        case GGML_TYPE_Q6_K:  launch_mmqk<GGML_TYPE_Q6_K>(W, nc, it, n, yb, ys, out, os, s); return true;
         default: return false;
     }
 }
 
-bool mv_q8_ids(const DevMat & W, const int * ids, int nz, const void * y, int64_t yz, float * out, int64_t oz, hipStream_t s) {
-    const V4Layout & L = W.L;
-    if (L.row || !W.quant() || nz < 1) return false;
+static int ids_waves(const V4Layout & L);
+
+bool mv_q8_ids2(const DevMat & A, const DevMat & B, const int * ids, int nz, const void * y, int64_t yz, float * oa, float * ob, int64_t oz,
+                hipStream_t s) {
+    const V4Layout & L = A.L;
+    static const bool off = getenv("G9_IDS2") && atoi(getenv("G9_IDS2")) == 0;
+    if (off || L.row || B.L.row || !A.quant() || nz < 1 || A.L.type != B.L.type || A.L.N != B.L.N || A.L.K != B.L.K ||
+        A.L.mat_bytes != B.L.mat_bytes || A.L.rg_bytes != B.L.rg_bytes || A.L.n_rg != B.L.n_rg) return false;
+    const int S = ids_waves(L);
+    const dim3 grid((unsigned) L.n_rg, 1, (unsigned) (2 * nz));
+    const block_q8_1 * yb = (const block_q8_1 *) y;
+    switch (L.type) {
+#define C(T) case T:         if constexpr (Fast<T>::ok) { if (!g_generic) { k_mv_fast_ids2<T><<<grid, 64 * S, S * 64 * sizeof(float), s>>>(A.d, B.d, L.mat_bytes, ids, nz,             yb, yz, oa, ob, oz, (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes); return true; } }         k_mv_q8_ids2<T><<<grid, 64 * S, S * 64 * sizeof(float), s>>>(A.d, B.d, L.mat_bytes, ids, nz, yb, yz, oa, ob, oz, (int) L.N, (int) L.nsb_full,             L.rem, L.W_tail, L.rg_bytes); return true;
+        C(GGML_TYPE_Q4_0) C(GGML_TYPE_Q4_1) C(GGML_TYPE_Q5_0) C(GGML_TYPE_Q5_1) C(GGML_TYPE_Q8_0) C(GGML_TYPE_Q1_0) C(GGML_TYPE_Q2_0)
+        C(GGML_TYPE_MXFP4) C(GGML_TYPE_NVFP4) C(GGML_TYPE_Q2_K) C(GGML_TYPE_Q3_K) C(GGML_TYPE_Q4_K) C(GGML_TYPE_Q5_K) C(GGML_TYPE_Q6_K)
+        C(GGML_TYPE_IQ2_XXS) C(GGML_TYPE_IQ2_XS) C(GGML_TYPE_IQ2_S) C(GGML_TYPE_IQ3_XXS) C(GGML_TYPE_IQ3_S) C(GGML_TYPE_IQ1_S)
+        C(GGML_TYPE_IQ1_M) C(GGML_TYPE_IQ4_NL) C(GGML_TYPE_IQ4_XS)
+#undef C
+        default: return false;
+    }
+}
+
+static int ids_waves(const V4Layout & L) {
     // exploration: waves a block (1..8) for the grouped kernels; G9_IDS_SL / G9_IDS_SS only for >= 9 / < 9 superblocks a row
     static const int ids_s = getenv("G9_IDS_S") ? atoi(getenv("G9_IDS_S")) : 0;
     static const int ids_sl = getenv("G9_IDS_SL") ? atoi(getenv("G9_IDS_SL")) : ids_s, ids_ss = getenv("G9_IDS_SS") ? atoi(getenv("G9_IDS_SS")) : ids_s;
@@ -619,7 +782,15 @@ bool mv_q8_ids(const DevMat & W, const int * ids, int nz, const void * y, int64_
     // measured (Inkling GSQ, IQ1_S..IQ3_S gate_up, 4.5 superblocks a row): 3 waves a block 76.9 -> 78.2 tok/s against
     // the G9_WAVES rule (5); 2 and 4 slower. Changes the sums. G9_IDS_RULE=0: the G9_WAVES rule.
     if (want <= 0 && ids_rule && L.nsb() < 9) want = 3;
-    const int S = want > 0 ? (int) std::min<int64_t>(std::min(want, 8), std::max<int64_t>(1, L.nsb())) : waves_for(L);
+    const int tv = tune_get(TUNE_IDS_S, L.type, L.N, L.K);
+    if (tv > 0) want = tv;
+    return want > 0 ? (int) std::min<int64_t>(std::min(want, 8), std::max<int64_t>(1, L.nsb())) : waves_for(L);
+}
+
+bool mv_q8_ids(const DevMat & W, const int * ids, int nz, const void * y, int64_t yz, float * out, int64_t oz, hipStream_t s) {
+    const V4Layout & L = W.L;
+    if (L.row || !W.quant() || nz < 1) return false;
+    const int S = ids_waves(L);
     static const bool ids_log = getenv("G9_IDS_LOG") != nullptr;
     if (ids_log) fprintf(stderr, "ids %s N %lld nsb %lld rem %d n_rg %lld S %d\n", ggml_type_name(L.type), (long long) L.N, (long long) L.nsb_full, L.rem, (long long) L.n_rg, S);
     const dim3 grid((unsigned) L.n_rg, 1, (unsigned) nz);

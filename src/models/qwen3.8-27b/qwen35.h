@@ -190,9 +190,18 @@ private:
     void q4_embed(const float * rows, int nt);                   // host embedding rows -> hres_ (hc copies)
     void q4_body(int nt, const int pos4[4], int pbase, int mode); // the trunk on hres_ (mode 0 decode, 1 forward_n, 2 prefill):
                                                                  // h -> hbuf_, the final mixer's output -> xn_
-    void hc_pre(const std::string & p, const float * R, int nt, bool inject);   // mixer p ("blk.N.hc_attn_", "output_hc_", ..) -> xn_ (+ q8_), hinj_
+    // mixer p ("blk.N.hc_attn_", "output_hc_", ..) on R -> xn_ (+ q8_), hinj_; bo (not null): first R += bo x 2 sigmoid(hinj_)
+    // (the previous block's combine, fused into the mixer's norm on the decode path)
+    void hc_pre(const std::string & p, float * R, int nt, bool inject, const float * bo = nullptr);
+    float * q4_stage(int which, int n);   // pinned host rows (which 0: embedding, 1: PLE) for n <= pin_cap_ tokens, else null
+    float * pin_ = nullptr;               // 2 pin_cap_ E floats; the last upload from it is pin_ev_ (waited before a refill)
+    hipEvent_t pin_ev_ = nullptr;
+    int pin_cap_ = 0;
     void hc_post(int nt);                                        // hres_ += t_ x 2 sigmoid(hinj_)
-    void ple_prep(const int32_t * toks, int n);                  // host: n-gram hash + gather -> pemb_
+    void ple_prep(const int32_t * toks, int n);                  // host: the n-gram windows (ple_all_); ple_apply gathers
+    void ple_gather();                                           // host: hash + gather of ple_all_ -> pemb_ (overlaps layer 0)
+    std::vector<int64_t> ple_all_;                               // ngram - 1 history tokens + the ple_n_ pending ones
+    int ple_n_ = 0;
     void ple_apply(int nt);                                      // pemb_ -> hres_ (gate, dilated causal conv)
     void ple_commit(const int32_t * toks, int a);                // conv history + token history after a committed tokens
     void qsa_index(int il, int nt, int pbase);                   // indexer cache: raw + pooled keys (phase 2 groundwork)

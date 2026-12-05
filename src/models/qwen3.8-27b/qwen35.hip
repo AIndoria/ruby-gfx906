@@ -13,6 +13,7 @@
 #include <chrono>
 #include <stdexcept>
 #include <algorithm>
+#include <unistd.h>
 
 namespace g9 {
 
@@ -1659,8 +1660,36 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) 
     // all-ROW layout the fork used for MTP (UD d1 49.0 vs 45.2 tok/s), and plain decode keeps its best layout.
     // G9_MULTI=1 restores the all-ROW layout.
     mv_set_multi(((o.load_mtp && c.has_mtp) || drafter) && getenv("G9_MULTI") && atoi(getenv("G9_MULTI")));
+    mv_set_mmq_k(c.moe);   // K-quant experts: MMQ items in prefill (G9_MMQ_K=0: the items matvec)
+    {   // per-model kernel choices (g9-lab sweep): G9_TUNE=file, else <exe dir>/../tune or ../../tune /<model stem>.tune; G9_TUNE= skips
+        std::string tp;
+        const char * e = getenv("G9_TUNE");
+        if (e) tp = e;
+        else {
+            std::string stem = f.path().substr(f.path().rfind('/') + 1);
+            const size_t of = stem.rfind("-of-");
+            if (of != std::string::npos && of >= 6) stem.erase(of - 6);
+            else if (stem.size() > 5 && stem.compare(stem.size() - 5, 5, ".gguf") == 0) stem.erase(stem.size() - 5);
+            char exe[4096];
+            const ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+            if (n > 0) {
+                std::string d(exe, (size_t) n);
+                d.erase(d.rfind('/'));
+                for (const char * up : {"/../tune/", "/../../tune/"}) {   // build/bin -> <repo>/tune
+                    tp = d + up + stem + ".tune";
+                    if (access(tp.c_str(), R_OK) == 0) break;
+                }
+            }
+        }
+        if (!tp.empty()) {
+            const int n = tune_load(tp);
+            if (n >= 0) fprintf(stderr, "g9: tune %s: %d entries\n", tp.c_str(), n);
+        }
+    }
     w_.load(f,
-        [](const TensorInfo & t) {   // qwen4exp: ple_conv1d (F16 taps) and the [n_embd, hc] norm gammas are arrays too
+        [&](const TensorInfo & t) {   // qwen4exp: ple_conv1d (F16 taps), the [n_embd, hc] norm gammas and the router (raw
+                                      // fp32 rows for k_router_f32) are arrays too
+            if (c.qwen4 && t.name.find("ffn_gate_inp.weight") != std::string::npos) return false;
             return t.n_dims >= 2 && t.name.find("ssm_conv1d") == std::string::npos && t.name.find("ple_conv1d") == std::string::npos &&
                    t.name.find("norm") == std::string::npos;
         },
@@ -1802,7 +1831,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) 
     hrow_.resize(NB * E);
     if (c.qwen4) {
         const size_t HC = c.hc, NL = (size_t) (c.hc_rank + c.hc + 63) / 64 * 64;   // down_inject rows (v4: padded to 64)
-        hres_.alloc(NB * HW * 4); hxn_.alloc(NB * HW * 4); hli_.alloc(NB * NL * 4); hlo2_.alloc(NB * c.hc_rank * 4);
+        hres_.alloc(NB * HW * 4); hxn_.alloc(NB * HW * 4); hli_.alloc(std::max<size_t>(NB, 16 * std::max<size_t>(NM, BMAX)) * NL * 4); hlo2_.alloc(NB * c.hc_rank * 4);   // hli_: <= 16 split-K partials of NMAX tokens
         hgate_.alloc(NB * HW * 4); hinj_.alloc(NB * HC * 4);
         if (c.ple_layer >= 0) {
             const size_t HN = (size_t) (c.ple_conv - 1) * c.ple_ngram;
@@ -1876,7 +1905,12 @@ const float * Qwen35::Vv(const std::string & n) const {
     return w_.vec(n);
 }
 
-Qwen35::~Qwen35() { if (tk_host_) (void) hipHostFree(tk_host_); if (st_) (void) hipStreamDestroy(st_); }
+Qwen35::~Qwen35() {
+    if (tk_host_) (void) hipHostFree(tk_host_);
+    if (pin_) (void) hipHostFree(pin_);
+    if (pin_ev_) (void) hipEventDestroy(pin_ev_);
+    if (st_) (void) hipStreamDestroy(st_);
+}
 
 void Qwen35::reset() {
     for (auto & b : ssm_) if (b.p) G9_CK(hipMemsetAsync(b.p, 0, b.n, st_));
@@ -2104,8 +2138,9 @@ void Qwen35::ffn_dense(int il, int nt, const char * gate, const char * up, const
 void Qwen35::layer_moe(int il, int nt) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, F = c.expert_ff, K = c.n_expert_used, NE = c.n_expert, nz = nt * K;
-    const DevMat & Wr = M(L(il, "ffn_gate_inp.weight"));
-    if (Wr.quant()) throw std::runtime_error("qwen35: a quantized router (ffn_gate_inp) is not supported");
+    const float * Wr32 = c.qwen4 ? Vv(L(il, "ffn_gate_inp.weight")) : nullptr;   // qwen4: raw fp32 rows (k_router_f32)
+    const DevMat * Wrp = Wr32 ? nullptr : &M(L(il, "ffn_gate_inp.weight"));
+    if (Wrp && Wrp->quant()) throw std::runtime_error("qwen35: a quantized router (ffn_gate_inp) is not supported");
     // gate / up: separate (Wg, Wu) or merged (Wg = ffn_gate_up_exps, 2 F rows an expert, gate first; Wu unused): one
     // launch writes both, g / u rows 2 F apart in mg_
     const bool mrg = c.gate_up_merged;
@@ -2117,10 +2152,15 @@ void Qwen35::layer_moe(int il, int nt) {
     const float * x = xn_.as<float>();
     if (q8_src_ != x) { quantize_q8_1(x, q8_.p, E, nt, st_); q8_src_ = x; }
     // 1. router logits in fp32 (the file's fp32 / bf16 weights; an fp16 GEMM could reorder near ties), softmax top K
-    mv_f32(Wr, 0, x, E, mlog_.as<float>(), NE, nt, st_);
+    static const bool rgemm = !getenv("G9_ROUTER_GEMM") || atoi(getenv("G9_ROUTER_GEMM")) != 0;   // prefill: tiled GEMM router (0: the matvec, A/B)
+    if (Wr32 && rgemm && nt > mv_cols_ && E % 32 == 0)
+        k_router_gemm<<<dim3((NE + 63) / 64, (nt + 63) / 64), 256, 0, st_>>>(Wr32, x, E, NE, nt, mlog_.as<float>());
+    else if (Wr32) k_router_f32<<<dim3((NE + 3) / 4, nt), 256, 0, st_>>>(Wr32, x, E, NE, mlog_.as<float>());
+    else mv_f32(*Wrp, 0, x, E, mlog_.as<float>(), NE, nt, st_);
     int * ids = msel_.as<int>();
     float * wts = (float *) (ids + (size_t) mnb_ * K), * sg = wts + (size_t) mnb_ * K;
-    k_moe_route<<<nt, 256, 0, st_>>>(mlog_.as<float>(), NE, K, c.expert_weights_scale, Vv(L(il, "ffn_gate_inp_shexp.weight")), x, E, ids, wts, sg);
+    if (c.qwen4) k_moe_route2<<<nt, 256, 0, st_>>>(mlog_.as<float>(), NE, K, c.expert_weights_scale, Vv(L(il, "ffn_gate_inp_shexp.weight")), x, E, ids, wts, sg);
+    else k_moe_route<<<nt, 256, 0, st_>>>(mlog_.as<float>(), NE, K, c.expert_weights_scale, Vv(L(il, "ffn_gate_inp_shexp.weight")), x, E, ids, wts, sg);
     const int nwe = (int) (q8_bytes(E) / 4);
     const int * srow = nullptr;
     auto nogk = [&](const DevMat & W) {
@@ -2131,8 +2171,10 @@ void Qwen35::layer_moe(int il, int nt) {
         const void * y = q8_.p;
         int64_t yz = 0;
         if (nt > 1) { k_moe_rows<<<nz, 256, 0, st_>>>((const uint32_t *) q8_.p, nullptr, K, nwe, (uint32_t *) myq_.p); y = myq_.p; yz = E / QK8; }
-        if (!mv_q8_ids(Wg, ids, nz, y, yz, gp, GS, st_)) throw nogk(Wg);
-        if (!mrg && !mv_q8_ids(Wu, ids, nz, y, yz, up, GS, st_)) throw nogk(Wu);
+        if (mrg || !mv_q8_ids2(Wg, Wu, ids, nz, y, yz, gp, up, GS, st_)) {   // gate + up: one launch when they match
+            if (!mv_q8_ids(Wg, ids, nz, y, yz, gp, GS, st_)) throw nogk(Wg);
+            if (!mrg && !mv_q8_ids(Wu, ids, nz, y, yz, up, GS, st_)) throw nogk(Wu);
+        }
         k_swiglu_q8<<<dim3((F + 255) / 256, nz), 256, 0, st_>>>(gp, up, F, GS, (block_q8_1 *) mhq_.p);
         if (!mv_q8_ids(Wd, ids, nz, mhq_.p, F / QK8, mdn_.as<float>(), E, st_)) throw nogk(Wd);
         // debug: each slot against one mv_q8 of its expert, same inputs; the first one-token step of each layer (a prompt
@@ -2222,7 +2264,24 @@ void Qwen35::layer_moe(int il, int nt) {
         srow = srw;
     }
     // 3. the shared expert (q8_ still holds x: the routed part wrote only its own buffers), then the sum into t_
-    ffn_dense(il, nt, "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight", msh_.as<float>());
+    bool shx = false;
+    static const bool shslow = getenv("G9_SHEXP_SLOW") != nullptr;   // A/B: ffn_dense
+    if (c.qwen4 && !shslow && nt <= mv_cols_ && q8_src_ == x) {
+        // qwen4 decode / forward_n: gate + up (one launch for one token), SwiGLU straight to q8_1, down; the same
+        // per-column arithmetic for any nt (check-n)
+        const DevMat & Sg = M(L(il, "ffn_gate_shexp.weight")), & Su = M(L(il, "ffn_up_shexp.weight")), & Sd = M(L(il, "ffn_down_shexp.weight"));
+        const int FS = (int) Su.L.N;
+        if (Sg.quant() && Su.quant() && Sd.quant() && FS <= c.n_ff && FS % 256 == 0 && Sg.L.N == FS && Sd.L.K == FS) {
+            if (nt > 1 || !mv_q8_pair(Sg, q8_.p, fg_.as<float>(), Su, q8_.p, fu_.as<float>(), st_)) {
+                mv_q8(Sg, 0, q8_.p, E / QK8, fg_.as<float>(), FS, nt, st_);
+                mv_q8(Su, 0, q8_.p, E / QK8, fu_.as<float>(), FS, nt, st_);
+            }
+            k_swiglu_q8<<<dim3(FS / 256, nt), 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), FS, FS, (block_q8_1 *) q8b_.p);
+            mv_q8(Sd, 0, q8b_.p, FS / QK8, msh_.as<float>(), E, nt, st_);
+            shx = true;
+        }
+    }
+    if (!shx) ffn_dense(il, nt, "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight", msh_.as<float>());
     k_moe_out<<<dim3((E + 255) / 256, nt), 256, 0, st_>>>(mdn_.as<float>(), K, E, wts, srow, msh_.as<float>(), sg, t_.as<float>());
 }
 

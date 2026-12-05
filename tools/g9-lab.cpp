@@ -31,6 +31,7 @@
 #include "qwen35.h"
 #include "text.h"
 #include "fit.h"
+#include "mv.h"
 #include <hip/hip_runtime.h>
 #include <dlfcn.h>
 #include <link.h>
@@ -436,6 +437,26 @@ int main(int argc, char ** argv) {
                 }
                 lab::update();
                 printf("reverted %d\n", n);
+            } else if (cmd == "set") {   // set KEY TYPE[/NxK] VALUE (VALUE -1 unsets)
+                if (a.size() < 3) throw std::runtime_error("set KEY TYPE[/NxK] VALUE");
+                std::string err;
+                if (!tune_set(a[0], a[1], std::stoi(a[2]), &err)) throw std::runtime_error(err);
+                printf("set %s %s %s\n", a[0].c_str(), a[1].c_str(), a[2].c_str());
+            } else if (cmd == "record") {   // record on|off: which (key, type, NxK) the engine looks up; off prints them
+                const bool on = !a.empty() && a[0] == "on";
+                if (on) tune_record(true);
+                else { G9_CK(hipStreamSynchronize(st)); tune_record(false); printf("%s", tune_seen().c_str()); }
+            } else if (cmd == "tune") {
+                printf("%s", tune_dump().c_str());
+            } else if (cmd == "tune-load") {
+                if (a.empty()) throw std::runtime_error("tune-load FILE");
+                printf("loaded %d entries\n", tune_load(a[0]));
+            } else if (cmd == "tune-save") {
+                if (a.empty()) throw std::runtime_error("tune-save FILE");
+                std::ofstream o(a[0]);
+                o << "# g9-lab tune table: key type[/NxK] value\n" << tune_dump();
+                if (!o) throw std::runtime_error("cannot write " + a[0]);
+                printf("saved %s\n", a[0].c_str());
             } else if (cmd == "prompt") {
                 std::string t = line.substr(line.find("prompt") + 6);
                 while (!t.empty() && t[0] == ' ') t.erase(0, 1);

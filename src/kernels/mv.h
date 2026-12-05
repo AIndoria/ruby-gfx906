@@ -2,6 +2,7 @@
 #pragma once
 #include <hip/hip_runtime.h>
 #include "repack.h"
+#include <string>
 
 namespace g9 {
 
@@ -31,6 +32,10 @@ void mv_f32(const DevMat & W, int64_t mat, const float * x, int64_t x_stride, fl
 // MoE decode: out + z * oz = W[ids[z]] . (y + z * yz q8_1 blocks) for z < nz, one launch; ids on the device (no host
 // sync). v4 quant layouts only: false (nothing run) for ROW or float matrices.
 bool mv_q8_ids(const DevMat & W, const int * ids, int nz, const void * y, int64_t yz, float * out, int64_t oz, hipStream_t s);
+// mv_q8_ids of two matrices of one type and layout (MoE gate and up) in one launch, each with mv_q8_ids's arithmetic:
+// oa + z oz = A[ids[z]] . y_z, ob + z oz = B[ids[z]] . y_z. false (nothing run) otherwise or G9_IDS2=0.
+bool mv_q8_ids2(const DevMat & A, const DevMat & B, const int * ids, int nz, const void * y, int64_t yz, float * oa, float * ob, int64_t oz,
+                hipStream_t s);
 // two one-column matvecs in one launch (blockIdx.z = which): oa = A . ya, ob = B . yb, each with mv_q8's arithmetic.
 // v4 layouts with a fast kernel, A and B of one type and layout only: false (nothing run) otherwise. G9_PAIR=0: off.
 bool mv_q8_pair(const DevMat & A, const void * ya, float * oa, const DevMat & B, const void * yb, float * ob, hipStream_t s);
@@ -45,6 +50,8 @@ bool mv_q8_items(const DevMat & W, const int * items, int n, const void * y, int
 // through scalar loads. NVFP4 / Q8_0 v4 layouts of whole superblocks only: 0 / false (nothing run) otherwise.
 // G9_MMQ_NC = 8 | 16 (default) | 32 | 64: the columns (rows of y) an item.
 int mv_mmq_cols(const DevMat & W);
+// K-quant experts (Q4_K / Q5_K / Q6_K) on the MMQ items too (off by default; the Qwen MoE models turn it on). G9_MMQ_K=0: off.
+void mv_set_mmq_k(bool on);
 bool mv_mmq_items(const DevMat & W, const int * items, int n, const void * y, int64_t ys, float * out, int64_t os, hipStream_t s);
 
 // The layout a matrix is uploaded in: ROW (the fork's kernel, mv_row.inc) or v4. G9_LAYOUT=v4|row overrides; the
@@ -61,6 +68,19 @@ bool mv_q8_glu_ok(const DevMat & up, const DevMat & gate);   // mv_q8_glu would 
 // columns (UD-IQ3_XXS MTP depth 1: 36.4 -> 44.6 tok/s). Call before loading weights. G9_MULTI=0 / G9_LAYOUT / G9_ROW_RNC override.
 void mv_set_multi(bool on);
 int mv_splits(const DevMat & W);   // a good ks for mv_q8 (1 unless the matrix has few row groups)
+
+// Tune table (ruby): launch choices per ggml type, or per matrix shape (TYPE/NxK), overriding the built-in rules.
+// Read at load from a per-model file (Qwen35: G9_TUNE, else tune/<model file stem>.tune); g9-lab sets entries live.
+//   mv_s    waves a block of the matvecs and items (1..8)      ids_s   waves a block of the MoE decode matvecs
+//   ks      split-K of the one-column matvecs (mv_splits)       mmq_on  0: no MMQ items for this type (the matvec items)
+//   mmq_nc  columns an MMQ item (8 / 16 / 32 / 64)
+enum TuneKey { TUNE_MV_S, TUNE_IDS_S, TUNE_KS, TUNE_MMQ_ON, TUNE_MMQ_NC, TUNE_MMQ_K, TUNE_NKEYS };   // mmq_k: K-quant MMQ kernel, 0 k_mmqk_items, 1 k_mmq_kq (llama.cpp tiles)
+int tune_get(TuneKey k, ggml_type t, int64_t N = 0, int64_t K = 0);   // -1: unset
+bool tune_set(const std::string & key, const std::string & type, int v, std::string * err = nullptr);   // v < 0: unset
+int tune_load(const std::string & path);   // entries read ("key type value" lines), -1: no file
+std::string tune_dump();
+void tune_record(bool on);   // on: clear, then count the lookups by (key, type, N, K)
+std::string tune_seen();     // "key type/NxK count" lines
 void mv_force_generic(bool on);   // A/B: the vecdotq baseline for every type (also G9_GENERIC=1)
 
 } // namespace g9

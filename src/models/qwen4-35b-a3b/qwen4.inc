@@ -195,3 +195,156 @@ __global__ void __launch_bounds__(128) k_idx_pool(const __half * __restrict__ ik
     }
     ip[(int64_t) j * DI + t] = __float2half(r);
 }
+
+// ---------------------------------------------------------------- decode fast path (nt <= mv_cols_): fewer launches
+// The mixer as 5 launches (was 8): k_hc_post_norm (the previous block's combine + this mixer's norm + its q8_1),
+// down_inject split-K (mv_q8 ks partials), k_hc_lo2 (partial sum + scale + silu -> q8_1, inject), up, k_hc_mix.
+// decode() and forward_n() both take it, so check-n stays bit-exact.
+
+// block (s, t): R[t][s] += bo[t] * 2 sigmoid(inj[t][s]) (bo null: none), then xn = rms(R[t][s]) * w[s], fp32 and as
+// q8_1 (the q8 row of a token is hc E wide, stream s at block s E / 32). E % BS == 0.
+template <int BS>
+__global__ void __launch_bounds__(BS) k_hc_post_norm(float * __restrict__ R, const float * __restrict__ bo, const float * __restrict__ inj,
+        const float * __restrict__ w, float * __restrict__ y, block_q8_1 * __restrict__ q, int E, float eps) {
+    __shared__ float sh[BS / 64];
+    const int s = blockIdx.x, t = blockIdx.y, hc = gridDim.x;
+    const int64_t r = ((int64_t) t * hc + s) * E;
+    float * xr = R + r;
+    const float * wr = w + (int64_t) s * E;
+    float v[16];   // E / BS values a thread (E <= 16 BS)
+    const int n = E / BS;
+    const float wi = bo ? 2.0f * (1.0f / (1.0f + expf(-inj[t * hc + s]))) : 0.0f;
+    float ss = 0.0f;
+    for (int j = 0; j < n; ++j) {
+        const int i = j * BS + threadIdx.x;
+        float x = xr[i];
+        if (bo) { x += bo[(int64_t) t * E + i] * wi; xr[i] = x; }
+        v[j] = x; ss += x * x;
+    }
+    ss = block_sum<BS>(ss, sh);
+    const float sc = rsqrtf(ss / E + eps);
+    block_q8_1 * qr = q + ((int64_t) t * hc + s) * (E / 32);
+    for (int j = 0; j < n; ++j) {
+        const int i = j * BS + threadIdx.x;
+        const float o = sc * v[j] * wr[i];
+        y[r + i] = o;
+        if (q) q8_1_store(o, qr, i);
+    }
+}
+
+// block t, rank threads: lo = (sum of the ks partials, in order) / hc -> silu -> q8_1 (rank / 32 blocks a token);
+// inject likewise (inj null: none). li partial p, token t, row j at li[p ps + t NL + j]. rank % 64 == 0.
+__global__ void k_hc_lo2(const float * __restrict__ li, int ks, int64_t ps, int NL, int rank, int hc, block_q8_1 * __restrict__ q,
+                         float * __restrict__ inj) {
+    const int t = blockIdx.x, j = threadIdx.x;
+    const float sc = 1.0f / (float) hc;
+    const float * b = li + (int64_t) t * NL;
+    float a = 0.0f;
+    for (int p = 0; p < ks; ++p) a += b[p * ps + j];
+    const float v = a * sc;
+    q8_1_store(v / (1.0f + expf(-v)), q + (int64_t) t * (rank / 32), j);
+    if (inj && j < hc) {
+        float c = 0.0f;
+        for (int p = 0; p < ks; ++p) c += b[p * ps + rank + j];
+        inj[t * hc + j] = c * sc;
+    }
+}
+
+// router logits, fp32 weights as raw rows [n][E] (ffn_gate_inp, not a v4 matrix for qwen4): out[t][n] = W[n] . x[t].
+// A wave a row (lane k = lane + 64 j, then a shuffle tree). Grid (N / 4, nt), block 256.
+__global__ void __launch_bounds__(256) k_router_f32(const float * __restrict__ W, const float * __restrict__ x, int E, int N, float * __restrict__ out) {
+    const int n = blockIdx.x * 4 + threadIdx.x / 64, l = threadIdx.x % 64, t = blockIdx.y;
+    if (n >= N) return;
+    const float * wr = W + (int64_t) n * E, * xr = x + (int64_t) t * E;
+    float a = 0.0f;
+    for (int k = l; k < E; k += 64) a += wr[k] * xr[k];
+#pragma unroll
+    for (int o = 32; o > 0; o >>= 1) a += __shfl_xor(a, o, 64);
+    if (l == 0) out[(int64_t) t * N + n] = a;
+}
+
+// prefill chunks: the router logits as a tiled fp32 GEMM (64 experts x 64 tokens a block, k steps of 32; 4 x 4 a
+// thread). Two-level sums (32-term tile partials); not bit-equal to k_router_f32 (prefill only, G9_ROUTER_GEMM=0 turns it off; E % 32 == 0).
+__global__ void __launch_bounds__(256) k_router_gemm(const float * __restrict__ W, const float * __restrict__ x, int E, int N, int nt,
+                                                     float * __restrict__ out) {
+    __shared__ float ws[32][65], xs[32][65];
+    const int n0 = blockIdx.x * 64, t0 = blockIdx.y * 64, tid = threadIdx.x, tx = tid % 16, ty = tid / 16;
+    float acc[4][4] = {};
+    for (int k0 = 0; k0 < E; k0 += 32) {
+        float tp[4][4] = {};   // two-level sum: 32-term tile partials, then the running sum
+#pragma unroll
+        for (int l = tid; l < 64 * 32; l += 256) {
+            const int r = l / 32, k = l % 32;
+            ws[k][r] = n0 + r < N ? W[(int64_t) (n0 + r) * E + k0 + k] : 0.0f;
+            xs[k][r] = t0 + r < nt ? x[(int64_t) (t0 + r) * E + k0 + k] : 0.0f;
+        }
+        __syncthreads();
+#pragma unroll 8
+        for (int k = 0; k < 32; ++k) {
+            float a[4], b[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) { a[i] = ws[k][tx + 16 * i]; b[i] = xs[k][ty + 16 * i]; }
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) tp[i][j] = fmaf(a[i], b[j], tp[i][j]);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) acc[i][j] += tp[i][j];
+        __syncthreads();
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int t = t0 + ty + 16 * j;
+        if (t >= nt) continue;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int n = n0 + tx + 16 * i;
+            if (n < N) out[(int64_t) t * N + n] = acc[i][j];
+        }
+    }
+}
+
+// k_moe_route with the top K picked by K rounds of a block argmax (larger p first, equal p: lower id) in place of the
+// O(n^2) rank count: the same ids, weights and order. n <= 256, K <= 32, block 256.
+__global__ void __launch_bounds__(256) k_moe_route2(const float * __restrict__ lg, int n, int K, float scale, const float * __restrict__ ws,
+        const float * __restrict__ x, int E, int * __restrict__ ids, float * __restrict__ wts, float * __restrict__ sg) {
+    __shared__ float sh[4], pw[32], rv[4];
+    __shared__ int pid[32], ri[4];
+    const int e = threadIdx.x, t = blockIdx.x;
+    lg += (int64_t) t * n; ids += t * K; wts += t * K;
+    const float l = e < n ? lg[e] : -INFINITY;
+    const float mx = block_max<256>(l, sh);
+    const float ex = e < n ? expf(l - mx) : 0.0f;
+    const float p = ex * (1.0f / block_sum<256>(ex, sh));
+    float key = e < n ? p : -INFINITY;
+    for (int k = 0; k < K; ++k) {
+        float bv = key; int bi = e < n ? e : 0x7fffffff;
+#pragma unroll
+        for (int o = 32; o > 0; o >>= 1) {
+            const float a = __shfl_xor(bv, o, 64); const int ai = __shfl_xor(bi, o, 64);
+            if (a > bv || (a == bv && ai < bi)) { bv = a; bi = ai; }
+        }
+        __syncthreads();
+        if ((e & 63) == 0) { rv[e >> 6] = bv; ri[e >> 6] = bi; }
+        __syncthreads();
+        bv = rv[0]; bi = ri[0];
+        for (int w = 1; w < 4; ++w) if (rv[w] > bv || (rv[w] == bv && ri[w] < bi)) { bv = rv[w]; bi = ri[w]; }
+        if (e == bi) { pid[k] = e; pw[k] = p; key = -INFINITY; }
+    }
+    __syncthreads();
+    if (e < K) {   // slot e: each sums the weights in slot order (the same sum)
+        float s = 0.0f;
+        for (int k = 0; k < K; ++k) s += pw[k];
+        ids[e] = pid[e]; wts[e] = pw[e] / fmaxf(s, 6.103515625e-5f) * scale;
+    }
+    if (ws) {
+        x += (int64_t) t * E;
+        float d = 0.0f;
+        for (int i = e; i < E; i += 256) d += ws[i] * x[i];
+        d = block_sum<256>(d, sh);
+        if (e == 0) sg[t] = 1.0f / (1.0f + expf(-d));
+    }
+}

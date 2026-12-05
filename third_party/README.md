@@ -36,3 +36,8 @@ Each keeps its own licence:
 `src/kernels/mv_row.inc` is the gfx906 decode matvec of the llama.cpp patch in
 [G0ldd1/mi50-playground](https://github.com/G0ldd1/mi50-playground) (`llama.cpp/gfx906-kernels.patch`), ported to
 Ruby's ROW layout. It keeps the ggml MIT notice.
+
+`src/kernels/mmq_kq.inc` (`k_mmq_kq`, the K-quant MoE prefill tiles selected by the tune key `mmq_k`) ports the dp4a
+MMQ tile formats, dot products and thread layout for Q4_K / Q5_K / Q6_K from llama.cpp's ggml-cuda (`mmq-load-tiles.cuh`,
+`mmq-vec-dot.cuh`, `vecdotq.cuh`, upstream `15dd330`), with the weight tiles read from Ruby's v4 layout. It keeps the
+ggml MIT notice.

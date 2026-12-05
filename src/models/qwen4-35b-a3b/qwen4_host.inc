@@ -8,18 +8,48 @@
 
 static const char * q4_lm(const GGUFFile & f) { return f.find("output.weight") ? "output.weight" : "token_embd.weight"; }
 
-void Qwen35::hc_pre(const std::string & p, const float * R, int nt, bool inject) {
+void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const float * bo) {
     const QwenConfig & c = c_;
-    const int E = c.n_embd, HW = c.hcw();
-    k_hc_norm<256><<<dim3(c.hc, nt), 256, 0, st_>>>(R, Vv(p + "norm.weight"), hxn_.as<float>(), E, c.eps);
+    const int E = c.n_embd, HW = c.hcw(), RK = c.hc_rank;
     const std::string dn = p + (inject ? "down_inject.weight" : "down.weight");
-    const int NL = (int) M(dn).L.N;   // rank (+ hc inject rows)
-    mv(dn, hxn_.as<float>(), HW, hli_.as<float>(), nt);
-    k_hc_lo<<<nt, 256, 0, st_>>>(hli_.as<float>(), NL, c.hc_rank, c.hc, hlo2_.as<float>(), inject ? hinj_.as<float>() : nullptr);
-    mv(p + "up.weight", hlo2_.as<float>(), c.hc_rank, hgate_.as<float>(), nt);
+    const DevMat & Wd = M(dn), & Wu = M(p + "up.weight");
+    const int NL = (int) Wd.L.N;   // rank (+ hc inject rows)
+    static const bool slow = getenv("G9_HC_SLOW") != nullptr;   // A/B: the 8-launch mixer
+    const bool pn = !slow && E % 256 == 0 && E <= 16 * 256;
+    if (pn) k_hc_post_norm<256><<<dim3(c.hc, nt), 256, 0, st_>>>(R, bo, hinj_.as<float>(), Vv(p + "norm.weight"), hxn_.as<float>(),
+                                                               nt <= mv_cols_ ? (block_q8_1 *) q8_.p : nullptr, E, c.eps);
+    else {
+        if (bo) k_hc_post<<<dim3((E + 255) / 256, nt), 256, 0, st_>>>(R, bo, hinj_.as<float>(), E, c.hc);
+        k_hc_norm<256><<<dim3(c.hc, nt), 256, 0, st_>>>(R, Vv(p + "norm.weight"), hxn_.as<float>(), E, c.eps);
+    }
+    q8_src_ = nullptr;
+    if (pn && nt <= mv_cols_ && Wd.quant() && Wu.quant() && RK % 64 == 0 && RK <= 1024 && Wd.L.K == HW && Wu.L.K == RK) {
+        // decode / forward_n: q8_ is the norm's q8_1; down split-K; partial sum + silu -> q8b_; up
+        const int ks = mv_splits(Wd);
+        mv_q8(Wd, 0, q8_.p, HW / QK8, hli_.as<float>(), NL, nt, st_, ks, (int64_t) nt * NL);
+        k_hc_lo2<<<nt, RK, 0, st_>>>(hli_.as<float>(), ks, (int64_t) nt * NL, NL, RK, c.hc, (block_q8_1 *) q8b_.p,
+                                    inject ? hinj_.as<float>() : nullptr);
+        mv_q8(Wu, 0, q8b_.p, RK / QK8, hgate_.as<float>(), Wu.L.N, nt, st_);
+    } else {
+        mv(dn, hxn_.as<float>(), HW, hli_.as<float>(), nt);
+        k_hc_lo<<<nt, 256, 0, st_>>>(hli_.as<float>(), NL, RK, c.hc, hlo2_.as<float>(), inject ? hinj_.as<float>() : nullptr);
+        mv(p + "up.weight", hlo2_.as<float>(), RK, hgate_.as<float>(), nt);
+    }
     // the block input, fp32 and q8_1 (the next matvecs and layer_moe's shared expert reuse q8_)
     k_hc_mix<<<dim3((E + 255) / 256, nt), 256, 0, st_>>>(hxn_.as<float>(), hgate_.as<float>(), E, c.hc, xn_.as<float>(), (block_q8_1 *) q8_.p);
     q8_src_ = xn_.as<float>();
+}
+
+float * Qwen35::q4_stage(int which, int n) {
+    if (!pin_) {
+        pin_cap_ = std::max<int>(NMAX, pm_);
+        G9_CK(hipHostMalloc((void **) &pin_, (size_t) 2 * pin_cap_ * c_.n_embd * 4, hipHostMallocDefault));
+        G9_CK(hipEventCreateWithFlags(&pin_ev_, hipEventDisableTiming));
+        G9_CK(hipEventRecord(pin_ev_, st_));
+    }
+    if (n > pin_cap_) return nullptr;
+    G9_CK(hipEventSynchronize(pin_ev_));
+    return pin_ + (size_t) which * pin_cap_ * c_.n_embd;
 }
 
 void Qwen35::hc_post(int nt) {
@@ -28,7 +58,12 @@ void Qwen35::hc_post(int nt) {
 
 void Qwen35::q4_embed(const float * rows, int nt) {
     const int E = c_.n_embd;
-    G9_CK(hipMemcpyAsync(xn_.p, rows, (size_t) nt * E * 4, hipMemcpyHostToDevice, st_));
+    float * pin = q4_stage(0, nt);
+    if (pin) {
+        memcpy(pin, rows, (size_t) nt * E * 4);
+        G9_CK(hipMemcpyAsync(xn_.p, pin, (size_t) nt * E * 4, hipMemcpyHostToDevice, st_));
+        G9_CK(hipEventRecord(pin_ev_, st_));
+    } else G9_CK(hipMemcpyAsync(xn_.p, rows, (size_t) nt * E * 4, hipMemcpyHostToDevice, st_));
     k_hc_bcast<<<dim3((E + 255) / 256, nt), 256, 0, st_>>>(xn_.as<float>(), hres_.as<float>(), E, c_.hc);
     q8_src_ = nullptr;
 }
@@ -39,13 +74,28 @@ void Qwen35::q4_embed(const float * rows, int nt) {
 // the image token. n-gram g (2 .. ngram): mixed = x_i m_0 ^ x_{i-1} m_1 ^ .. (uint64, wrapping); head h of it reads row
 // mixed % vocab[h] + offset[h]. The 16 rows of 128 (IQ4_NL, ggml's dequantiser) make the 2048-float input of ple_key /
 // ple_value, heads in order.
+// host time in ple_gather (printed at exit): the gather reads an mmap, so page faults show here
+struct Q4HostTime {
+    double ms = 0, mx = 0; long calls = 0, toks = 0;
+    ~Q4HostTime() { if (calls) fprintf(stderr, "qwen4 ple gather: %ld calls %ld tokens %.3f ms (%.4f ms a token; max call %.3f ms)\n", calls, toks, ms, ms / toks, mx); }
+};
+static Q4HostTime q4_ht;
+
 void Qwen35::ple_prep(const int32_t * toks, int n) {
     const QwenConfig & c = c_;
-    const int NP = c.ple_ngram - 1, PD = c.ple_dim, E = c.n_embd, per = c.ple_heads_per;
+    const int NP = c.ple_ngram - 1;
+    ple_all_.resize((size_t) NP + n);
+    for (int j = 0; j < NP; ++j) ple_all_[j] = ptok_[j];
+    for (int i = 0; i < n; ++i) ple_all_[NP + i] = toks && toks[i] >= 0 ? toks[i] : c.ple_img;
+    ple_n_ = n;
+}
+
+void Qwen35::ple_gather() {
+    const QwenConfig & c = c_;
+    const int NP = c.ple_ngram - 1, PD = c.ple_dim, E = c.n_embd, per = c.ple_heads_per, n = ple_n_;
     const int64_t eos = c.ple_eos;
-    std::vector<int64_t> all((size_t) NP + n);
-    for (int j = 0; j < NP; ++j) all[j] = ptok_[j];
-    for (int i = 0; i < n; ++i) all[NP + i] = toks && toks[i] >= 0 ? toks[i] : c.ple_img;
+    const std::vector<int64_t> & all = ple_all_;
+    const auto t0 = std::chrono::steady_clock::now();
     const GGUFFile & pf = pf_ ? *pf_ : f_;
     const uint8_t * base = pf.data(*pemb_t_);
     const size_t rb = ggml_row_size(pemb_t_->type, PD);
@@ -73,13 +123,22 @@ void Qwen35::ple_prep(const int32_t * toks, int n) {
         }
     }
     // TODO(perf): random 72-byte reads from an 11.5 GB mmap; upstream prefetches the rows (llama_prefetch_rows)
-    G9_CK(hipMemcpyAsync(pemb_.p, prow_.data(), (size_t) n * E * 4, hipMemcpyHostToDevice, st_));
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    q4_ht.ms += ms; q4_ht.mx = std::max(q4_ht.mx, ms); ++q4_ht.calls; q4_ht.toks += n;
+    ple_n_ = 0;
+    float * pin = q4_stage(1, n);   // the embedding upload of this token / chunk (queued first) has to be done
+    if (pin) {
+        memcpy(pin, prow_.data(), (size_t) n * E * 4);
+        G9_CK(hipMemcpyAsync(pemb_.p, pin, (size_t) n * E * 4, hipMemcpyHostToDevice, st_));
+        G9_CK(hipEventRecord(pin_ev_, st_));
+    } else G9_CK(hipMemcpyAsync(pemb_.p, prow_.data(), (size_t) n * E * 4, hipMemcpyHostToDevice, st_));
 }
 
 void Qwen35::ple_apply(int nt) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, HW = c.hcw(), HN = (c.ple_conv - 1) * c.ple_ngram;
     const std::string p = L(c.ple_layer, "ple_");
+    if (ple_n_ > 0) ple_gather();   // here, not in ple_prep: the GPU runs the layers before this meanwhile
     mv(p + "key.weight", pemb_.as<float>(), E, pkey_.as<float>(), nt);     // BF16: mv_f32 (decode), GEMM (prefill)
     mv(p + "value.weight", pemb_.as<float>(), E, pval_.as<float>(), nt);
     k_ple_gate<256><<<dim3(c.hc, nt), 256, 0, st_>>>(pkey_.as<float>(), pval_.as<float>(), hres_.as<float>(), Vv(p + "norm_key.weight"),
@@ -125,22 +184,23 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode) {
     const int lim = c.idx_pool > 0 ? c.idx_topk + c.idx_pool - 1 : o_.n_ctx;   // dense == upstream's selection up to here
     if (pbase + nt > lim && !qsa_dense_)
         throw std::runtime_error("qwen4: past " + std::to_string(lim) + " tokens QSA selects blocks (phase 2, not drafted; G9_QSA_DENSE=1 runs dense)");
+    // each block's combine (R += out 2 sigmoid(inject)) runs inside the next mixer's norm (hc_pre bo); PLE needs it first
+    const float * pend = nullptr;
     for (int il = 0; il < c.n_layer; ++il) {
-        if (il == c.ple_layer) ple_apply(nt);
-        hc_pre(L(il, "hc_attn_"), hres_.as<float>(), nt, true);
+        if (il == c.ple_layer) { if (pend) hc_post(nt); pend = nullptr; ple_apply(nt); }
+        hc_pre(L(il, "hc_attn_"), hres_.as<float>(), nt, true, pend);
         if (c.is_recr[il]) {
             if (mode == 0) layer_gdn(il); else if (mode == 1) layer_gdn_n(il, nt); else layer_gdn_pf(il, nt);
         } else {
             if (idx_on_) qsa_index(il, nt, pbase);
             layer_attn(il, pos4, nt, pbase);
         }
-        hc_post(nt);
-        hc_pre(L(il, "hc_ffn_"), hres_.as<float>(), nt, true);
+        hc_pre(L(il, "hc_ffn_"), hres_.as<float>(), nt, true, t_.as<float>());
         layer_moe(il, nt);
-        hc_post(nt);
+        pend = t_.as<float>();
     }
-    G9_CK(hipMemcpyAsync(hbuf_.p, hres_.p, (size_t) nt * HW * 4, hipMemcpyDeviceToDevice, st_));   // the MTP h (before the final mixer)
-    hc_pre("output_hc_", hres_.as<float>(), nt, false);   // the final mixer is the output norm -> xn_
+    hc_pre("output_hc_", hres_.as<float>(), nt, false, pend);   // the final mixer is the output norm -> xn_ (R combined in place)
+    G9_CK(hipMemcpyAsync(hbuf_.p, hres_.p, (size_t) nt * HW * 4, hipMemcpyDeviceToDevice, st_));   // the MTP h (the final residual)
 }
 
 const float * Qwen35::q4_decode(int token, const float * embd, const int * pos4in) {
@@ -251,11 +311,10 @@ const float * Qwen35::q4_mtp(const float * h, const int32_t * toks, int n, int p
     hc_pre(L(il, "hc_attn_"), hres_.as<float>(), n, true);
     if (idx_on_) qsa_index(il, n, pos0);
     layer_attn(il, pos4, n, pos0);
-    hc_post(n);
-    hc_pre(L(il, "hc_ffn_"), hres_.as<float>(), n, true);
+    hc_pre(L(il, "hc_ffn_"), hres_.as<float>(), n, true, t_.as<float>());
     layer_moe(il, n);
     hc_post(n);
-    const float * hl = hres_.as<float>() + (size_t) (n - 1) * HW;
+    float * hl = hres_.as<float>() + (size_t) (n - 1) * HW;
     G9_CK(hipMemcpyAsync(mtph_.p, hl, (size_t) HW * 4, hipMemcpyDeviceToDevice, st_));
     if (!want_logits) return nullptr;
     hc_pre(nx + "hc_head_", hl, 1, false);   // -> xn_ row 0
