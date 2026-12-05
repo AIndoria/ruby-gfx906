@@ -368,3 +368,5 @@ __global__ void __launch_bounds__(256) k_moe_route2(const float * __restrict__ l
         if (e == 0) sg[t] = 1.0f / (1.0f + expf(-d));
     }
 }
+
+#include "qwen4_dec.inc"

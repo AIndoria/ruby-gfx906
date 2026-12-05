@@ -8,6 +8,15 @@
 
 static const char * q4_lm(const GGUFFile & f) { return f.find("output.weight") ? "output.weight" : "token_embd.weight"; }
 
+// hinj_ holds two halves (the fused mixer reads the previous inject from one and writes the new one to the other); the
+// half with the latest inject
+float * Qwen35::q4_inj() { return hinj_.as<float>() + (size_t) hinj_p_ * (hinj_.n / 8); }
+
+// G9_HC_FUSE (default 1): the 2-launch mixer (k_q4_hcdown + k_q4_hcup) where it applies; 0: the 5-launch one.
+// G9_HC_DM: down split-K partials a stream (default 3: 12 partials)
+static bool q4_hc_fuse() { static const bool on = !getenv("G9_HC_FUSE") || atoi(getenv("G9_HC_FUSE")) != 0; return on; }
+static int q4_hc_dm() { static const int m = getenv("G9_HC_DM") ? std::max(1, std::min(4, atoi(getenv("G9_HC_DM")))) : 3; return m; }
+
 void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const float * bo) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, HW = c.hcw(), RK = c.hc_rank;
@@ -15,11 +24,33 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
     const DevMat & Wd = M(dn), & Wu = M(p + "up.weight");
     const int NL = (int) Wd.L.N;   // rank (+ hc inject rows)
     static const bool slow = getenv("G9_HC_SLOW") != nullptr;   // A/B: the 8-launch mixer
+    if (!slow && q4_hc_fuse() && nt <= mv_cols_ && E == Q4_E && c.hc == Q4_HC && RK == Q4_RK && NL == RK + (inject ? c.hc : 0) &&
+        Wd.L.type == GGML_TYPE_Q8_0 && Wu.L.type == GGML_TYPE_Q8_0 && !Wd.L.row && !Wu.L.row && Wd.L.K == HW && Wd.L.nsb_full == HW / 64 &&
+        Wd.L.rem == 0 && Wu.L.K == RK && Wu.L.N == HW && Wu.L.nsb_full == RK / 64 && Wu.L.rem == 0) {
+        const int m = q4_hc_dm();
+        const int64_t ps = (int64_t) nt * NL;
+        float * io = q4_inj(), * inw = hinj_.as<float>() + (size_t) (hinj_p_ ^ 1) * (hinj_.n / 8);
+        const float * nw = Vv(p + "norm.weight");
+        const dim3 gd((unsigned) Wd.L.n_rg, 4 * m, nt), gu(E / 64, nt);
+        float * hl = hli_.as<float>(), * sc = hxn_.as<float>(), * xo = xn_.as<float>();
+        block_q8_1 * qo = (block_q8_1 *) q8_.p;
+        float * inn = inject ? inw : nullptr;
+        switch (m) {
+#define Q4_HC_CASE(M_) case M_: \
+            k_q4_hcdown<M_><<<gd, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, R, bo, io, nw, hl, ps, NL, sc, c.eps); \
+            k_q4_hcup<4 * M_><<<gu, 256, 0, st_>>>(Wu.mat(0), Wu.L.rg_bytes, hl, ps, NL, R, bo, io, inn, nw, sc, xo, qo); break;
+        Q4_HC_CASE(1) Q4_HC_CASE(2) Q4_HC_CASE(3) default: Q4_HC_CASE(4)
+#undef Q4_HC_CASE
+        }
+        if (inject) hinj_p_ ^= 1;
+        q8_src_ = xn_.as<float>();
+        return;
+    }
     const bool pn = !slow && E % 256 == 0 && E <= 16 * 256;
-    if (pn) k_hc_post_norm<256><<<dim3(c.hc, nt), 256, 0, st_>>>(R, bo, hinj_.as<float>(), Vv(p + "norm.weight"), hxn_.as<float>(),
+    if (pn) k_hc_post_norm<256><<<dim3(c.hc, nt), 256, 0, st_>>>(R, bo, q4_inj(), Vv(p + "norm.weight"), hxn_.as<float>(),
                                                                nt <= mv_cols_ ? (block_q8_1 *) q8_.p : nullptr, E, c.eps);
     else {
-        if (bo) k_hc_post<<<dim3((E + 255) / 256, nt), 256, 0, st_>>>(R, bo, hinj_.as<float>(), E, c.hc);
+        if (bo) k_hc_post<<<dim3((E + 255) / 256, nt), 256, 0, st_>>>(R, bo, q4_inj(), E, c.hc);
         k_hc_norm<256><<<dim3(c.hc, nt), 256, 0, st_>>>(R, Vv(p + "norm.weight"), hxn_.as<float>(), E, c.eps);
     }
     q8_src_ = nullptr;
@@ -28,11 +59,11 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
         const int ks = mv_splits(Wd);
         mv_q8(Wd, 0, q8_.p, HW / QK8, hli_.as<float>(), NL, nt, st_, ks, (int64_t) nt * NL);
         k_hc_lo2<<<nt, RK, 0, st_>>>(hli_.as<float>(), ks, (int64_t) nt * NL, NL, RK, c.hc, (block_q8_1 *) q8b_.p,
-                                    inject ? hinj_.as<float>() : nullptr);
+                                    inject ? q4_inj() : nullptr);
         mv_q8(Wu, 0, q8b_.p, RK / QK8, hgate_.as<float>(), Wu.L.N, nt, st_);
     } else {
         mv(dn, hxn_.as<float>(), HW, hli_.as<float>(), nt);
-        k_hc_lo<<<nt, 256, 0, st_>>>(hli_.as<float>(), NL, RK, c.hc, hlo2_.as<float>(), inject ? hinj_.as<float>() : nullptr);
+        k_hc_lo<<<nt, 256, 0, st_>>>(hli_.as<float>(), NL, RK, c.hc, hlo2_.as<float>(), inject ? q4_inj() : nullptr);
         mv(p + "up.weight", hlo2_.as<float>(), RK, hgate_.as<float>(), nt);
     }
     // the block input, fp32 and q8_1 (the next matvecs and layer_moe's shared expert reuse q8_)
@@ -53,7 +84,7 @@ float * Qwen35::q4_stage(int which, int n) {
 }
 
 void Qwen35::hc_post(int nt) {
-    k_hc_post<<<dim3((c_.n_embd + 255) / 256, nt), 256, 0, st_>>>(hres_.as<float>(), t_.as<float>(), hinj_.as<float>(), c_.n_embd, c_.hc);
+    k_hc_post<<<dim3((c_.n_embd + 255) / 256, nt), 256, 0, st_>>>(hres_.as<float>(), t_.as<float>(), q4_inj(), c_.n_embd, c_.hc);
 }
 
 void Qwen35::q4_embed(const float * rows, int nt) {
@@ -81,6 +112,36 @@ struct Q4HostTime {
 };
 static Q4HostTime q4_ht;
 
+// the table rows of token i of ple_all_ (NP predecessors first): row of head h at rows[h], h < (ngram - 1) heads_per
+static void q4_ple_rows(const QwenConfig & c, const std::vector<int64_t> & all, int i, int64_t * rows) {
+    const int NP = c.ple_ngram - 1, per = c.ple_heads_per;
+    const int64_t eos = c.ple_eos;
+    int64_t ctx[8];
+    ctx[0] = all[NP + i];
+    bool cut = false;
+    for (int s = 1; s <= NP; ++s) {
+        const int64_t t = cut ? -1 : all[NP + i - s];
+        cut = cut || t < 0 || t == eos;
+        ctx[s] = cut ? eos : t;
+    }
+    for (int g = 2; g <= c.ple_ngram; ++g) {
+        uint64_t mixed = (uint64_t) ctx[0] * c.ple_mult[0];
+        for (int j = 1; j < g; ++j) mixed ^= (uint64_t) ctx[j] * c.ple_mult[j];
+        for (int k = 0; k < per; ++k) {
+            const int h = (g - 2) * per + k;
+            rows[h] = (int64_t) (mixed % (uint64_t) c.ple_vocab[h]) + c.ple_off[h];
+        }
+    }
+}
+
+// G9_PLE_PF (default 1): ple_prep asks the kernel to read the pages of the rows the gather will need (MADV_WILLNEED, no
+// wait), so the reads run in parallel while the host launches the layers before the PLE layer. Measured before: a run
+// whose table pages had left the page cache spent 5.4 ms a token in the gather (tg128 85 -> 54 tok/s).
+static bool q4_ple_pf() {
+    static const bool on = !getenv("G9_PLE_PF") || atoi(getenv("G9_PLE_PF")) != 0;
+    return on;
+}
+
 void Qwen35::ple_prep(const int32_t * toks, int n) {
     const QwenConfig & c = c_;
     const int NP = c.ple_ngram - 1;
@@ -88,38 +149,38 @@ void Qwen35::ple_prep(const int32_t * toks, int n) {
     for (int j = 0; j < NP; ++j) ple_all_[j] = ptok_[j];
     for (int i = 0; i < n; ++i) ple_all_[NP + i] = toks && toks[i] >= 0 ? toks[i] : c.ple_img;
     ple_n_ = n;
+    if (q4_ple_pf() && pemb_t_ && n <= 64) {   // decode / forward_n (a prefill chunk's gather is long anyway)
+        const GGUFFile & pf = pf_ ? *pf_ : f_;
+        const uint8_t * base = pf.data(*pemb_t_);
+        const size_t rb = ggml_row_size(pemb_t_->type, c.ple_dim), pg = 4096;
+        const int nh = (c.ple_ngram - 1) * c.ple_heads_per;
+        int64_t rows[64];
+        for (int i = 0; i < n; ++i) {
+            q4_ple_rows(c, ple_all_, i, rows);
+            for (int h = 0; h < nh; ++h) {
+                const uintptr_t a = (uintptr_t) (base + (size_t) rows[h] * rb), a0 = a & ~(uintptr_t) (pg - 1);
+                madvise((void *) a0, (a + rb - a0 + pg - 1) & ~(uintptr_t) (pg - 1), MADV_WILLNEED);
+            }
+        }
+    }
 }
 
 void Qwen35::ple_gather() {
     const QwenConfig & c = c_;
-    const int NP = c.ple_ngram - 1, PD = c.ple_dim, E = c.n_embd, per = c.ple_heads_per, n = ple_n_;
-    const int64_t eos = c.ple_eos;
-    const std::vector<int64_t> & all = ple_all_;
+    const int PD = c.ple_dim, E = c.n_embd, n = ple_n_, nh = (c.ple_ngram - 1) * c.ple_heads_per;
     const auto t0 = std::chrono::steady_clock::now();
     const GGUFFile & pf = pf_ ? *pf_ : f_;
     const uint8_t * base = pf.data(*pemb_t_);
     const size_t rb = ggml_row_size(pemb_t_->type, PD);
     const auto * tr = ggml_get_type_traits(pemb_t_->type);
+    int64_t rows[64];
     for (int i = 0; i < n; ++i) {
-        int64_t ctx[8];
-        ctx[0] = all[NP + i];
-        bool cut = false;
-        for (int s = 1; s <= NP; ++s) {
-            const int64_t t = cut ? -1 : all[NP + i - s];
-            cut = cut || t < 0 || t == eos;
-            ctx[s] = cut ? eos : t;
-        }
-        for (int g = 2; g <= c.ple_ngram; ++g) {
-            uint64_t mixed = (uint64_t) ctx[0] * c.ple_mult[0];
-            for (int j = 1; j < g; ++j) mixed ^= (uint64_t) ctx[j] * c.ple_mult[j];
-            for (int k = 0; k < per; ++k) {
-                const int h = (g - 2) * per + k;
-                const int64_t row = (int64_t) (mixed % (uint64_t) c.ple_vocab[h]) + c.ple_off[h];
-                float * dst = prow_.data() + (size_t) i * E + (size_t) h * PD;
-                const uint8_t * src = base + (size_t) row * rb;
-                if (pemb_t_->type == GGML_TYPE_F32) memcpy(dst, src, (size_t) PD * 4);
-                else tr->to_float(src, dst, PD);
-            }
+        q4_ple_rows(c, ple_all_, i, rows);
+        for (int h = 0; h < nh; ++h) {
+            float * dst = prow_.data() + (size_t) i * E + (size_t) h * PD;
+            const uint8_t * src = base + (size_t) rows[h] * rb;
+            if (pemb_t_->type == GGML_TYPE_F32) memcpy(dst, src, (size_t) PD * 4);
+            else tr->to_float(src, dst, PD);
         }
     }
     // TODO(perf): random 72-byte reads from an 11.5 GB mmap; upstream prefetches the rows (llama_prefetch_rows)
@@ -329,4 +390,92 @@ const float * Qwen35::q4_mtp(const float * h, const int32_t * toks, int n, int p
         mtp_nlog_ = (int) Wr.L.N;
     } else mv(q4_lm(f_), xn_.as<float>(), E, mtplog_.as<float>(), 1);
     return mtplog_.as<float>();
+}
+
+// qwen4 MoE FFN for nt <= mv_cols_ (decode, forward_n) in 3 launches: router + route (k_q4_router), k_q4_gu (experts +
+// shared gate / up / SwiGLU -> q8_1), k_q4_down (experts + shared down + weighted sum -> t_). G9_MOE_FUSE=0: layer_moe's
+// 9-launch path. False when a tensor's type / layout is not the one the kernels take (blk.40's Q5_K shared expert).
+bool Qwen35::q4_moe(int il, int nt) {
+    static const bool on = !getenv("G9_MOE_FUSE") || atoi(getenv("G9_MOE_FUSE")) != 0;
+    const QwenConfig & c = c_;
+    const int E = c.n_embd, F = c.expert_ff, K = c.n_expert_used, NE = c.n_expert;
+    if (!on || c.gate_up_merged || K != 8 || F != 512 || E != Q4_E || nt > mv_cols_) return false;
+    const DevMat & Wg = M(L(il, "ffn_gate_exps.weight")), & Wu = M(L(il, "ffn_up_exps.weight")), & Wd = M(L(il, "ffn_down_exps.weight"));
+    const DevMat & Sg = M(L(il, "ffn_gate_shexp.weight")), & Su = M(L(il, "ffn_up_shexp.weight")), & Sd = M(L(il, "ffn_down_shexp.weight"));
+    const ggml_type tg = Wg.L.type, td = Wd.L.type;
+    auto kq = [](const DevMat & W, ggml_type t, int64_t K_, int64_t N_) {
+        const int G = t == GGML_TYPE_Q6_K ? 2 : 1;
+        return !W.L.row && W.L.type == t && W.L.K == K_ && W.L.N == N_ && W.L.rem == 0 && W.L.nsb_full == K_ / (256 * G) && W.L.n_rg == N_ / 64;
+    };
+    auto q8 = [](const DevMat & W, int64_t K_, int64_t N_) {
+        return !W.L.row && W.L.type == GGML_TYPE_Q8_0 && W.L.K == K_ && W.L.N == N_ && W.L.rem == 0 && W.L.nsb_full == K_ / 64 && W.L.n_rg == N_ / 64 && W.L.n_mat == 1;
+    };
+    if (!(tg == GGML_TYPE_Q4_K || tg == GGML_TYPE_Q5_K) || !(td == GGML_TYPE_Q5_K || td == GGML_TYPE_Q6_K)) return false;
+    if (!kq(Wg, tg, E, F) || !kq(Wu, tg, E, F) || Wg.L.mat_bytes != Wu.L.mat_bytes || Wg.L.rg_bytes != Wu.L.rg_bytes || !kq(Wd, td, F, E)) return false;
+    if (!q8(Sg, E, F) || !q8(Su, E, F) || !q8(Sd, F, E) || Sg.L.rg_bytes != Su.L.rg_bytes) return false;
+    const float * x = xn_.as<float>();
+    if (q8_src_ != x) { quantize_q8_1(x, q8_.p, E, nt, st_); q8_src_ = x; }
+    int * ids = msel_.as<int>();
+    float * wts = (float *) (ids + (size_t) mnb_ * K), * sg = wts + (size_t) mnb_ * K;
+    static const bool r1 = !getenv("G9_ROUTE1") || atoi(getenv("G9_ROUTE1")) != 0;   // 0: router and route as 2 launches
+    if (r1 && NE <= 256 && nt <= 64)
+    {
+        const float * ws = Vv(L(il, "ffn_gate_inp_shexp.weight"));
+        k_q4_router<<<dim3((NE + (ws ? 1 : 0) + 3) / 4, nt), 256, 0, st_>>>(Vv(L(il, "ffn_gate_inp.weight")), x, NE, mlog_.as<float>(), K,
+                                                                           c.expert_weights_scale, ws, ids, wts, sg);
+    }
+    else {
+        k_router_f32<<<dim3((NE + 3) / 4, nt), 256, 0, st_>>>(Vv(L(il, "ffn_gate_inp.weight")), x, E, NE, mlog_.as<float>());
+        k_moe_route2<<<nt, 256, 0, st_>>>(mlog_.as<float>(), NE, K, c.expert_weights_scale, Vv(L(il, "ffn_gate_inp_shexp.weight")), x, E, ids, wts, sg);
+    }
+    const int nz = nt * K;
+    block_q8_1 * hq = (block_q8_1 *) mhq_.p, * shq = (block_q8_1 *) q8b_.p;
+    if (tg == GGML_TYPE_Q4_K)
+        k_q4_gu<GGML_TYPE_Q4_K><<<dim3(F / 64, nz + nt), 512, 0, st_>>>(Wg.d, Wu.d, Wg.L.mat_bytes, Wg.L.rg_bytes, ids, nz, K, (const block_q8_1 *) q8_.p,
+            Sg.mat(0), Su.mat(0), Sg.L.rg_bytes, F, hq, shq);
+    else
+        k_q4_gu<GGML_TYPE_Q5_K><<<dim3(F / 64, nz + nt), 512, 0, st_>>>(Wg.d, Wu.d, Wg.L.mat_bytes, Wg.L.rg_bytes, ids, nz, K, (const block_q8_1 *) q8_.p,
+            Sg.mat(0), Su.mat(0), Sg.L.rg_bytes, F, hq, shq);
+    if (td == GGML_TYPE_Q5_K)
+        k_q4_down<GGML_TYPE_Q5_K><<<dim3(E / 64, nt), 64 * (K + 1), 0, st_>>>(Wd.d, Wd.L.mat_bytes, Wd.L.rg_bytes, ids, wts, sg, K, F, hq, Sd.mat(0),
+            Sd.L.rg_bytes, shq, t_.as<float>());
+    else
+        k_q4_down<GGML_TYPE_Q6_K><<<dim3(E / 64, nt), 64 * (K + 1), 0, st_>>>(Wd.d, Wd.L.mat_bytes, Wd.L.rg_bytes, ids, wts, sg, K, F, hq, Sd.mat(0),
+            Sd.L.rg_bytes, shq, t_.as<float>());
+    return true;
+}
+
+// GDN decode: qkv and z are row views of one matrix (attn_qkv_gate): one launch over all its rows into qkv_ (z right after
+// the conv_dim qkv rows) instead of two. Each row's arithmetic is the same kernel's, so forward_n (two views, NT columns)
+// is unchanged against decode. G9_QKVZ=0: two launches. Returns z (null: not applicable, the caller runs the views).
+float * Qwen35::q4_qkvz(int il) {
+    static const bool on = !getenv("G9_QKVZ") || atoi(getenv("G9_QKVZ")) != 0;
+    const QwenConfig & c = c_;
+    if (!on || !c.qwen4 || !fuse_) return nullptr;   // the unfused GDN path reads z_
+    const DevMat * Wm = w_.find_mat(L(il, "attn_qkv_gate.weight"));
+    const int64_t C = c.conv_dim();
+    if (!Wm || !Wm->quant() || Wm->L.row || Wm->L.n_mat != 1 || Wm->L.K != c.n_embd || Wm->L.N != C + c.ssm_inner || C % 64 ||
+        qkv_.n < (size_t) Wm->L.N * 4 || mv_splits(*Wm) != 1) return nullptr;
+    // the same waves a block as each view gets (mv.hip waves_for), so every row sums in the same order as forward_n's
+    // two-view matvecs (check-n): the merged shape gets the views' S in the tune table, once
+    static int s_ok = -1;
+    if (s_ok < 0) {
+        const DevMat & Wq = M(L(il, "attn_qkv.weight")), & Wz = M(L(il, "attn_gate.weight"));
+        auto rule = [](const V4Layout & V) {
+            static const int64_t target = getenv("G9_WAVES") ? atoi(getenv("G9_WAVES")) : 960;
+            int64_t S = std::min<int64_t>(8, std::max<int64_t>(1, (target + V.n_rg - 1) / V.n_rg));
+            const int tv = tune_get(TUNE_MV_S, V.type, V.N, V.K);
+            if (tv > 0) S = std::min(tv, 8);
+            return (int) std::min<int64_t>(S, std::max<int64_t>(1, V.nsb()));
+        };
+        const int sq = rule(Wq.L), sz = rule(Wz.L);
+        s_ok = sq == sz && mv_splits(Wq) == 1 && mv_splits(Wz) == 1 && tune_get(TUNE_MV_S, Wm->L.type, Wm->L.N, Wm->L.K) <= 0 &&
+               tune_set("mv_s", std::string(ggml_type_name(Wm->L.type)) + "/" + std::to_string(Wm->L.N) + "x" + std::to_string(Wm->L.K), sq) ? 1 : 0;
+        if (rule(Wm->L) != sq) s_ok = 0;
+    }
+    if (!s_ok) return nullptr;
+    const float * x = xn_.as<float>();
+    if (q8_src_ != x) { quantize_q8_1(x, q8_.p, c.n_embd, 1, st_); q8_src_ = x; }
+    mvq(*Wm, qkv_.as<float>());
+    return qkv_.as<float>() + C;
 }
