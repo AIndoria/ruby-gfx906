@@ -1,10 +1,12 @@
-// Qwen3.8 (arch qwen35) forward pass, plain (unfused) decode graph: one token at a time per sequence.
+// Qwen3.8 (arch qwen35) forward pass, plain (unfused) decode graph: one token at a time per sequence. Also arch qwen35moe
+// (QwenConfig::moe): the same blocks with layer_moe as the FFN.
 // Blocks (attention, gated delta net, MLP, MTP) are separate functions so a new release can reuse what matches.
 #pragma once
 #include <memory>
 #include <initializer_list>
 #include <string>
 #include <utility>
+#include <set>
 #include <vector>
 #include "config.h"
 #include "gguf_file.h"
@@ -20,6 +22,7 @@ struct QwenOptions {
     bool kv_q8 = false;     // q8_0 KV cache (272-byte rows; G9_KV=q8_0 also turns it on)
     int prefill_chunk = 1024;  // batched GEMM prefill: tokens a chunk, halved until it fits in memory (0: off; G9_PCHUNK sets it exactly)
     int n_slots = 1;        // independent sequences, each with its own KV cache, GDN / conv state and MTP h (use_slot)
+    std::string ple_path;   // qwen4exp: the GGUF holding per_layer_token_embd (default: G9_PLE, else the model's split siblings)
 };
 
 class Gemm;
@@ -65,7 +68,8 @@ public:
     void forward_n(const int32_t * toks, int n);
     void commit(int a);                             // keep the first a tokens of the last forward_n (GDN / conv, n_past)
     const float * logits_n(int i) const { return logits_.as<float>() + (size_t) i * c_.n_vocab; }
-    const float * h_n(int i) const { return hbuf_.as<float>() + (size_t) i * c_.n_embd; }
+    const float * h_n(int i) const { return hbuf_.as<float>() + (size_t) i * h_width(); }
+    int h_width() const { return c_.qwen4 ? c_.hcw() : c_.n_embd; }   // floats an MTP h row (qwen4exp: the hc-wide residual)
     bool has_mtp() const { return mtp_on_; }
     std::vector<StateRegion> state_regions();       // recurrent state + the pending MTP h (CheckpointStore)
     void set_n_past(int n) { n_past_ = n; last_n_ = 0; }
@@ -101,6 +105,9 @@ private:
     void layer_gdn_pf(int il, int nt);             // prefill: the chunk's tokens, state committed
     void layer_attn(int il, const int pos4[4], int nt, int pbase);
     void layer_ffn(int il, int nt = 1);
+    // SwiGLU on xn_ (nt rows) into out: the dense FFN (ffn_gate / up / down) or qwen35moe's shared expert (*_shexp)
+    void ffn_dense(int il, int nt, const char * gate, const char * up, const char * down, float * out);
+    void layer_moe(int il, int nt);                // qwen35moe FFN into t_: routed experts + the gated shared expert
     void layer_gdn_b(int il, const int * slots, int B);                     // decode_batch: per-slot GDN state
     void layer_attn_b(int il, const int * slots, int B);                    // decode_batch: per-slot KV cache
     std::vector<DevBuf> & st_kv(int s, bool v) { return s == slot_ ? (v ? kv_v_ : kv_k_) : (v ? park_[s].kv_v : park_[s].kv_k); }
@@ -151,6 +158,7 @@ private:
     DevBuf hbuf_, gsv_, qkvs_, cl_, mtpe_, cat_, mtph_, mtplog_, hpend_, hcat_;   // forward_n / commit / MTP
     int mtp_nlog_ = 0;
     size_t gsv_per_ = 0, qkvs_per_ = 0;
+    int64_t qst_ = 0;                      // floats between forward_n's saved qkv rows (k_gdn_commit); 0: conv_dim
     int n_recr_ = 0, last_n_ = 0;
     bool mtp_on_ = false;
     bool fuse_ = true;                     // fused small-op kernels (G9_NO_FUSE=1: the separate kernels, for A/B)
@@ -158,6 +166,14 @@ private:
     int pm_ = 0;                           // prefill chunk (0: no GEMM prefill)
     int pf_min_ = 26;                      // prefill() below this many tokens: forward_n chunks (G9_PF_MIN)
     std::unique_ptr<Gemm> gemm_;
+    // qwen35moe scratch: router logits [NB][n_expert]; ids [NB][K], weights [NB][K], shared gate [NB] (msel_); expert rows
+    // (decode / forward_n: the (token, slot) pairs z = t K + k; a prefill chunk: rows grouped by expert, padded to 8):
+    // q8_1 input (myq_), gate / up out, h (q8_1), down out; the shared expert's out; the row tables (prefill)
+    DevBuf mlog_, msel_, myq_, mg_, mu_, mhq_, mdn_, msh_, mrow_;
+    std::vector<int> mids_h_, mrow_h_;
+    int mrows_max_ = 0, mnb_ = 0;
+    bool moe_check_ = false;               // G9_MOE_CHECK=1 (debug): grouped expert matvecs vs one mv_q8 an expert, first decode step
+    std::set<int> moe_checked_;            // the layers G9_MOE_CHECK has checked
     struct SlotState {                     // a parked slot's sequence state (the current slot's lives in the members)
         std::vector<DevBuf> kv_k, kv_v, ssm, conv;
         DevBuf hpend, cl;
@@ -166,6 +182,47 @@ private:
     std::vector<SlotState> park_;          // n_slots entries; park_[slot_] is empty while slot_ is current
     int slot_ = 0;
     void build_commit_table(const std::vector<DevBuf> & ssm, const std::vector<DevBuf> & conv, DevBuf & cl);
+
+    // ---- qwen4exp (QwenConfig::qwen4): qwen4.inc (kernels), qwen4_host.inc (these). DRAFT: one slot, dense QSA (phase 1)
+    const float * q4_decode(int token, const float * embd, const int * pos4);
+    void q4_forward_n(const int32_t * toks, int n);
+    const float * q4_prefill(const int32_t * toks, int n, bool mtp_pairs, float * all_logits);
+    const float * q4_mtp(const float * h, const int32_t * toks, int n, int pos0, bool want_logits, const float * embd);
+    void q4_embed(const float * rows, int nt);                   // host embedding rows -> hres_ (hc copies)
+    void q4_body(int nt, const int pos4[4], int pbase, int mode); // the trunk on hres_ (mode 0 decode, 1 forward_n, 2 prefill):
+                                                                 // h -> hbuf_, the final mixer's output -> xn_
+    // mixer p ("blk.N.hc_attn_", "output_hc_", ..) on R -> xn_ (+ q8_), hinj_; bo (not null): first R += bo x 2 sigmoid(hinj_)
+    // (the previous block's combine, fused into the mixer's norm on the decode path)
+    void hc_pre(const std::string & p, float * R, int nt, bool inject, const float * bo = nullptr);
+    float * q4_stage(int which, int n);   // pinned host rows (which 0: embedding, 1: PLE) for n <= pin_cap_ tokens, else null
+    float * pin_ = nullptr;               // 2 pin_cap_ E floats; the last upload from it is pin_ev_ (waited before a refill)
+    hipEvent_t pin_ev_ = nullptr;
+    int pin_cap_ = 0;
+    void hc_post(int nt);                                        // hres_ += t_ x 2 sigmoid(hinj_)
+    float * q4_inj();                                            // the hinj_ half with the latest inject
+    int hinj_p_ = 0;                                             // hinj_ ping-pong (fused mixer: reads one half, writes the other)
+    bool q4_moe(int il, int nt);                                 // the fused decode MoE (qwen4_host.inc); false: not applicable
+    float * q4_qkvz(int il);                                     // GDN decode qkv + z in one matvec; returns z (null: not applicable)
+    const DevMat * q4_qkvz_mat(int il);                          // its checks + tune entry: the merged qkv+z matrix, or null
+    void ple_prep(const int32_t * toks, int n);                  // host: the n-gram windows (ple_all_); ple_apply gathers
+    void ple_gather();                                           // host: hash + gather of ple_all_ -> pemb_ (overlaps layer 0)
+    std::vector<int64_t> ple_all_;                               // ngram - 1 history tokens + the ple_n_ pending ones
+    int ple_n_ = 0;
+    void ple_apply(int nt);                                      // pemb_ -> hres_ (gate, dilated causal conv)
+    void ple_commit(const int32_t * toks, int a);                // conv history + token history after a committed tokens
+    void qsa_index(int il, int nt, int pbase);                   // indexer cache: raw + pooled keys (phase 2 groundwork)
+    std::unique_ptr<GGUFFile> pf_;                               // the file holding per_layer_token_embd (null: the model file)
+    const TensorInfo * pemb_t_ = nullptr;
+    DevBuf hres_, hxn_, hli_, hlo2_, hgate_, hinj_;              // hc residual [NB][hc E]; mixer: norms, down_inject out, silu(lo), gate, inject
+    DevBuf pemb_, pkey_, pval_, pg_, pn_, pconv_;                // PLE: n-gram rows, key, value, gated value, conv input; conv history (2 halves)
+    int pcp_ = 0;                                                // the current pconv_ half
+    std::vector<int32_t> ptok_;                                  // the last ngram - 1 committed tokens, oldest first (-1: none)
+    std::vector<int32_t> fwd_toks_;                              // the last forward_n's tokens (commit feeds the PLE history)
+    std::vector<float> prow_;                                    // host n-gram rows
+    std::vector<DevBuf> ik_, ip_;                                // per attention layer: raw [n_ctx][DI], pooled [n_ctx / P][DI] indexer keys (f16)
+    DevBuf kidx_;
+    bool idx_on_ = false;                                        // G9_QSA_IDX=1: fill the indexer cache (unused until phase 2)
+    bool qsa_dense_ = false;                                     // G9_QSA_DENSE=1: dense past the exact range (not upstream's math)
 };
 
 } // namespace g9

@@ -261,9 +261,10 @@ int main(int argc, char ** argv) {
             const int n = std::min(NM, P - s);
             m.forward_n(&toks[s], n);
             m.commit(n);
-            G9_CK(hipMemcpyAsync(m.hcat(), m.hpend(), E * 4, hipMemcpyDeviceToDevice, st));
-            if (n > 1) G9_CK(hipMemcpyAsync(m.hcat() + E, m.h_n(0), (size_t) (n - 1) * E * 4, hipMemcpyDeviceToDevice, st));
-            G9_CK(hipMemcpyAsync(m.hpend(), m.h_n(n - 1), E * 4, hipMemcpyDeviceToDevice, st));
+            const int HW = m.h_width();   // qwen4exp: the hc-wide residual
+            G9_CK(hipMemcpyAsync(m.hcat(), m.hpend(), HW * 4, hipMemcpyDeviceToDevice, st));
+            if (n > 1) G9_CK(hipMemcpyAsync(m.hcat() + HW, m.h_n(0), (size_t) (n - 1) * HW * 4, hipMemcpyDeviceToDevice, st));
+            G9_CK(hipMemcpyAsync(m.hpend(), m.h_n(n - 1), HW * 4, hipMemcpyDeviceToDevice, st));
             m.mtp(m.hcat(), &toks[s], n, s, false);
             nl = n; s += n;
         }

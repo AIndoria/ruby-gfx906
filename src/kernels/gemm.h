@@ -44,6 +44,7 @@ private:
         bool i8 = false, mn = false;   // int8 path; affine member(s)
         bool v3 = false;               // int8 per-16 group on k_mmq3 (G9_GEMM_V3=0: off)
         int sp = 1;                    // int8: scales a 32-block
+        bool q8v = false;              // int8: Q8_0 v4 weights read by k_mmq itself (no dequant, no slot)
         size_t bytes() const;          // slot bytes
         int64_t N() const { int64_t s = 0; for (int j = 0; j < n; ++j) s += w[j]->L.N; return s; }
         bool operator==(const Grp & o) const { if (n != o.n) return false; for (int j = 0; j < n; ++j) if (w[j] != o.w[j]) return false; return true; }
@@ -55,6 +56,7 @@ private:
     void * h_ = nullptr;           // rocblas_handle
     DevBuf xh_, oh_;               // fp16 activation / output scratch
     DevBuf aq_, as_, ap_, ao_;
+    DevBuf part_;                  // int8 path: split-K partials [ks][T][N] (k_mmq)
     DevBuf qx_;                    // int8 path: activations (int8, scales, 16-sums)     // attention: q fp16, scores fp32, probabilities fp16, output fp32
     DevBuf slot_[2];               // fp16 weights: prefetched (slot i & 1 for matmul i), or dequantised in place (slot 0)
     Grp slot_mat_[2];

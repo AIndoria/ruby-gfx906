@@ -4,6 +4,7 @@
 #include "gemm.h"
 #include <hip/hip_fp16.h>
 #include "device.h"
+#include "mv.h"
 #include <rocblas/rocblas.h>
 #include <algorithm>
 #include <cstdlib>
@@ -747,10 +748,16 @@ __global__ void k_qx(const float * __restrict__ x, int64_t ldx, int64_t K, int64
 // LD (ruby): every global load of a k-slice is issued before the LDS stores (the copy loops waited on each load in
 // turn: ~9 dependent round trips a step). swz: 1-D grid, token tiles fastest, so the resident blocks share weight rows.
 // Both leave each output's order unchanged. Isolated kernel benchmark: -11 to -13 % on the big Qwen shapes.
-template <int SP, bool LD>
+// Split-K (ruby): part != nullptr: block z = blockIdx.z sums k in [z kc, z kc + kc) into part [z][T][N]; k_mmq_red adds
+// the ks partials in z order (a few-block shape such as N 260 x K 8192 otherwise runs 24 blocks on 60 CUs).
+// Q8V (ruby): the weights come straight from Q8_0 v4 matrices (q8: up to 4 stacked; superblock = 2 blocks, 17 words a
+// lane: 4 dword-4 groups + a tail word), realigned in registers into the same LDS tiles and scales k_q8w would have
+// written (block 0's qs start at byte 2): the same products and sums, without the per-chunk int8 copy.
+struct Q8Src { const uint8_t * base[4]; size_t rg_bytes[4]; int64_t c0[5]; int n; };
+template <int SP, bool LD, bool Q8V = false>
 __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(2, 2), amdgpu_num_vgpr(128)))
 k_mmq(const int8_t * __restrict__ wq, const float * __restrict__ ws, const int8_t * __restrict__ xq, const float * __restrict__ xd,
-      SplitOut so, int N, int K, int T, int swz) {
+      SplitOut so, int N, int K, int T, int swz, int kc, float * __restrict__ part, Q8Src q8) {
     constexpr int BN = 128, BT = 64, KS = 128, KB = KS / 32;
     __shared__ int4 lw[BN][KS / 16 + 1];
     __shared__ int4 lx[BT][KS / 16 + 1];
@@ -759,8 +766,45 @@ k_mmq(const int8_t * __restrict__ wq, const float * __restrict__ ws, const int8_
     const int n0 = (swz ? blockIdx.x / gy : blockIdx.x) * BN, t0 = (swz ? blockIdx.x % gy : blockIdx.y) * BT;
     const int rg = tid % 16, tg = tid / 16;
     float acc[8][4] = {};
-    for (int k0 = 0; k0 < K; k0 += KS) {
-      if (LD) {
+    const int kb = blockIdx.z * kc, ke = min(K, kb + kc);
+    for (int k0 = kb; k0 < ke; k0 += KS) {
+      if constexpr (Q8V) {   // unit: row tid % BN, superblock tid / BN of this k step (2 x 64 k)
+        static_assert(SP == 1 && KS == 128 && BN * 2 == 256, "Q8V tiles");
+        const int r = tid % BN, s = tid / BN;
+        const int64_t n = min(n0 + r, N - 1);
+        int jj = 0;
+        while (jj + 1 < q8.n && n >= q8.c0[jj + 1]) ++jj;
+        const int64_t nr = n - q8.c0[jj];
+        const int lane = (int) (nr % 64);
+        const uint8_t * sb = q8.base[jj] + (size_t) (nr / 64) * q8.rg_bytes[jj] + (size_t) (k0 / 64 + s) * (17 * 256);
+        uint32_t w[17];
+#pragma unroll
+        for (int gi = 0; gi < 4; ++gi) {
+            const int4 v = ((const int4 *) (sb + gi * 1024))[lane];
+            w[4 * gi] = v.x; w[4 * gi + 1] = v.y; w[4 * gi + 2] = v.z; w[4 * gi + 3] = v.w;
+        }
+        w[16] = ((const uint32_t *) (sb + 4096))[lane];
+        int4 rx[BT * KS / 16 / 256];
+#pragma unroll
+        for (int u = 0; u < BT * KS / 16 / 256; ++u) {
+            const int i = tid + 256 * u, rr = i / (KS / 16), c = i % (KS / 16);
+            rx[u] = *(const int4 *) (xq + (size_t) min(t0 + rr, T - 1) * K + k0 + c * 16);
+        }
+        const float rd = xd[(size_t) min(t0 + tid / KB, T - 1) * (K / 32) + k0 / 32 + tid % KB];
+        int q[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) q[i] = (int) __builtin_amdgcn_alignbyte(w[i + 1], w[i], 2);
+        __half_raw h0, h1; h0.x = (uint16_t) (w[0] & 0xFFFFu); h1.x = (uint16_t) (w[8] >> 16);
+        lw[r][4 * s] = make_int4(q[0], q[1], q[2], q[3]);
+        lw[r][4 * s + 1] = make_int4(q[4], q[5], q[6], q[7]);
+        lw[r][4 * s + 2] = make_int4((int) w[9], (int) w[10], (int) w[11], (int) w[12]);
+        lw[r][4 * s + 3] = make_int4((int) w[13], (int) w[14], (int) w[15], (int) w[16]);
+        lws[2 * s][r] = __half2float(__half(h0));
+        lws[2 * s + 1][r] = __half2float(__half(h1));
+#pragma unroll
+        for (int u = 0; u < BT * KS / 16 / 256; ++u) { const int i = tid + 256 * u; lx[i / (KS / 16)][i % (KS / 16)] = rx[u]; }
+        lxd[tid % KB][tid / KB] = rd;
+      } else if (LD) {
         int4 rw[BN * KS / 16 / 256], rx[BT * KS / 16 / 256];
         float rs[BN * KB * SP / 256], rd;
 #pragma unroll
@@ -853,6 +897,20 @@ k_mmq(const int8_t * __restrict__ wq, const float * __restrict__ ws, const int8_
         }
         __syncthreads();
     }
+    if (part) {
+        float * pz = part + (size_t) blockIdx.z * T * N;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int n = n0 + rg + 16 * i;
+            if (n >= N) continue;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int t = t0 + tg + 16 * j;
+                if (t < T) pz[(int64_t) t * N + n] = acc[i][j];
+            }
+        }
+        return;
+    }
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const int n = n0 + rg + 16 * i;
@@ -867,6 +925,18 @@ k_mmq(const int8_t * __restrict__ wq, const float * __restrict__ ws, const int8_
             if (t < T) y[(int64_t) t * w] = acc[i][j];
         }
     }
+}
+
+// split-K: out (SplitOut) [t][n] = sum over z = 0 .. ks - 1 in order of part [z][t][n]
+__global__ void k_mmq_red(const float * __restrict__ part, int ks, int N, int T, SplitOut so) {
+    const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x, NT = (int64_t) N * T;
+    if (i >= NT) return;
+    const int t = (int) (i / N), n = (int) (i % N);
+    float s = part[i];
+    for (int z = 1; z < ks; ++z) s += part[z * NT + i];
+    int jj = 0;
+    while (jj + 1 < so.n && n >= so.c0[jj + 1]) ++jj;
+    so.y[jj][(int64_t) t * (so.c0[jj + 1] - so.c0[jj]) + (n - so.c0[jj])] = s;
 }
 
 // V3: wr [N][nsb + 1] from wsd [N][nsb]: wr[s] = D'(s - 1) / D'(s) (wr[0] = 1), wr[nsb] = D'(nsb - 1); D' = the last
@@ -1136,6 +1206,7 @@ void Gemm::prefetch(int i) {
     if (!pipe_ || i >= (int) sched_.size()) return;
     const int s = i & 1;
     const Grp & g = sched_[i];
+    if (g.q8v) return;   // read in place: nothing to dequantise; run_i8 prefetches i + 1 when it runs
     const size_t bytes = g.bytes();
     if (slot_[s].n < bytes) {   // grow: both streams idle first
         G9_CK(hipStreamSynchronize(st_)); G9_CK(hipStreamSynchronize(sdq_));
@@ -1176,6 +1247,14 @@ void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t 
     if (g.i8 && g.sp == 2 && v3on) {
         g.v3 = true;
         for (int j = 0; j < nw; ++j) g.v3 = g.v3 && dq8_v3(W[j]->L);
+    }
+    static const bool q8von = !(getenv("G9_MMQ_Q8V") && !strcmp(getenv("G9_MMQ_Q8V"), "0"));   // Q8_0 v4 read in k_mmq
+    if (g.i8 && !g.v3 && g.sp == 1 && !g.mn && q8von) {
+        g.q8v = true;
+        for (int j = 0; j < nw; ++j) {
+            const V4Layout & L = W[j]->L;
+            g.q8v = g.q8v && L.type == GGML_TYPE_Q8_0 && !L.row && L.g == 2 && L.W == 17 && L.rem == 0 && L.K % 128 == 0;
+        }
     }
     const int64_t N = g.N(), K = W[0]->L.K;
     static const bool f32out = getenv("G9_GEMM_OUT") && !strcmp(getenv("G9_GEMM_OUT"), "f32");
@@ -1248,9 +1327,11 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
     k_qx<<<(unsigned) ((nb + 255) / 256), 256, 0, st_>>>(x, ldx, K, nb, xq, xd, g.mn ? xs : nullptr);
     const int i = pos_++;
     cur_.push_back(g);
-    const void * wp;
+    const void * wp = nullptr;
     int slot = -1;
-    if (pipe_ && !off_ && slot_pos_[i & 1] == i && slot_mat_[i & 1] == g) {   // prefetched
+    if (g.q8v) {   // no slot: matmul i + 1's weights may go into slot (i + 1) & 1 now (its last reader, i - 1, is queued)
+        if (pipe_ && !off_ && i < (int) sched_.size() && sched_[i] == g) prefetch(i + 1);
+    } else if (pipe_ && !off_ && slot_pos_[i & 1] == i && slot_mat_[i & 1] == g) {   // prefetched
         slot = i & 1;
         G9_CK(hipStreamWaitEvent(st_, ev_dq_[slot], 0));
         wp = slot_[slot].p;
@@ -1263,7 +1344,12 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
     }
     if (prof_) G9_CK(hipEventRecord(e1, st_));
     const int8_t * wq = (const int8_t *) wp;
-    const float * ws = (const float *) (wq + (size_t) N * K), * wm = g.v3 ? ws : ws + (size_t) N * (K / 32) * g.sp;
+    const float * ws = wq ? (const float *) (wq + (size_t) N * K) : nullptr, * wm = !ws || g.v3 ? ws : ws + (size_t) N * (K / 32) * g.sp;
+    Q8Src q8{};
+    if (g.q8v) {
+        q8.n = g.n; q8.c0[0] = 0;
+        for (int j = 0; j < g.n; ++j) { q8.base[j] = g.w[j]->mat(0); q8.rg_bytes[j] = g.w[j]->L.rg_bytes; q8.c0[j + 1] = q8.c0[j] + g.w[j]->L.N; }
+    }
     SplitOut so{};
     so.n = g.n; so.c0[0] = 0;
     for (int j = 0; j < g.n; ++j) { so.y[j] = out[j]; so.c0[j + 1] = so.c0[j] + g.w[j]->L.N; }
@@ -1271,18 +1357,38 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
     static const int swz = !(getenv("G9_MMQ_SWZ") && !strcmp(getenv("G9_MMQ_SWZ"), "0"));   // token tiles fastest
     const unsigned gx = (unsigned) ((N + 127) / 128), gy = (unsigned) ((nt + 63) / 64);
     const dim3 gr = swz ? dim3(gx * gy) : dim3(gx, gy);
+    // split-K (k_mmq only): tune gks (type/NxK), else G9_GEMM_KS (1 = off), else double ks while the grid is under two
+    // rounds of resident blocks (2 a CU) and each split keeps >= 2 k-steps of 128
+    int ks = 1, kc = (int) K;
+    if (!g.v3) {
+        static const int ks_env = getenv("G9_GEMM_KS") ? atoi(getenv("G9_GEMM_KS")) : -1;
+        static int slots = 0;
+        if (!slots) { int dev = 0, cu = 60; (void) hipGetDevice(&dev); (void) hipDeviceGetAttribute(&cu, hipDeviceAttributeMultiprocessorCount, dev); slots = 2 * cu; }
+        const int nsl = (int) (K / 128), tk = tune_get(TUNE_GKS, g.w[0]->L.type, N, K);
+        if (tk >= 1) ks = tk;
+        else if (ks_env >= 1) ks = ks_env;
+        else while ((int64_t) gx * gy * ks < 2 * slots && ks < 16 && nsl / (2 * ks) >= 2) ks *= 2;
+        ks = std::max(1, std::min(ks, std::min(nsl, 16)));
+        if (ks > 1) { const int spl = (nsl + ks - 1) / ks; kc = spl * 128; ks = (nsl + spl - 1) / spl; }
+    }
+    float * part = nullptr;
+    if (ks > 1) { grow(part_, (size_t) ks * nt * N * 4, st_); part = part_.as<float>(); }
+    const dim3 grk(gr.x, gr.y, (unsigned) ks);
     if (g.v3) {
         const int8_t * wsi = (const int8_t *) (ws + (g.mn ? (size_t) N * (K / 16) : 0));
         const float * wr = (const float *) (wsi + (size_t) N * (K / 16)) + (size_t) N * (K / 256);
         if (ld) k_mmq3<true><<<gr, 256, 0, st_>>>(wq, wsi, wr, xq, xd, so, (int) N, (int) K, nt, swz);
         else k_mmq3<false><<<gr, 256, 0, st_>>>(wq, wsi, wr, xq, xd, so, (int) N, (int) K, nt, swz);
+    } else if (g.q8v) {
+        k_mmq<1, true, true><<<grk, 256, 0, st_>>>(nullptr, nullptr, xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
     } else if (g.sp == 2) {
-        if (ld) k_mmq<2, true><<<gr, 256, 0, st_>>>(wq, ws, xq, xd, so, (int) N, (int) K, nt, swz);
-        else k_mmq<2, false><<<gr, 256, 0, st_>>>(wq, ws, xq, xd, so, (int) N, (int) K, nt, swz);
+        if (ld) k_mmq<2, true><<<grk, 256, 0, st_>>>(wq, ws, xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
+        else k_mmq<2, false><<<grk, 256, 0, st_>>>(wq, ws, xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
     } else {
-        if (ld) k_mmq<1, true><<<gr, 256, 0, st_>>>(wq, ws, xq, xd, so, (int) N, (int) K, nt, swz);
-        else k_mmq<1, false><<<gr, 256, 0, st_>>>(wq, ws, xq, xd, so, (int) N, (int) K, nt, swz);
+        if (ld) k_mmq<1, true><<<grk, 256, 0, st_>>>(wq, ws, xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
+        else k_mmq<1, false><<<grk, 256, 0, st_>>>(wq, ws, xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
     }
+    if (part) k_mmq_red<<<(unsigned) (((int64_t) N * nt + 255) / 256), 256, 0, st_>>>(part, ks, (int) N, nt, so);
     if (g.mn) {   // + sum_k16 wm[n][k16] xs[t][k16], per affine member
         rocblas_handle h = (rocblas_handle) h_;
         const float one = 1.0f;
@@ -1294,7 +1400,7 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
         }
     }
     // slot 0 on the off path too: a later prefetch into it (the next chunk's begin) must wait for this read
-    G9_CK(hipEventRecord(ev_mm_[slot >= 0 ? slot : 0], st_));
+    if (!g.q8v) G9_CK(hipEventRecord(ev_mm_[slot >= 0 ? slot : 0], st_));   // q8v read no slot
     if (prof_) {
         G9_CK(hipEventRecord(e2, st_)); G9_CK(hipEventSynchronize(e2));
         float t1, t2; G9_CK(hipEventElapsedTime(&t1, e0, e1)); G9_CK(hipEventElapsedTime(&t2, e1, e2));

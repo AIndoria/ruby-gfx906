@@ -10,6 +10,7 @@ namespace g9 {
 enum class Arch { QWEN35, INKLING };
 
 // Qwen3.8 dense hybrid (arch "qwen35"): gated-delta-net layers + full attention every N, optional MTP (nextn) blocks.
+// Its MoE variant (arch "qwen35moe", Qwen3.6-35B-A3B): the same blocks, every FFN a routed MoE plus a shared expert.
 struct QwenConfig {
     int n_layer_all = 0;       // block_count (trunk + nextn)
     int n_nextn = 0;           // nextn_predict_layers (MTP blocks after the trunk)
@@ -28,6 +29,31 @@ struct QwenConfig {
     std::vector<bool> is_recr; // per block (n_layer_all); nextn blocks are attention
     bool has_mtp = false;      // the nextn block's tensors are present
     float attn_scale = 0;      // 1/sqrt(head_dim) unless attention.scale is given
+    // qwen35moe (llama.cpp build_moe_ffn, softmax gating): the top n_expert_used of softmax(router . x), weights
+    // renormalised over the chosen (x expert_weights_scale), SwiGLU experts of expert_ff; plus a SwiGLU shared expert
+    // of shexp_ff scaled by sigmoid(w . x). n_ff is then shexp_ff (the dense FFN buffers serve the shared expert).
+    bool moe = false;
+    int n_expert = 0, n_expert_used = 0, expert_ff = 0, shexp_ff = 0;
+    float expert_weights_scale = 1.0f;
+    bool gate_up_merged = false;   // ffn_gate_up_exps [E, 2 expert_ff, n_expert] (convert --fuse-gate-up-exps): gate rows first
+
+    // qwen4exp (Qwen4-35B-A3B, llama.cpp src/models/qwen4exp.cpp): the qwen35moe blocks (moe = true) plus
+    // - hyper-connections: the residual is hc streams of n_embd; a mixer (hc_*_norm, hc_*_down_inject, hc_*_up) makes
+    //   each block's input, the block output is added back to every stream with weight 2 sigmoid(inject_s); the final
+    //   mixer output_hc_* replaces output_norm; no attn_norm / post_attention_norm
+    // - the GDN gated norm uses sigmoid(z) (qwen35: silu(z)); attn_qkv_gate = attn_qkv | attn_gate rows, ssm_beta_alpha
+    //   = ssm_beta | ssm_alpha rows (row views at load)
+    // - PLE: an n-gram embedding (per_layer_token_embd, file 2, host mmap) added into the residual before ple_layer's mixer
+    // - QSA: the attention layers pick the top idx_topk / idx_pool blocks of idx_pool cells with a small indexer
+    bool qwen4 = false;
+    int hc = 1, hc_rank = 0;                  // streams, mixer low rank (down_inject rows = hc_rank + hc)
+    int ple_layer = -1, ple_ngram = 0, ple_heads_per = 0, ple_conv = 0, ple_dim = 0;
+    int ple_eos = -1, ple_img = -1;
+    std::vector<uint64_t> ple_mult;           // ngram multipliers (uint64 wrapping products)
+    std::vector<int64_t> ple_off, ple_vocab;  // per head: table row offset, rows
+    int idx_heads = 0, idx_dim = 0, idx_topk = 0, idx_pool = 0;   // QSA indexer: heads, head dim, top-k cells, cells a block
+    int ple_heads() const { return (ple_ngram - 1) * ple_heads_per; }
+    int hcw() const { return hc * n_embd; }   // residual floats a token
 
     int head_v_dim() const { return ssm_inner / ssm_v_heads; }
     int key_dim() const { return ssm_state * ssm_k_heads; }
@@ -35,6 +61,8 @@ struct QwenConfig {
     int n_attn_layers() const;
     size_t gdn_state_bytes() const;   // one sequence, all recurrent layers: ssm (fp32) + conv
     size_t kv_bytes_per_token(int k_bytes_x2, int v_bytes_x2) const;   // per token, bytes x2 (to allow 8.5/32 types)
+    size_t moe_row_bytes() const;     // MoE scratch a (token, expert) row (0 unless moe): q8_1 input, gate / up / h / down
+    size_t moe_token_bytes() const;   // MoE scratch a token: router logits, ids / weights / shared gate, shared expert out
 };
 
 // Inkling 2 Mini, arch "inkling2" (num_loops/loop.core_*) or "inkling2_loop" (loop.count/start/end/varying).
