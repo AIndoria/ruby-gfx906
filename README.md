@@ -33,12 +33,12 @@ Every kernel is checked against llama.cpp on the same file with a KLD gate, at s
 <a href="models/qwen4-35b-a3b/README.md">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/qwen4-dark.svg">
-    <img alt="New in v1.1: Qwen4-35B-A3B on one MI50. 150 tok/s decode with MTP (2.5x llama.cpp), 118 without (2.0x), 1713 tok/s prefill (1.5x). MTP is lossless, quality matches llama.cpp, more Qwen4 quants coming soon." src="assets/qwen4-light.svg" width="100%">
+    <img alt="New in v1.1: Qwen4-35B-A3B on one MI50. 161 tok/s decode with MTP (2.7x llama.cpp), 127 without (2.1x), 1718 tok/s prefill (1.5x). MTP is lossless, quality matches llama.cpp, more Qwen4 quants coming soon." src="assets/qwen4-light.svg" width="100%">
   </picture>
 </a>
 
 **Qwen4-35B-A3B** is new in v1.1. On one MI50 32 GB (UD-Q4_K_XL, measured in the same session as llama.cpp
-15dd330): 150 tok/s decode with MTP, 2.5x llama.cpp; 118 tok/s without MTP, 2.0x; 1713 tok/s prefill (pp512),
+15dd330): 161 tok/s decode with MTP, 2.7x llama.cpp; 127 tok/s without MTP, 2.1x; 1718 tok/s prefill (pp512),
 1.5x. This release supports the UD-Q4_K_XL file; more Qwen4 quants are coming soon. Details:
 [Qwen4-35B-A3B](models/qwen4-35b-a3b/README.md).
 
