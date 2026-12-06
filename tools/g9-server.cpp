@@ -1,7 +1,7 @@
 // g9-server MODEL.gguf [--host H] [--port P] [--ctx N] [--mtp D] [--mtp-file F] [--alias NAME] [--no-think]
 //                 [--kv q8_0] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]
 // Listens on 127.0.0.1 unless --host says otherwise; with an API key every route but /health needs "Authorization: Bearer KEY".
-// OpenAI-compatible HTTP server on ruby: GET /health, GET /v1/models, POST /v1/chat/completions (streaming SSE and
+// OpenAI-compatible HTTP server on ruby: GET /health, GET /metrics, GET /v1/models, POST /v1/chat/completions (streaming SSE and
 // not). Chat template, tool calls and the reasoning split come from llama.cpp common/chat (Jinja + its output parser
 // + its streaming diffs), so they behave as in llama-server. --slots N (default 1): up to N requests decode at once,
 // each in its own slot with its own KV cache of --ctx tokens (so N x the KV memory), batched in steps of at most
@@ -140,6 +140,7 @@ struct GenEngine {
     std::unique_ptr<Text> tx;
     virtual int n_slots() const = 0;
     virtual int n_embd() const = 0;
+    virtual bool kv_host() const { return false; }
     // run one request: on_text(text so far, final) as text arrives (in the calling thread); it returns false to cancel
     virtual GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) = 0;
 };
@@ -155,6 +156,7 @@ struct GenEngine {
 //   so greedy output is the same either way.
 class Engine : public GenEngine {
 public:
+    bool kv_host() const override { return m_->kv_host(); }
     Engine(const std::string & path, int n_ctx, int mtp_d, const std::string & mtp_file, bool kv_q8, int n_slots, int bmax)
         : mtp_d_(mtp_d), n_ctx_(n_ctx), bmax_(std::max(1, std::min(bmax, (int) Qwen35::BMAX))) {
         tx = std::make_unique<Text>(path);
@@ -640,6 +642,27 @@ private:
     std::mutex mu_;
 };
 
+// GET /metrics (Prometheus text). llama.cpp's metric names where one exists, so dashboards made for llama-server
+// work; ruby_* otherwise. Token and time counters grow when a request finishes.
+struct Metrics {
+    std::mutex mu;
+    uint64_t req_ok = 0, req_err = 0, n_prompt = 0, n_reused = 0, n_gen = 0;
+    double t_prompt = 0, t_gen = 0;
+    std::atomic<int> inflight{0};
+};
+static Metrics g_met;
+static GenOut gen_counted(GenEngine & eng, const std::vector<int32_t> & T, const GenReq & r,
+                          const std::function<bool(const std::string &, bool)> & on_text) {
+    struct In { In() { ++g_met.inflight; } ~In() { --g_met.inflight; } } in;
+    try {
+        GenOut o = eng.generate(T, r, on_text);
+        std::lock_guard<std::mutex> lk(g_met.mu);
+        ++g_met.req_ok; g_met.n_prompt += o.n_prompt - o.n_reused; g_met.n_reused += o.n_reused; g_met.n_gen += o.n_gen;
+        g_met.t_prompt += o.t_prompt; g_met.t_gen += o.t_gen;
+        return o;
+    } catch (...) { std::lock_guard<std::mutex> lk(g_met.mu); ++g_met.req_err; throw; }
+}
+
 static std::string rand_id(const char * pre) {
     static std::atomic<uint64_t> n{0};
     char b[64]; snprintf(b, sizeof b, "%s%llx%llx", pre, (unsigned long long) time(nullptr), (unsigned long long) ++n);
@@ -731,6 +754,39 @@ int main(int argc, char ** argv) {
     else if (host != "127.0.0.1" && host != "localhost" && host != "::1")
         fprintf(stderr, "g9-server: warning: listening on %s with no --api-key; anyone who can reach this port can use it\n", host.c_str());
     svr.Get("/health", [](const httplib::Request &, httplib::Response & res) { res.set_content("{\"status\":\"ok\"}", "application/json"); });
+    svr.Get("/metrics", [&](const httplib::Request &, httplib::Response & res) {
+        std::string s;
+        auto put = [&s](const char * name, const char * type, const char * help, double v) {
+            char b[384];
+            snprintf(b, sizeof b, "# HELP %s %s\n# TYPE %s %s\n%s %.10g\n", name, help, name, type, name, v);
+            s += b;
+        };
+        {
+            std::lock_guard<std::mutex> lk(g_met.mu);
+            const Metrics & m = g_met;
+            put("llamacpp:prompt_tokens_total", "counter", "Prompt tokens processed (a reused prefix is not counted).", (double) m.n_prompt);
+            put("llamacpp:prompt_seconds_total", "counter", "Prompt processing time.", m.t_prompt);
+            put("llamacpp:tokens_predicted_total", "counter", "Generated tokens.", (double) m.n_gen);
+            put("llamacpp:tokens_predicted_seconds_total", "counter", "Generation time.", m.t_gen);
+            put("llamacpp:prompt_tokens_seconds", "gauge", "Average prompt throughput (tokens/s).", m.t_prompt > 0 ? m.n_prompt / m.t_prompt : 0.0);
+            put("llamacpp:predicted_tokens_seconds", "gauge", "Average generation throughput (tokens/s).", m.t_gen > 0 ? m.n_gen / m.t_gen : 0.0);
+            put("ruby_prompt_tokens_reused_total", "counter", "Prompt tokens taken from the kept prefix instead of processed.", (double) m.n_reused);
+            put("ruby_requests_total", "counter", "Finished requests.", (double) m.req_ok);
+            put("ruby_request_errors_total", "counter", "Requests that ended with an error.", (double) m.req_err);
+        }
+        const int inf = g_met.inflight.load();
+        put("llamacpp:requests_processing", "gauge", "Requests running.", std::min(inf, eng.n_slots()));
+        put("llamacpp:requests_deferred", "gauge", "Requests waiting for a slot.", std::max(0, inf - eng.n_slots()));
+        put("ruby_ctx_tokens", "gauge", "Context length of a slot.", n_ctx);
+        put("ruby_slots", "gauge", "Slots.", eng.n_slots());
+        put("ruby_kv_host", "gauge", "1 if the KV cache is in host RAM (--kv-host / G9_KV_HOST).", eng.kv_host() ? 1 : 0);
+        size_t fr = 0, tot = 0;
+        if (hipMemGetInfo(&fr, &tot) == hipSuccess) {
+            put("ruby_vram_used_bytes", "gauge", "VRAM in use on the GPU.", (double) (tot - fr));
+            put("ruby_vram_total_bytes", "gauge", "VRAM on the GPU.", (double) tot);
+        }
+        res.set_content(s, "text/plain; version=0.0.4");
+    });
     svr.Get("/v1/models", [&](const httplib::Request &, httplib::Response & res) {
         json j = {{"object", "list"}, {"data", json::array({json{{"id", alias}, {"object", "model"}, {"created", (int64_t) time(nullptr)}, {"owned_by", "ruby"}}})}};
         res.set_content(j.dump(), "application/json");
@@ -843,7 +899,7 @@ int main(int argc, char ** argv) {
         };
         if (!stream) {
             GenOut o;
-            try { o = eng.generate(toks, g, [](const std::string &, bool) { return true; }); }
+            try { o = gen_counted(eng, toks, g, [](const std::string &, bool) { return true; }); }
             catch (const std::exception & e) { res.status = 500; res.set_content(json{{"error", {{"message", e.what()}}}}.dump(), "application/json"); return; }
             const common_chat_msg msg = parse(o.text, false);
             json mj = json::parse(msg.to_json_oaicompat().dump());
@@ -890,7 +946,7 @@ int main(int argc, char ** argv) {
                 return true;
             };
             GenOut o;
-            try { o = eng.generate(toks, g, push); }
+            try { o = gen_counted(eng, toks, g, push); }
             catch (const std::exception & e) { send(json{{"error", {{"message", e.what()}}}}); sink.done(); return false; }
             json last = chunk(json::object(), any_tool ? std::string("tool_calls") : o.finish);
             last["usage"] = usage(o); last["timings"] = timings(o);
