@@ -53,22 +53,60 @@ in host RAM. Details:
 
 One Instinct MI50 32 GB, both engines measured in the same session on the same GGUF file, cool GPU, 190 W cap.
 
-| Model | Test | Ruby | llama.cpp | Speed-up | Compared with | Details |
-|---|---|--:|--:|--:|---|---|
-| **Qwen4-35B-A3B** UD-Q4_K_XL | Decode | 127.2 tok/s | 59.9 tok/s | **2.12×** | upstream llama.cpp | [qwen4-35b-a3b](models/qwen4-35b-a3b) |
-| **Qwen4-35B-A3B** UD-Q4_K_XL | Decode with MTP | 160.9 tok/s | 59.9 tok/s | **2.68×** | upstream llama.cpp | [qwen4-35b-a3b](models/qwen4-35b-a3b) |
-| **Qwen4-35B-A3B** UD-Q4_K_XL | Prefill, 512 tokens | 1718 tok/s | 1150 tok/s | **1.49×** | upstream llama.cpp | [qwen4-35b-a3b](models/qwen4-35b-a3b) |
-| **Qwen3.8-27B** UD-IQ3_XXS | Decode | 38.9 tok/s | 30.3 tok/s | **1.28×** | llama.cpp-gfx906 | [qwen3.8-27b](models/qwen3.8-27b) |
-| **Qwen3.8-27B** UD-IQ3_XXS | Decode with MTP | 57.6 tok/s | 30.3 tok/s | **1.90×** | llama.cpp-gfx906 | [qwen3.8-27b](models/qwen3.8-27b) |
-| **Qwen3.8-27B** UD-IQ3_XXS | Prefill, 512 tokens | 336 tok/s | 235 tok/s | **1.43×** | llama.cpp-gfx906 | [qwen3.8-27b](models/qwen3.8-27b) |
-| **Qwen3.8-27B** UD-IQ3_XXS | Prefill, 8K tokens (sustained) | 289 tok/s | 193 tok/s | **1.50×** | llama.cpp-gfx906 | [qwen3.8-27b](models/qwen3.8-27b) |
-| **Inkling 2 Mini** UD-Q4_K_XL | Decode | 84.1 tok/s | 28.1 tok/s | **2.99×** | upstream llama.cpp | [inkling-2-mini](models/inkling-2-mini) |
-| **Inkling 2 Mini** UD-Q4_K_XL | Prefill, 1.5K tokens | 691 tok/s | 445 tok/s | **1.55×** | upstream llama.cpp | [inkling-2-mini](models/inkling-2-mini) |
+Click a model for its quants. Speed is Ruby's, with the speed-up over llama.cpp on the same file in brackets.
+Quality is the mean KL divergence against llama.cpp's own output (0 is identical).
 
-llama.cpp-gfx906 is llama.cpp with the gfx906 kernels from [mi50-playground](https://github.com/G0ldd1/mi50-playground).
-Its MTP drafts nothing on this Qwen file, so its plain decode is the comparison. MTP speed depends on the text: the
-number above is a prose prompt; a code prompt gives 55.1. Each model folder has the logs and the scripts to
-reproduce these numbers; every run over time, with its commit and notes, is in [bench/](bench/README.md).
+<details>
+<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/6215ca5692c0ecfba9186921/hrRM50-6XcdWgg2AKpENG.jpeg" alt="Qwen" width="20" height="20" align="absmiddle">&nbsp;<b>Qwen4-35B-A3B</b> · 7 quants · up to 2.7× llama.cpp · 1M context</summary>
+
+| Quant | Size | Decode | Decode with MTP | Prefill (512) | Quality (KLD; llama.cpp's own noise) |
+|---|--:|--:|--:|--:|--:|
+| UD-IQ2_M | 26.6 GB | 80.7 (1.5×) | 111.2 (2.1×) | 1158 (1.2×) | 0.0106 (0.0112) |
+| UD-IQ3_XXS | 28.7 GB | 104.4 (1.9×) | 133.3 (2.5×) | 1696 (1.8×) | 0.0109 (0.0108) |
+| UD-Q3_K_XL | 30.9 GB | 99.9 (1.8×) | 138.1 (2.4×) | 1767 (1.7×) | 0.0129 (0.0126) |
+| UD-IQ4_XS | 32.0 GB | 87.7 (1.5×) | 122.6 (2.1×) | 1626 (1.4×) | 0.0185 (0.0190) |
+| UD-Q4_K_M | 35.2 GB | 121.3 (2.0×) | 152.5 (2.6×) | 1748 (1.6×) | 0.0166 (0.0183) |
+| **UD-Q4_K_XL** | 36.2 GB | **127.2 (2.1×)** | **160.9 (2.7×)** | **1718 (1.5×)** | 0.0164 (0.0176) |
+| UD-Q5_K_XL | 43.2 GB | 109.9 (1.8×) | 132.7 (2.2×) | 1606 (1.4×) | 0.0176 (0.0187) |
+
+Against upstream llama.cpp (54 to 60 tok/s decode). Sizes are both file parts; the per-layer embeddings part stays
+in system RAM. Every quant is within llama.cpp's own noise. Context to 1M tokens, logs, and the memory table:
+[models/qwen4-35b-a3b](models/qwen4-35b-a3b).
+
+</details>
+
+<details>
+<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/6215ca5692c0ecfba9186921/hrRM50-6XcdWgg2AKpENG.jpeg" alt="Qwen" width="20" height="20" align="absmiddle">&nbsp;<b>Qwen3.8-27B</b> · text and images · up to 1.9× llama.cpp-gfx906</summary>
+
+| File | Decode | Decode with MTP | Prefill (512) | Prefill (8K, sustained) | Quality (KLD) |
+|---|--:|--:|--:|--:|--:|
+| **unsloth UD-IQ3_XXS** | **38.9 (1.28×)** | **57.6 (1.90×)** | **336 (1.43×)** | **289 (1.50×)** | 0.00052 |
+| ISTA-DASLab GSQ-RCO IQ2_S | | | | | 0.00033 |
+| ISTA-DASLab GSQ-RCO IQ3_XXS | | | | | 0.00045 |
+| Huihui abliterated UD-DW-Q4_K_M | | | | | 0.00045 |
+
+Against llama.cpp-gfx906 (llama.cpp with the gfx906 kernels from
+[mi50-playground](https://github.com/G0ldd1/mi50-playground)); its MTP drafts nothing on this file, so its plain
+decode (30.3 tok/s) is the comparison. MTP speed depends on the text: the number above is a prose prompt; a code
+prompt gives 55.1. The files without speed numbers pass the same quality gate; their same-session speed comparison
+isn't published yet. Details: [models/qwen3.8-27b](models/qwen3.8-27b); fine-tunes: [docs/fine-tunes.md](docs/fine-tunes.md).
+
+</details>
+
+<details>
+<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/680a76de1b8d08640089fab0/r60-JyW_pv4llgjEyDYj9.png" alt="Thinking Machines" width="20" height="20" align="absmiddle">&nbsp;<b>Inkling 2 Mini</b> · up to 3.0× llama.cpp</summary>
+
+| File | Decode | Prefill (1.5K) | Quality (KLD) |
+|---|--:|--:|--:|
+| **unsloth UD-Q4_K_XL** | **84.1 (2.99×)** | **691 (1.55×)** | 0.00589 |
+| ISTA-DASLab GSQ-RCO IQ3_S | | | 0.00532 |
+
+Against upstream llama.cpp (28.1 tok/s decode). Details: [models/inkling-2-mini](models/inkling-2-mini).
+
+</details>
+
+Each model folder has the logs and the scripts to reproduce these numbers; every run over time, with its commit
+and notes, is in [bench/](bench/README.md).
 
 ## What's in v1.1
 
