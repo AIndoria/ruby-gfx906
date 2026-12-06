@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <img alt="v1.1.3" src="https://img.shields.io/badge/release-v1.1.3-d4143f">
+  <img alt="v1.1.4" src="https://img.shields.io/badge/release-v1.1.4-d4143f">
   <img alt="gfx906" src="https://img.shields.io/badge/GPU-MI50%20%2F%20MI60%20%2F%20Radeon%20VII-d4143f">
   <img alt="ROCm 7.14" src="https://img.shields.io/badge/ROCm-7.14-informational">
   <img alt="tested on MI50 32 GB" src="https://img.shields.io/badge/tested%20on-MI50%2032%20GB-success">
@@ -111,6 +111,10 @@ Each model folder has the logs and the scripts to reproduce these numbers; every
 and notes, is in [bench/](bench/README.md).
 
 ## What's in v1.1
+
+**v1.1.4 (fix):** a chat could stop right after the thinking when the model wrote a broken tool call: the reply was
+lost without an error. It now arrives as text and is logged. Qwen tool-call parameters are accepted in any order, and
+the first request after the server starts is no longer slower.
 
 **v1.1.3 (fix):** a streamed reply with tool calls could stop partway with `Invalid diff: now finding less tool
 calls!`, which ended a coding agent's turn. v1.1.3 fixes it.
