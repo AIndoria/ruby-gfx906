@@ -98,3 +98,7 @@ add_executable(g9-inktools-test EXCLUDE_FROM_ALL tools/g9-inktools-test.cpp src/
 target_link_libraries(g9-inktools-test PRIVATE llama-common)
 target_include_directories(g9-inktools-test PRIVATE src/text)
 set_target_properties(g9-inktools-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_executable(g9-q4tools-test EXCLUDE_FROM_ALL tools/g9-q4tools-test.cpp src/text/text.cpp)
+target_link_libraries(g9-q4tools-test PRIVATE llama-common)
+target_include_directories(g9-q4tools-test PRIVATE src/text)
+set_target_properties(g9-q4tools-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
