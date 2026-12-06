@@ -891,8 +891,7 @@ int main(int argc, char ** argv) {
         const int64_t created = time(nullptr);
         auto parse = [pp, ink_chat, ink_tools](const std::string & text, bool partial) {
             if (ink_chat) return Text::inkling_parse(text, ink_tools, partial);
-            try { return common_chat_parse(common_chat_input(text), partial, *pp); }
-            catch (const std::exception &) { common_chat_msg m; m.role = "assistant"; m.content = text; return m; }
+            return common_chat_parse(common_chat_input(text), partial, *pp);
         };
         auto usage = [](const GenOut & o) {
             return json{{"prompt_tokens", o.n_prompt}, {"completion_tokens", o.n_gen}, {"total_tokens", o.n_prompt + o.n_gen}};
@@ -907,7 +906,9 @@ int main(int argc, char ** argv) {
             GenOut o;
             try { o = gen_counted(eng, toks, g, [](const std::string &, bool) { return true; }); }
             catch (const std::exception & e) { res.status = 500; res.set_content(json{{"error", {{"message", e.what()}}}}.dump(), "application/json"); return; }
-            const common_chat_msg msg = parse(o.text, false);
+            common_chat_msg msg;
+            try { msg = parse(o.text, false); }
+            catch (const std::exception &) { msg.role = "assistant"; msg.content = o.text; }   // nothing parsed: show it
             json mj = json::parse(msg.to_json_oaicompat().dump());
             mj["role"] = "assistant";
             if (mj.contains("tool_calls")) for (auto & tc : mj["tool_calls"]) if (!tc.contains("id") || tc["id"].get<std::string>().empty()) tc["id"] = rand_id("call_");
@@ -928,8 +929,45 @@ int main(int argc, char ** argv) {
             send(chunk(json{{"role", "assistant"}, {"content", nullptr}}, nullptr));
             common_chat_msg prev;
             bool any_tool = false;
+            // A partial parse of a longer prefix can come back with *less* than the prefix before it: the PEG parser
+            // loses a half-written tool call at some chunk boundaries (seen: previous call 'read' with arguments "{",
+            // current no calls and no text), and llama.cpp's diff throws on that - "Invalid diff: now finding less tool
+            // calls!" - which ended the whole turn mid-stream. A step backwards is never sent: keep the last good
+            // message and let the next chunk catch up.
+            auto extends = [](const std::string & a, const std::string & b) {
+                return b.size() >= a.size() && b.compare(0, a.size(), a) == 0;
+            };
+            auto goes_back = [&](const common_chat_msg & cur) {
+                if (cur.tool_calls.size() < prev.tool_calls.size()) return true;
+                if (!extends(prev.content, cur.content) || !extends(prev.reasoning_content, cur.reasoning_content)) return true;
+                for (size_t i = 0; i < prev.tool_calls.size(); i++)
+                    if (!extends(prev.tool_calls[i].arguments, cur.tool_calls[i].arguments)) return true;
+                return false;
+            };
+            bool warned_back = false;
             auto push = [&](const std::string & text, bool final) {
-                const common_chat_msg cur = parse(text, !final);
+                common_chat_msg cur;
+                try {
+                    cur = parse(text, !final);
+                } catch (const std::exception &) {
+                    return true;   // a chunk boundary nothing can read yet: wait for more text, never die here
+                }
+                if (goes_back(cur)) {
+                    if (!final) {
+                        if (!warned_back) {   // once a request is enough for the log
+                            warned_back = true;
+                            fprintf(stderr, "g9-server: a parse at a chunk boundary lost a tool call or text - step skipped, kept %zu call(s)\n", prev.tool_calls.size());
+                        }
+                        return true;
+                    }
+                    // the final text still reads as less than what was sent: emit the text that is left as content so
+                    // the answer is not lost, and keep the tool calls instead of rewriting them away
+                    if (prev.tool_calls.empty() && text.size() > prev.content.size()) {
+                        if (!send(chunk(json{{"content", text.substr(prev.content.size())}}, nullptr))) return false;
+                        prev.content = text;
+                    }
+                    return true;
+                }
                 for (auto & d : common_chat_msg_diff::compute_diffs(prev, cur)) {
                     json delta = json::object();
                     if (!d.reasoning_content_delta.empty()) delta["reasoning_content"] = d.reasoning_content_delta;
