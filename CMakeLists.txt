@@ -105,3 +105,6 @@ add_executable(g9-q4tools-test EXCLUDE_FROM_ALL tools/g9-q4tools-test.cpp src/te
 target_link_libraries(g9-q4tools-test PRIVATE llama-common)
 target_include_directories(g9-q4tools-test PRIVATE src/text)
 set_target_properties(g9-q4tools-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_executable(g9-q4fuzz EXCLUDE_FROM_ALL tools/g9-q4fuzz.cpp)
+target_link_libraries(g9-q4fuzz PRIVATE llama-common)
+set_target_properties(g9-q4fuzz PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)

@@ -148,12 +148,12 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
                     (param.required ? required_args : optional_args).push_back(arg_rule);
                 });
 
-                // Accept required arguments in any order, as Qwen does not always adhere to the
-                // order provided.
-                auto args = p.permute("tool-" + std::to_string(tool_index) + "-args", required_args);
-                if (!optional_args.empty()) {
-                    args = args + p.zero_or_more(p.choice(optional_args));
-                }
+                // ruby: all arguments in any order. Upstream takes the required ones in any order but the optional ones only
+                // after them; Qwen does write an optional one first (read: offset before path), which failed the whole call,
+                // and a streaming client got it with half its arguments. Ruby samples without a grammar.
+                std::vector<common_peg_parser> all_args = required_args;
+                all_args.insert(all_args.end(), optional_args.begin(), optional_args.end());
+                auto args = all_args.empty() ? p.eps() : p.zero_or_more(p.choice(all_args));
 
                 auto func = p.tool(p.tool_open("<function=" + p.tool_name(p.literal(name)) + ">\n") +
                                    p.tool_args(args) +
