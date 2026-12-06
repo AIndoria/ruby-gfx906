@@ -49,7 +49,7 @@ Ruby now implements the selection, so prompts can go past 2051 tokens. Before th
 Notes:
 - The prefill column uses the MTP 0 run, except the 32K VRAM row, which uses the MTP 1 run because the first MTP 0 run included a cold load (719 tok/s).
 - Single-run prefill varies by about ±5 %.
-- Host RAM used: 0.8 GB at 32K, 6.0 GB at 262K, 24.2 GB at 1M (MTP 0). VRAM use with host KV stays at about 26 GB at any length.
+- Host RAM used: 0.8 GB at 32K, 6.0 GB at 262K, 24.2 GB at 1M (MTP 0). VRAM use with host KV stays at about 26 GB at any length. On top of that, the per-layer embeddings use 11.5 GB of system RAM in both modes (15.4 GB for UD-Q5_K_XL), so 1M needs about 36 GB of system RAM in all.
 - The VRAM path cannot fit 1M. Main could not load `--ctx 1048576`.
 
 **Profile** (rocprofv3, 32K prompt, 96 decoded tokens): the host path adds two kernels a layer.

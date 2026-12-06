@@ -90,23 +90,31 @@ columns differ), and greedy text is identical with `--mtp 0`, `1` and `2`. Log: 
 ## Context and memory
 
 Past 2051 tokens Qwen4 attends to a selected set of past blocks (QSA, the model's own sparse attention), the same
-selection as llama.cpp. Up to about 405K tokens (UD-Q4_K_XL, f16) the KV cache fits in VRAM; with `--kv-host` it
-lives in pinned host RAM instead and VRAM use stays flat, up to 1,048,576 tokens. Output is identical either way.
+selection as llama.cpp. The KV cache lives in one place, chosen when the model loads:
+
+- **In VRAM** (default): up to about 405K tokens on a 32 GB card (UD-Q4_K_XL, f16 KV).
+- **In system RAM** (`--kv-host`): the whole KV cache moves to pinned host RAM and VRAM stays at about 26 GB, up to
+  1,048,576 tokens. Past about 405K this is the only way. Output is identical either way.
+
+Ruby doesn't move part of the cache once VRAM fills up; pick `--kv-host` for contexts bigger than VRAM holds.
 Details and gates: [docs/qwen4-long-context.md](../../docs/qwen4-long-context.md).
 
-Measured on UD-Q4_K_XL, one MI50 32 GB (single runs, 128 tokens decoded after the prompt):
+Measured on UD-Q4_K_XL, one MI50 32 GB (single runs, 128 tokens decoded after the prompt). System RAM is what Ruby
+itself uses: the per-layer embeddings (11.5 GB, in system RAM in both modes) plus the KV cache when it's on the host.
 
-| Context | KV in VRAM: VRAM used | Decode | KV in host RAM: VRAM used | Host RAM for KV | Decode |
-|--:|--:|--:|--:|--:|--:|
-| 32K | 25.9 GB | 115.1 tok/s | 25.8 GB | 0.8 GB | 110.2 tok/s |
-| 64K | 26.6 GB | 109.6 tok/s | 25.8 GB | 1.5 GB | 104.0 tok/s |
-| 128K | 28.2 GB | 99.9 tok/s | 25.9 GB | 3.0 GB | 96.4 tok/s |
-| 256K | 31.3 GB | 90.6 tok/s | 26.0 GB | 6.0 GB | 88.5 tok/s |
-| 1M | does not fit | – | 26.6 GB | 24.2 GB | 57.8 tok/s |
+| Context | KV in VRAM: VRAM | System RAM | Decode | `--kv-host`: VRAM | System RAM (KV + embeddings) | Decode |
+|--:|--:|--:|--:|--:|--:|--:|
+| 32K | 25.9 GB | 11.5 GB | 115.1 tok/s | 25.8 GB | 12.3 GB (0.8 + 11.5) | 110.2 tok/s |
+| 64K | 26.6 GB | 11.5 GB | 109.6 tok/s | 25.8 GB | 13.0 GB (1.5 + 11.5) | 104.0 tok/s |
+| 128K | 28.2 GB | 11.5 GB | 99.9 tok/s | 25.9 GB | 14.5 GB (3.0 + 11.5) | 96.4 tok/s |
+| 256K | 31.3 GB | 11.5 GB | 90.6 tok/s | 26.0 GB | 17.5 GB (6.0 + 11.5) | 88.5 tok/s |
+| 1M | too big for 32 GB | – | – | 26.6 GB | 35.7 GB (24.2 + 11.5) | 57.8 tok/s |
 
+- The host KV cache grows by about 0.75 GB every 32K tokens (24.2 GB at 1M), so for any other length: system RAM ≈
+  11.5 GB + 0.75 GB × (context / 32K). 512K, for example, needs about 23.6 GB (an estimate from that rule; not measured).
+- UD-Q5_K_XL's embeddings are 15.4 GB: add 3.9 GB to every system RAM figure.
 - Without MTP. MTP adds about 0.7 to 1.3 GB of VRAM, and about 10 % more host RAM for the KV cache.
-- Host RAM also holds the per-layer embeddings: 11.5 GB for every quant except UD-Q5_K_XL (15.4 GB). So 1M context
-  needs about 36 GB of free RAM, plus the system.
+- Leave room for the OS and anything else running: for 1M, a machine with 48 GB or more.
 - Prefill gets slower with length: a 1M-token prompt takes 29.6 minutes (590 tok/s); 256K takes under 5.
 - `--kv-host` is in `g9-gen` (`scripts/run.sh build/bin/g9-gen MODEL.gguf -f prompt.txt --ctx 1048576 --kv-host`).
 
