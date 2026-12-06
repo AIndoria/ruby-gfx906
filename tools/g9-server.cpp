@@ -952,8 +952,7 @@ int main(int argc, char ** argv) {
             try { o = gen_counted(eng, toks, g, [](const std::string &, bool) { return true; }); }
             catch (const std::exception & e) { res.status = 500; res.set_content(json{{"error", {{"message", e.what()}}}}.dump(), "application/json"); return; }
             common_chat_msg msg;
-            try { msg = parse(o.text, false); }
-            catch (const std::exception &) { msg.role = "assistant"; msg.content = o.text; }   // nothing parsed: show it
+            { StreamGuard guard; guard.step(o.text, true, parse); msg = guard.prev; msg.role = "assistant"; }   // same rescue as streaming
             json mj = json::parse(msg.to_json_oaicompat().dump());
             mj["role"] = "assistant";
             if (mj.contains("tool_calls")) for (auto & tc : mj["tool_calls"]) if (!tc.contains("id") || tc["id"].get<std::string>().empty()) tc["id"] = rand_id("call_");

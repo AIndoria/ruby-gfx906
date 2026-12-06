@@ -90,6 +90,17 @@ int main() {
         printf("%s %s\n", ok ? "PASS" : "FAIL", "final: lenient parse rescues a rejected call");
         if (!ok) { ++fails; printf("  calls %zu args [%s]\n", g.prev.tool_calls.size(), a.c_str()); }
     }
+    {   // as the server runs it: partial steps pass over the junk, the final step brings only its last bytes
+        Client k; auto m1 = msg("hm", "");
+        k.step("hm</think>", false, &m1); k.step("hm</think><tool_call>ju", false, &m1);
+        k.step("hm</think><tool_call>junk</tool_call>", true, &m1);
+        k.want("junk passed over by partial steps: all of it sent", "hm", "<tool_call>junk</tool_call>", "");
+    }
+    {
+        Client k; auto m1 = msg("hm", "");
+        k.step("hm\n</think>", false, &m1); k.step("hm\n</think>\n\n", true, &m1);
+        k.want("only closing tags left: nothing sent", "hm", "", "");
+    }
     printf(fails ? "FAILED: %d\n" : "all passed\n", fails);
     return fails ? 1 : 0;
 }

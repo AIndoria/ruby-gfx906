@@ -3,11 +3,10 @@
 // half-written tool call at some chunk boundaries; its diff then throws "Invalid diff: now finding less tool calls!",
 // which ended the client's turn mid-stream). Such a step, or one that throws, is never sent: the last good message is
 // kept and the next chunk catches up.
-// The other way a reply gets lost: the parse of a *longer* text returns exactly the message before it (the model wrote
-// something the parser maps to neither a call nor content), so every delta is empty and the turn ends with no answer
-// at all - a chat that "just stops". In both cases the reply text behind the last good parse (all of the text if
-// nothing was sent yet) is sent as content, unless a tool call was already sent - raw markup appended to a call would
-// confuse the client - and its bytes are logged either way.
+// The other way a reply gets lost: the parser reads a malformed call (unknown tool, JSON inside <tool_call>, a doubled
+// tag) as nothing at all, step after step, so the turn ends with thinking and no answer. The final step therefore looks
+// at what the client actually received: reply text after it that is more than closing tags is sent as content, unless a
+// tool call was sent. Which steps saw those bytes does not matter.
 #pragma once
 #include "chat.h"
 #include <cstdio>
@@ -16,37 +15,29 @@
 
 struct StreamGuard {
     common_chat_msg prev;       // what the client has
-    size_t good_len = 0;        // reply bytes behind prev
     bool warned = false;
 
     template <class Parse>      // parse(text, partial) -> common_chat_msg, may throw
     std::vector<common_chat_msg_diff> step(const std::string & text, bool final, Parse && parse) {
-        const size_t prev_good = good_len;
         std::vector<common_chat_msg_diff> d;
-        try {
-            common_chat_msg cur = parse(text, !final);
-            if (final) {
-                // a tool call the strict parse of the whole reply rejects (malformed JSON, a call written after a
-                // second thinking block, ...) is often still readable by the lenient parser: keep whichever found more
-                try {
-                    common_chat_msg alt = parse(text, true);
-                    if (richer(alt, cur) && !goes_back(alt)) cur = alt;
-                } catch (const std::exception &) {}
-            }
-            if (!goes_back(cur)) {
-                d = common_chat_msg_diff::compute_diffs(prev, cur);
-                prev = cur;
-                good_len = text.size();
-                if (final && d.empty() && text.size() > prev_good && has_text(text, prev_good))
-                    send_unused(text, nothing_sent() ? 0 : prev_good, d, "final step parsed new bytes into nothing:");
-                return d;
-            }
-        } catch (const std::exception &) {}
-        if (!warned) {          // once a request is enough for the log
+        common_chat_msg cur;
+        bool ok = false;
+        try { cur = parse(text, !final); ok = !goes_back(cur); } catch (const std::exception &) {}
+        if (final) {   // the lenient parser often still reads a call the strict one rejects or loses
+            try {
+                common_chat_msg alt = parse(text, true);
+                if (!goes_back(alt) && (!ok || richer(alt, cur))) { cur = alt; ok = true; }
+            } catch (const std::exception &) {}
+        }
+        if (ok) {
+            try { d = common_chat_msg_diff::compute_diffs(prev, cur); prev = cur; }
+            catch (const std::exception &) { ok = false; d.clear(); }
+        }
+        if (!ok && !warned) {   // once a request is enough for the log
             warned = true;
             fprintf(stderr, "g9-server: a partial parse failed or lost text or a tool call - step skipped, kept %zu call(s)\n", prev.tool_calls.size());
         }
-        if (final) send_unused(text, nothing_sent() ? 0 : good_len, d, "final step:");
+        if (final) send_unused(text, d);
         return d;
     }
 
@@ -55,35 +46,53 @@ struct StreamGuard {
         return a.content.size() > b.content.size();
     }
 
-    bool nothing_sent() const { return prev.content.empty() && prev.reasoning_content.empty() && prev.tool_calls.empty(); }
+    // where the text the client has ends in the reply: past the last tool call, else the content, else the reasoning
+    size_t delivered_end(const std::string & text) const {
+        if (!prev.tool_calls.empty()) {
+            const size_t p = text.rfind("</tool_call>");
+            return p == std::string::npos ? text.size() : p + 12;
+        }
+        const std::string & s = !prev.content.empty() ? prev.content : prev.reasoning_content;
+        if (s.empty()) return 0;
+        const size_t p = text.rfind(s);
+        return p == std::string::npos ? text.size() : p + s.size();
+    }
 
-    // send the reply text the parse did not use: as content, unless a tool call was already sent (raw markup would
-    // land in the middle of it); logged in both cases, one line, so a lost reply can always be diagnosed
-    void send_unused(const std::string & text, size_t from, std::vector<common_chat_msg_diff> & d, const char * why) {
-        if (text.size() <= from || !has_text(text, from)) return;
+    // is there anything besides white space and closing tags from `from` on?
+    static bool has_text(const std::string & s, size_t from) {
+        size_t i = from;
+        while (i < s.size()) {
+            if (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') { ++i; continue; }
+            if (s.compare(i, 8, "</think>") == 0) { i += 8; continue; }
+            if (s.compare(i, 12, "</tool_call>") == 0) { i += 12; continue; }
+            return true;
+        }
+        return false;
+    }
+
+    // send the reply text the client never got: as content, unless a tool call was sent (raw markup would confuse it)
+    void send_unused(const std::string & text, std::vector<common_chat_msg_diff> & d) {
+        size_t from = delivered_end(text);
+        if (from >= text.size() || !has_text(text, from)) return;
+        const size_t e = text.find_first_not_of(" \t\r\n", from);
+        if (e != std::string::npos && text.compare(e, 8, "</think>") == 0) from = text.find_first_not_of(" \t\r\n", e + 8);   // not part of the answer
         const std::string tail = text.substr(from);
         if (!prev.tool_calls.empty()) {
-            fprintf(stderr, "g9-server: %s dropped %zu byte(s) after a sent tool call: [%s]\n", why, tail.size(), preview(tail).c_str());
+            fprintf(stderr, "g9-server: dropped %zu byte(s) after a sent tool call: [%s]\n", tail.size(), preview(tail).c_str());
             return;
         }
         common_chat_msg_diff t;
         t.content_delta = tail;
-        fprintf(stderr, "g9-server: %s sent %zu byte(s) as content: [%s]\n", why, tail.size(), preview(tail).c_str());
+        fprintf(stderr, "g9-server: the parser did not read the end of the reply; sent %zu byte(s) as content: [%s]\n", tail.size(), preview(tail).c_str());
         d.push_back(t);
         prev.content += tail;
-        good_len = text.size();
     }
 
-    static bool is_space(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
-    static bool has_text(const std::string & s, size_t from) {
-        for (size_t i = from; i < s.size(); i++) if (!is_space(s[i])) return true;
-        return false;
-    }
     static std::string preview(const std::string & s) {   // one log line, at most 300 chars
         std::string o;
-        for (char c : s) {
+        for (char ch : s) {
             if (o.size() >= 300) { o += "..."; break; }
-            if (c == '\n') o += "\\n"; else if (c == '\r') o += "\\r"; else if (c == '\t') o += "\\t"; else o += c;
+            if (ch == '\n') o += "\\n"; else if (ch == '\r') o += "\\r"; else if (ch == '\t') o += "\\t"; else o += ch;
         }
         return o;
     }
