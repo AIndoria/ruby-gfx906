@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <img alt="v1.1.1" src="https://img.shields.io/badge/release-v1.1.1-d4143f">
+  <img alt="v1.1.2" src="https://img.shields.io/badge/release-v1.1.2-d4143f">
   <img alt="gfx906" src="https://img.shields.io/badge/GPU-MI50%20%2F%20MI60%20%2F%20Radeon%20VII-d4143f">
   <img alt="ROCm 7.14" src="https://img.shields.io/badge/ROCm-7.14-informational">
   <img alt="tested on MI50 32 GB" src="https://img.shields.io/badge/tested%20on-MI50%2032%20GB-success">
@@ -112,6 +112,11 @@ and notes, is in [bench/](bench/README.md).
 
 ## What's in v1.1
 
+**v1.1.2 (fix):** with thinking on (the default), the server put Qwen4's whole reply in the reasoning and its tool
+calls never arrived as tool calls, so coding agents such as Qwen Code stopped. v1.1.2 fixes it. It also adds
+`GET /metrics` (Prometheus, llama-server's metric names) and long context through the server: `-e G9_KV_HOST=1`
+keeps Qwen4's KV cache in host RAM, tested to about 800K tokens. Other models are unchanged.
+
 **v1.1.1 (fix):** v1.1 stopped with an error once a Qwen4 conversation passed 2051 tokens. v1.1.1 adds Qwen4's
 sparse attention (QSA block selection, as in llama.cpp), so long prompts and chats work; 6 more Qwen4 quants are
 tested; and `g9-gen --kv-host` keeps the KV cache in host RAM for up to 1M tokens of context. Speed below 2051
@@ -121,7 +126,7 @@ tokens and every other model are unchanged.
   images) and Inkling 2 Mini (text; for images use [mi50-playground](https://github.com/G0ldd1/mi50-playground) for
   now), plus [7 tested fine-tunes](docs/fine-tunes.md) of the two
 - **Speculative decoding:** MTP, lossless (the output is what the model would pick anyway)
-- **Server:** OpenAI-compatible, streaming, tool calls, thinking
+- **Server:** OpenAI-compatible, streaming, tool calls, thinking, `/metrics`
 - **Context:** up to 262K, with an f16 or q8_0 KV cache; Qwen4-35B-A3B up to 1M with the KV cache in host RAM
 - **Fit check:** Ruby checks that the model fits before it loads, picks the largest context that does, and says
   what to change when something doesn't

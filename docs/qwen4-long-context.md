@@ -69,4 +69,15 @@ For reference, the Reddit post's numbers on an RTX 3090:
 scripts/run.sh build/bin/g9-gen MODEL.gguf -f prompt.txt --ctx 1048576 --kv-host
 ```
 
+Through the server (Docker), set the context and `G9_KV_HOST`:
+
+```bash
+docker run ... -e MODEL=Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf -e CTX=524288 -e G9_KV_HOST=1 ghcr.io/g0ldd1/ruby-gfx906:latest
+```
+
+Checked on the server (UD-Q4_K_XL, MTP 1, one MI50 32 GB): a code at the start of an 86K-token prompt is found
+with the KV cache in VRAM and in host RAM (the same reply), and with host KV at 482K and 796K tokens (prompts take
+12 and 25 minutes). In a chat, a follow-up turn reuses everything before it: at 482K tokens it began answering in
+1 s, against 12 minutes for the same conversation sent to a fresh server.
+
 Variables: `G9_KV_HOST`, `G9_KV_SLOTS`, `G9_QSA`, `G9_QSA_QG` (see [env.md](env.md)).

@@ -102,6 +102,10 @@ Set these with `-e NAME=value` on `docker run`:
 | `API_KEY` | none | Require `Authorization: Bearer <key>`. Set one if the port is reachable from other machines. |
 | `ALIAS` | file name | Model name shown on `/v1/models` |
 | `ARGS` | none | Extra `g9-server` arguments |
+| `G9_KV_HOST` | unset | Qwen4-35B-A3B: `1` keeps the KV cache in host RAM, for contexts bigger than VRAM holds (up to 1M; set `CTX` too). RAM needed: [Context and memory](../models/qwen4-35b-a3b/README.md#context-and-memory) |
+
+`GET /metrics` gives Prometheus metrics (token counts and speed, requests running and waiting, context, VRAM),
+with llama-server's metric names, so dashboards made for llama.cpp work. With `API_KEY` set it needs the key.
 
 To make it reachable from other machines on your network, publish `-p 8080:8080` instead of
 `-p 127.0.0.1:8080:8080`, and set `API_KEY`.

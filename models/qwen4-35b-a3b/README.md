@@ -116,7 +116,9 @@ itself uses: the per-layer embeddings (11.5 GB, in system RAM in both modes) plu
 - Without MTP. MTP adds about 0.7 to 1.3 GB of VRAM, and about 10 % more host RAM for the KV cache.
 - Leave room for the OS and anything else running: for 1M, a machine with 48 GB or more.
 - Prefill gets slower with length: a 1M-token prompt takes 29.6 minutes (590 tok/s); 256K takes under 5.
-- `--kv-host` is in `g9-gen` (`scripts/run.sh build/bin/g9-gen MODEL.gguf -f prompt.txt --ctx 1048576 --kv-host`).
+- Server (Docker): `-e CTX=524288 -e G9_KV_HOST=1`; tested to 796K tokens, and a chat's follow-up turn reuses
+  the conversation (1 s to start at 482K tokens). `g9-gen`: `--ctx 1048576 --kv-host`. Details:
+  [docs/qwen4-long-context.md](../../docs/qwen4-long-context.md#use).
 
 ## Reproduce
 
