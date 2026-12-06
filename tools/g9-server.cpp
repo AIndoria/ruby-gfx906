@@ -176,7 +176,51 @@ public:
             S_[s].ck = std::make_unique<CheckpointStore>(m_->state_regions(), nv, ((size_t) 4 << 30) / n_slots);
         }
         m_->use_slot(0);
+        warmup();
         th_ = std::thread([this] { loop(); });
+    }
+    // G9_WARMUP (default 1): at load, a dummy prefill on slot 0 down both of start()'s paths (GEMM prefill of a long
+    // prompt, forward_n chunks + the MTP pairs of a short one), then reset. The first prefill in a process pays one-time
+    // costs (kernel code objects loaded on first launch, some per prefill length; library and buffer first use). Measured
+    // (same binary, G9_WARMUP 0 / 1, 4 fresh requests of 64-160 tokens + 128 generated): Qwen4-35B-A3B request 1 2.27 ->
+    // 1.17 s (mtp 1: 2.40 -> 0.97 s; later requests 0.9-1.1 s), Qwen3.8-27B IQ3_XXS 5.33 -> 4.03 s (later 3.9 s); decode
+    // tok/s and the greedy text unchanged; the warm-up adds 1.2-1.5 s (Qwen4) / 2.1 s (Qwen3.8) to the load. Without it a
+    // client timing the whole first reply saw ~50 tok/s.
+    void warmup() {
+        if (getenv("G9_WARMUP") && atoi(getenv("G9_WARMUP")) == 0) return;
+        const auto t0 = clk::now();
+        Qwen35 & m = *m_;
+        const hipStream_t st = m.stream();
+        const int NM = Qwen35::NMAX;
+        std::vector<int32_t> w(160);   // the GEMM prefill: a typical first prompt (its kernels depend on the length)
+        for (size_t i = 0; i < w.size(); ++i) w[i] = 1000 + (int32_t) (i * 7 % 997);
+        m.reset();
+        if (m.pchunk() > 0) { m.prefill(w.data(), (int) w.size(), mtp_d_ > 0); m.reset(); }
+        for (int a = 0; a < 2 * NM; a += NM) {   // forward_n, as feed_text without the GEMM prefill
+            m.forward_n(&w[a], NM);
+            m.commit(NM);
+            if (mtp_d_ > 0) {
+                const int HW = m.h_width();
+                G9_CK(hipMemcpyAsync(m.hcat(), m.hpend(), HW * 4, hipMemcpyDeviceToDevice, st));
+                G9_CK(hipMemcpyAsync(m.hcat() + HW, m.h_n(0), (size_t) (NM - 1) * HW * 4, hipMemcpyDeviceToDevice, st));
+                G9_CK(hipMemcpyAsync(m.hpend(), m.h_n(NM - 1), HW * 4, hipMemcpyDeviceToDevice, st));
+                m.mtp(m.hcat(), &w[a], NM, a, false);
+            }
+        }
+        S_[0].ck->save(std::vector<int32_t>(w.begin(), w.begin() + 2 * NM), st);   // start(): the checkpoint
+        m.forward_n(&w[2 * NM], 1);                                                // the prompt's last token
+        m.commit(1);
+        {   // the first token: pick (greedy) and the sampled draw's top-K
+            int32_t y; float v;
+            m.topk_rows(m.logits_n(0), 0, 1, 1, &y, &v);
+            std::vector<int32_t> ki(64); std::vector<float> kv(64);
+            m.topk_rows(m.logits_n(0), 0, 1, 64, ki.data(), kv.data());
+        }
+        m.decode(w[2 * NM + 1]);                                                   // a plain decode step
+        G9_CK(hipStreamSynchronize(st));
+        S_[0].ck->clear();
+        m.reset();
+        fprintf(stderr, "g9-server: warm-up prefill %.2f s (G9_WARMUP=0 skips)\n", std::chrono::duration<double>(clk::now() - t0).count());
     }
     ~Engine() {
         { std::lock_guard<std::mutex> lk(qm_); stop_ = true; }
