@@ -27,6 +27,7 @@
 #include "text.h"
 #include "ckpt.h"
 #include "vision.h"
+#include "g9-stream.h"
 #include "fit.h"
 #include <hip/hip_runtime.h>
 #include <algorithm>
@@ -927,48 +928,10 @@ int main(int argc, char ** argv) {
                             {"choices", json::array({json{{"index", 0}, {"delta", delta}, {"finish_reason", fin}}})}};
             };
             send(chunk(json{{"role", "assistant"}, {"content", nullptr}}, nullptr));
-            common_chat_msg prev;
+            StreamGuard guard;
             bool any_tool = false;
-            // A partial parse of a longer prefix can come back with *less* than the prefix before it: the PEG parser
-            // loses a half-written tool call at some chunk boundaries (seen: previous call 'read' with arguments "{",
-            // current no calls and no text), and llama.cpp's diff throws on that - "Invalid diff: now finding less tool
-            // calls!" - which ended the whole turn mid-stream. A step backwards is never sent: keep the last good
-            // message and let the next chunk catch up.
-            auto extends = [](const std::string & a, const std::string & b) {
-                return b.size() >= a.size() && b.compare(0, a.size(), a) == 0;
-            };
-            auto goes_back = [&](const common_chat_msg & cur) {
-                if (cur.tool_calls.size() < prev.tool_calls.size()) return true;
-                if (!extends(prev.content, cur.content) || !extends(prev.reasoning_content, cur.reasoning_content)) return true;
-                for (size_t i = 0; i < prev.tool_calls.size(); i++)
-                    if (!extends(prev.tool_calls[i].arguments, cur.tool_calls[i].arguments)) return true;
-                return false;
-            };
-            bool warned_back = false;
             auto push = [&](const std::string & text, bool final) {
-                common_chat_msg cur;
-                try {
-                    cur = parse(text, !final);
-                } catch (const std::exception &) {
-                    return true;   // a chunk boundary nothing can read yet: wait for more text, never die here
-                }
-                if (goes_back(cur)) {
-                    if (!final) {
-                        if (!warned_back) {   // once a request is enough for the log
-                            warned_back = true;
-                            fprintf(stderr, "g9-server: a parse at a chunk boundary lost a tool call or text - step skipped, kept %zu call(s)\n", prev.tool_calls.size());
-                        }
-                        return true;
-                    }
-                    // the final text still reads as less than what was sent: emit the text that is left as content so
-                    // the answer is not lost, and keep the tool calls instead of rewriting them away
-                    if (prev.tool_calls.empty() && text.size() > prev.content.size()) {
-                        if (!send(chunk(json{{"content", text.substr(prev.content.size())}}, nullptr))) return false;
-                        prev.content = text;
-                    }
-                    return true;
-                }
-                for (auto & d : common_chat_msg_diff::compute_diffs(prev, cur)) {
+                for (auto & d : guard.step(text, final, parse)) {
                     json delta = json::object();
                     if (!d.reasoning_content_delta.empty()) delta["reasoning_content"] = d.reasoning_content_delta;
                     if (!d.content_delta.empty()) delta["content"] = d.content_delta;
@@ -986,7 +949,6 @@ int main(int argc, char ** argv) {
                     }
                     if (!delta.empty() && !send(chunk(delta, nullptr))) return false;
                 }
-                prev = cur;
                 return true;
             };
             GenOut o;

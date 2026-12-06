@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <img alt="v1.1.2" src="https://img.shields.io/badge/release-v1.1.2-d4143f">
+  <img alt="v1.1.3" src="https://img.shields.io/badge/release-v1.1.3-d4143f">
   <img alt="gfx906" src="https://img.shields.io/badge/GPU-MI50%20%2F%20MI60%20%2F%20Radeon%20VII-d4143f">
   <img alt="ROCm 7.14" src="https://img.shields.io/badge/ROCm-7.14-informational">
   <img alt="tested on MI50 32 GB" src="https://img.shields.io/badge/tested%20on-MI50%2032%20GB-success">
@@ -111,6 +111,9 @@ Each model folder has the logs and the scripts to reproduce these numbers; every
 and notes, is in [bench/](bench/README.md).
 
 ## What's in v1.1
+
+**v1.1.3 (fix):** a streamed reply with tool calls could stop partway with `Invalid diff: now finding less tool
+calls!`, which ended a coding agent's turn. v1.1.3 fixes it.
 
 **v1.1.2 (fix):** with thinking on (the default), the server put Qwen4's whole reply in the reasoning and its tool
 calls never arrived as tool calls, so coding agents such as Qwen Code stopped. v1.1.2 fixes it. It also adds
