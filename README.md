@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <img alt="v1.1" src="https://img.shields.io/badge/release-v1.1-d4143f">
+  <img alt="v1.1.1" src="https://img.shields.io/badge/release-v1.1.1-d4143f">
   <img alt="gfx906" src="https://img.shields.io/badge/GPU-MI50%20%2F%20MI60%20%2F%20Radeon%20VII-d4143f">
   <img alt="ROCm 7.14" src="https://img.shields.io/badge/ROCm-7.14-informational">
   <img alt="tested on MI50 32 GB" src="https://img.shields.io/badge/tested%20on-MI50%2032%20GB-success">
@@ -40,7 +40,8 @@ Every kernel is checked against llama.cpp on the same file with a KLD gate, at s
 
 **Qwen4-35B-A3B** is new in v1.1. On one MI50 32 GB (UD-Q4_K_XL, measured in the same session as llama.cpp
 15dd330): 161 tok/s decode with MTP, 2.7x llama.cpp; 127 tok/s without MTP, 2.1x; 1718 tok/s prefill (pp512),
-1.5x. This release supports the UD-Q4_K_XL file; more Qwen4 quants are coming soon. Details:
+1.5x. Seven Qwen4 quants are tested, UD-IQ2_M to UD-Q5_K_XL, and context goes up to 1M tokens with the KV cache
+in host RAM. Details:
 [Qwen4-35B-A3B](models/qwen4-35b-a3b/README.md).
 
 ## Speed
@@ -71,12 +72,17 @@ reproduce these numbers; every run over time, with its commit and notes, is in [
 
 ## What's in v1.1
 
-- **Models:** Qwen4-35B-A3B (new in v1.1: text and MTP, UD-Q4_K_XL, one request at a time), Qwen3.8-27B (text and
+**v1.1.1 (fix):** v1.1 stopped with an error once a Qwen4 conversation passed 2051 tokens. v1.1.1 adds Qwen4's
+sparse attention (QSA block selection, as in llama.cpp), so long prompts and chats work; 6 more Qwen4 quants are
+tested; and `g9-gen --kv-host` keeps the KV cache in host RAM for up to 1M tokens of context. Speed below 2051
+tokens and every other model are unchanged.
+
+- **Models:** Qwen4-35B-A3B (new in v1.1: text and MTP, 7 UD quants, one request at a time), Qwen3.8-27B (text and
   images) and Inkling 2 Mini (text; for images use [mi50-playground](https://github.com/G0ldd1/mi50-playground) for
   now), plus [7 tested fine-tunes](docs/fine-tunes.md) of the two
 - **Speculative decoding:** MTP, lossless (the output is what the model would pick anyway)
 - **Server:** OpenAI-compatible, streaming, tool calls, thinking
-- **Context:** up to 262K, with an f16 or q8_0 KV cache
+- **Context:** up to 262K, with an f16 or q8_0 KV cache; Qwen4-35B-A3B up to 1M with the KV cache in host RAM
 - **Fit check:** Ruby checks that the model fits before it loads, picks the largest context that does, and says
   what to change when something doesn't
 - **Docker:** a prebuilt image with a ROCm that still supports gfx906, so the host needs only the `amdgpu` driver

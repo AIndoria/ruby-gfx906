@@ -62,7 +62,7 @@ Any GGUF of a Qwen3.8-27B or Inkling 2 Mini fine-tune should work, as long as it
 quant types Ruby supports. `g9-info MODEL.gguf` checks both. Fine-tunes measured so far are in
 [bench/README.md](../bench/README.md), for example Caveling 2 Mini and a Huihui Qwen3.8-27B Q4_K_M.
 
-Qwen4-35B-A3B needs a 32 GB card; more of its quants are coming soon. Other architectures, including other Qwen
+Qwen4-35B-A3B needs a 32 GB card; 7 of its UD quants are tested (see its page). Other architectures, including other Qwen
 sizes, are not supported in v1.1.
 
 A compatibility checker that tells you whether a file works, and how its output compares with llama.cpp, is coming

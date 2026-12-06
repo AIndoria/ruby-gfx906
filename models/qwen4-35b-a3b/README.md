@@ -2,8 +2,9 @@
 
 [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), file
 `Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` (two parts; keep both in the same folder and point Ruby at the first).
-Text, MTP speculative decoding (the MTP head is in the file). Other quants of this model aren't supported in this
-release; they're coming soon.
+Text, MTP speculative decoding (the MTP head is in the file). Seven unsloth UD quants are tested, from UD-IQ2_M to
+UD-Q5_K_XL: see [Quants](#quants). Context goes past 2051 tokens with QSA block selection, as in llama.cpp, and up
+to 1M tokens with the KV cache in host RAM: see [Context and memory](#context-and-memory).
 
 Several requests at once (`SLOTS` above 1) isn't supported for this model yet: the server stops at load with
 `n_slots > 1 not drafted` if you set it. It's coming soon; until then leave `SLOTS` unset or at 1.
@@ -34,6 +35,28 @@ to a junction of 40 C or less before every run), build 3a2578e, 2026-12-05:
 
 Log: [bench-mi50.txt](bench-mi50.txt).
 
+## Quants
+
+Every quant measured in the same session as llama.cpp on the same file (Ruby build 3a2578e, one MI50 32 GB, GPU
+rested before every run, median of 3). The per-layer embeddings (the second file part) stay in host RAM and are
+not counted in VRAM. Raw logs for each quant: [quants/](quants).
+
+| Quant | Size (both parts) | Decode | Decode with MTP | llama.cpp decode | Prefill (pp512) | llama.cpp prefill | Max context in VRAM, f16 / q8_0 KV |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| UD-IQ2_M | 26.6 GB | 80.7 (1.5×) | 111.2 (2.1×) | 52.8 | 1158 (1.2×) | 978 | 868,352 / 1,630,208 |
+| UD-IQ3_XXS | 28.7 GB | 104.4 (1.9×) | 133.3 (2.5×) | 54.2 | 1696 (1.8×) | 944 | – / 1,436,672 |
+| UD-Q3_K_XL | 30.9 GB | 99.9 (1.8×) | 138.1 (2.4×) | 56.9 | 1767 (1.7×) | 1044 | 660,480 / 1,241,088 |
+| UD-IQ4_XS | 32.0 GB | 87.7 (1.5×) | 122.6 (2.1×) | 58.9 | 1626 (1.4×) | 1123 | 612,352 / 1,150,976 |
+| UD-Q4_K_M | 35.2 GB | 121.3 (2.0×) | 152.5 (2.6×) | 59.8 | 1748 (1.6×) | 1100 | 459,776 / 863,232 |
+| **UD-Q4_K_XL** (v1.1 headline) | 36.2 GB | 127.2 (2.1×) | 160.9 (2.7×) | 59.9 | 1718 (1.5×) | 1150 | 405,504 / – |
+| UD-Q5_K_XL | 43.2 GB | 109.9 (1.8×) | 132.7 (2.2×) | 59.8 | 1606 (1.4×) | 1126 | 265,216 / 497,664 |
+
+- All tokens per second. MTP is depth 1.
+- Max context in VRAM is what the fit check allows with the KV cache on the GPU. Longer contexts use the host-RAM
+  KV cache (below).
+- The IQ quants (IQ2_M, IQ3_XXS, IQ4_XS) decode slower than the K-quants of similar size on gfx906: their weights
+  take more work to unpack. llama.cpp shows the same pattern.
+
 ## Quality: KL divergence
 
 Qwen4's own quantisation noise is larger than Qwen3.8's: upstream llama.cpp run with its default batch size already
@@ -47,8 +70,45 @@ itself, so the gate for this model is relative: Ruby's mean KLD must be within l
 | **Ruby decode** | **0.016410 ± 0.000488** | **96.12 %** |
 | **Ruby prefill** | **0.017572 ± 0.000545** | **95.95 %** |
 
+Every quant, 16 × 512 tokens (UD-Q4_K_XL: 64 × 512), each against llama.cpp's reference on the same file:
+
+| Quant | llama.cpp noise (default batch) | Ruby decode | Ruby prefill | Same output checks |
+|---|--:|--:|--:|---|
+| UD-IQ2_M | 0.01116 ± 0.00198 (95.9 %) | 0.01057 (95.9 %) | 0.00908 (95.8 %) | pass |
+| UD-IQ3_XXS | 0.01077 ± 0.00034 (95.5 %) | 0.01094 (95.6 %) | 0.01057 (95.6 %) | pass |
+| UD-Q3_K_XL | 0.01264 ± 0.00039 (94.9 %) | 0.01295 (94.8 %) | 0.01256 (94.4 %) | pass |
+| UD-IQ4_XS | 0.01902 ± 0.00072 (94.4 %) | 0.01854 (94.0 %) | 0.01821 (94.2 %) | pass |
+| UD-Q4_K_M | 0.01827 ± 0.00069 (94.8 %) | 0.01665 (95.1 %) | 0.01856 (94.7 %) | pass |
+| UD-Q4_K_XL (64 chunks) | 0.01758 ± 0.00054 (95.9 %) | 0.01641 (96.1 %) | 0.01757 (96.0 %) | pass |
+| UD-Q5_K_XL | 0.01873 ± 0.00082 (94.6 %) | 0.01762 (95.1 %) | 0.01736 (95.3 %) | pass |
+
+Every quant is within llama.cpp's own noise. Same output checks: the two below, on every quant.
+
 MTP is lossless: `g9-gen --check-n --mtp 1` checks every multi-token column against one-token decode (0 of 2113
 columns differ), and greedy text is identical with `--mtp 0`, `1` and `2`. Log: [kld-mi50.txt](kld-mi50.txt).
+
+## Context and memory
+
+Past 2051 tokens Qwen4 attends to a selected set of past blocks (QSA, the model's own sparse attention), the same
+selection as llama.cpp. Up to about 405K tokens (UD-Q4_K_XL, f16) the KV cache fits in VRAM; with `--kv-host` it
+lives in pinned host RAM instead and VRAM use stays flat, up to 1,048,576 tokens. Output is identical either way.
+Details and gates: [docs/qwen4-long-context.md](../../docs/qwen4-long-context.md).
+
+Measured on UD-Q4_K_XL, one MI50 32 GB (single runs, 128 tokens decoded after the prompt):
+
+| Context | KV in VRAM: VRAM used | Decode | KV in host RAM: VRAM used | Host RAM for KV | Decode |
+|--:|--:|--:|--:|--:|--:|
+| 32K | 25.9 GB | 115.1 tok/s | 25.8 GB | 0.8 GB | 110.2 tok/s |
+| 64K | 26.6 GB | 109.6 tok/s | 25.8 GB | 1.5 GB | 104.0 tok/s |
+| 128K | 28.2 GB | 99.9 tok/s | 25.9 GB | 3.0 GB | 96.4 tok/s |
+| 256K | 31.3 GB | 90.6 tok/s | 26.0 GB | 6.0 GB | 88.5 tok/s |
+| 1M | does not fit | – | 26.6 GB | 24.2 GB | 57.8 tok/s |
+
+- Without MTP. MTP adds about 0.7 to 1.3 GB of VRAM, and about 10 % more host RAM for the KV cache.
+- Host RAM also holds the per-layer embeddings: 11.5 GB for every quant except UD-Q5_K_XL (15.4 GB). So 1M context
+  needs about 36 GB of free RAM, plus the system.
+- Prefill gets slower with length: a 1M-token prompt takes 29.6 minutes (590 tok/s); 256K takes under 5.
+- `--kv-host` is in `g9-gen` (`scripts/run.sh build/bin/g9-gen MODEL.gguf -f prompt.txt --ctx 1048576 --kv-host`).
 
 ## Reproduce
 

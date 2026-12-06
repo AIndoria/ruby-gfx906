@@ -1,0 +1,27 @@
+Qwen4-35B-A3B UD-Q4_K_M on one MI50 32 GB (Ruby build 3a2578e, llama.cpp 15dd330, same session, GPU rested to a
+junction of 40 C or less before every run, 2026-12-05). KLD: 16 x 512 tokens of longtext against llama.cpp's
+one-token (-ub 1) reference; the noise line is llama.cpp with its default batch against the same reference.
+Ignore the GATE PASS / FAIL words on the KLD lines: they are the old fixed 0.01 limit. This model's gate is
+relative to llama.cpp's own noise (see ../README.md).
+
+fit kv f16: g9-gen: --ctx 1048576 does not fit: it needs 46.4 GB and 34.3 GB is free (of 34.3 GB). The most that fits is --ctx 459776. 
+fit kv q8_0: g9-gen: --ctx 1048576 does not fit: it needs 36.3 GB and 34.3 GB is free (of 34.3 GB). The most that fits is --ctx 863232. 
+upstream default ub vs -ub 1: chunk PPL ln(PPL(Q)/PPL(base)) KL Divergence Δp RMS Same top p Mean KLD: 0.018266 ± 0.000691 Same top p: 94.804 ± 0.348 % 
+KLD decode exit 2:  Mean KLD: 0.016647 +- 0.000567  Same top p: 95.074 %  PPL(ours) 5.6417 PPL(base) 5.6606 RMS dp 3.1570 % KLD GATE FAIL (mean <= 0.01, same top >= 95%) 
+KLD prefill exit 2:  Mean KLD: 0.018564 +- 0.000774  Same top p: 94.706 %  PPL(ours) 5.6879 PPL(base) 5.6606 RMS dp 3.3631 % KLD GATE FAIL (mean <= 0.01, same top >= 95%) 
+check-n exit 0: check-n: 0 of 131 columns differ from decode() (max |diff| 0) -> PASS 
+MTP 1 greedy == plain: IDENTICAL
+MTP 2 greedy == plain: IDENTICAL
+cold prompt --mtp 1 vs 0: IDENTICAL
+r1 llama.cpp (38 C): pp512 1012.26±43.25  tg128 58.36±0.15  
+r1 ruby pp512 (40 C): run 0: 6.794 s (75.4 tok/s) run 1: 0.301 s (1701.1 tok/s) run 2: 0.299 s (1713.0 tok/s) 
+r1 ruby tg128 mtp 0 (40 C): decode 128 tokens 1.06 s (121.3 tok/s) 
+r1 ruby tg128 mtp 1 (39 C): decode 128 tokens 0.84 s (152.4 tok/s) 
+r2 llama.cpp (40 C): pp512 1099.65±64.31  tg128 60.03±0.06  
+r2 ruby pp512 (40 C): run 0: 1.388 s (368.8 tok/s) run 1: 0.294 s (1742.1 tok/s) run 2: 0.292 s (1750.6 tok/s) 
+r2 ruby tg128 mtp 0 (40 C): decode 128 tokens 1.06 s (121.3 tok/s) 
+r2 ruby tg128 mtp 1 (39 C): decode 128 tokens 0.84 s (152.5 tok/s) 
+r3 llama.cpp (40 C): pp512 1145.75±18.61  tg128 59.75±0.04  
+r3 ruby pp512 (40 C): run 0: 1.380 s (371.0 tok/s) run 1: 0.293 s (1744.5 tok/s) run 2: 0.293 s (1748.0 tok/s) 
+r3 ruby tg128 mtp 0 (40 C): decode 128 tokens 1.05 s (121.5 tok/s) 
+r3 ruby tg128 mtp 1 (39 C): decode 128 tokens 0.84 s (152.6 tok/s)

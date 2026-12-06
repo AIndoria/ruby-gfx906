@@ -1,0 +1,27 @@
+Qwen4-35B-A3B UD-IQ4_XS on one MI50 32 GB (Ruby build 3a2578e, llama.cpp 15dd330, same session, GPU rested to a
+junction of 40 C or less before every run, 2026-12-05). KLD: 16 x 512 tokens of longtext against llama.cpp's
+one-token (-ub 1) reference; the noise line is llama.cpp with its default batch against the same reference.
+Ignore the GATE PASS / FAIL words on the KLD lines: they are the old fixed 0.01 limit. This model's gate is
+relative to llama.cpp's own noise (see ../README.md).
+
+fit kv f16: g9-gen: --ctx 1048576 does not fit: it needs 43.3 GB and 34.3 GB is free (of 34.3 GB). The most that fits is --ctx 612352. 
+fit kv q8_0: fit: weights 19.6 GB + buffers 2.1 GB + KV 11 KiB a token x 1048576 tokens: 33.2 of 34.3 GB free (most that fits: --ctx 1150976) 
+KLD decode exit 2:  Mean KLD: 0.018542 +- 0.000881  Same top p: 94.044 %  PPL(ours) 5.7483 PPL(base) 5.7638 RMS dp 3.5508 % KLD GATE FAIL (mean <= 0.01, same top >= 95%) 
+KLD prefill exit 2:  Mean KLD: 0.018206 +- 0.000664  Same top p: 94.167 %  PPL(ours) 5.7661 PPL(base) 5.7638 RMS dp 3.4045 % KLD GATE FAIL (mean <= 0.01, same top >= 95%) 
+check-n exit 0: check-n: 0 of 131 columns differ from decode() (max |diff| 0) -> PASS 
+MTP 1 greedy == plain: IDENTICAL
+MTP 2 greedy == plain: IDENTICAL
+cold prompt --mtp 1 vs 0: IDENTICAL
+r1 llama.cpp (39 C): pp512 1086.79±22.04  tg128 57.86±0.03  
+r1 ruby pp512 (40 C): run 0: 3.636 s (140.8 tok/s) run 1: 0.315 s (1622.9 tok/s) run 2: 0.314 s (1630.1 tok/s) 
+r1 ruby tg128 mtp 0 (40 C): decode 128 tokens 1.46 s (88.0 tok/s) 
+r1 ruby tg128 mtp 1 (40 C): decode 128 tokens 1.04 s (122.6 tok/s) 
+r2 llama.cpp (40 C): pp512 1123.03±22.88  tg128 58.99±0.03  
+r2 ruby pp512 (40 C): run 0: 1.656 s (309.2 tok/s) run 1: 0.316 s (1620.5 tok/s) run 2: 0.315 s (1625.6 tok/s) 
+r2 ruby tg128 mtp 0 (40 C): decode 128 tokens 1.46 s (87.7 tok/s) 
+r2 ruby tg128 mtp 1 (40 C): decode 128 tokens 1.04 s (122.7 tok/s) 
+r3 llama.cpp (39 C): pp512 1123.55±17.98  tg128 58.93±0.04  
+r3 ruby pp512 (40 C): run 0: 1.655 s (309.3 tok/s) run 1: 0.316 s (1621.9 tok/s) run 2: 0.315 s (1626.1 tok/s) 
+r3 ruby tg128 mtp 0 (40 C): decode 128 tokens 1.46 s (87.7 tok/s) 
+r3 ruby tg128 mtp 1 (40 C): decode 128 tokens 1.04 s (122.5 tok/s)
+UD-IQ4_XS upstream noise exit 0: chunk PPL ln(PPL(Q)/PPL(base)) KL Divergence Δp RMS Same top p Mean KLD: 0.019020 ± 0.000721 Same top p: 94.363 ± 0.361 %
