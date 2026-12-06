@@ -66,6 +66,30 @@ int main() {
         k.step("Hello STOP", false, &m1); k.step("Hello", true, nullptr);
         k.want("final text cut by a stop string: nothing extra", "", "Hello", "");
     }
+    {   // a parse that reads new text as nothing (a call format it does not know) must not end the turn in silence
+        Client k; auto m1 = msg("", "");
+        k.step("hi", false, &m1); k.step("hi <tool>junk", true, &m1);
+        k.want("parse ate the reply: its bytes sent as content", "", "hi <tool>junk", "");
+    }
+    {   // ... and after an answer was already sent the bytes still follow it as text
+        Client k; auto m1 = msg("", "Hi"), m2 = msg("", "Hi");
+        k.step("Hi", false, &m1); k.step("Hi <tool>junk", true, &m2);
+        k.want("parse ate the rest after an answer: text appended", "", "Hi <tool>junk", "");
+    }
+    {   // the strict parse of the whole reply loses a call the lenient one keeps: the lenient one wins
+        StreamGuard g;
+        auto d = g.step("ab", true, [](const std::string &, bool partial) -> common_chat_msg {
+            common_chat_msg m;
+            m.role = "assistant";
+            if (partial) { common_chat_tool_call t; t.name = "read"; t.id = "c1"; t.arguments = "{\"p\":1}"; m.tool_calls.push_back(t); }
+            return m;
+        });
+        std::string a;
+        for (auto & x : d) a += x.tool_call_delta.arguments;
+        const bool ok = g.prev.tool_calls.size() == 1 && a == "{\"p\":1}";
+        printf("%s %s\n", ok ? "PASS" : "FAIL", "final: lenient parse rescues a rejected call");
+        if (!ok) { ++fails; printf("  calls %zu args [%s]\n", g.prev.tool_calls.size(), a.c_str()); }
+    }
     printf(fails ? "FAILED: %d\n" : "all passed\n", fails);
     return fails ? 1 : 0;
 }
