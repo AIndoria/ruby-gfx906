@@ -81,15 +81,15 @@ in system RAM. Every quant is within llama.cpp's own noise. Context to 1M tokens
 | File | Decode | Decode with MTP | Prefill (512) | Prefill (8K, sustained) | Quality (KLD) |
 |---|--:|--:|--:|--:|--:|
 | **unsloth UD-IQ3_XXS** | **38.9 (1.28×)** | **57.6 (1.90×)** | **336 (1.43×)** | **289 (1.50×)** | 0.00052 |
-| ISTA-DASLab GSQ-RCO IQ2_S | | | | | 0.00033 |
-| ISTA-DASLab GSQ-RCO IQ3_XXS | | | | | 0.00045 |
-| Huihui abliterated UD-DW-Q4_K_M | | | | | 0.00045 |
+| ISTA-DASLab GSQ-RCO IQ2_S | 39.0 (1.29×) | 47.3 ¹ | 289 (1.25×) | | 0.00033 |
+| ISTA-DASLab GSQ-RCO IQ3_XXS | 38.7 (1.32×) ¹ | 48.0 ¹ | 287 ¹ | | 0.00045 |
+| Huihui abliterated UD-DW-Q4_K_M | 34.9 (1.15×) ¹ | 43.5 ¹ | 279 ¹ | | 0.00045 |
 
 Against llama.cpp-gfx906 (llama.cpp with the gfx906 kernels from
 [mi50-playground](https://github.com/G0ldd1/mi50-playground)); its MTP drafts nothing on this file, so its plain
 decode (30.3 tok/s) is the comparison. MTP speed depends on the text: the number above is a prose prompt; a code
-prompt gives 55.1. The files without speed numbers pass the same quality gate; their same-session speed comparison
-isn't published yet. Details: [models/qwen3.8-27b](models/qwen3.8-27b); fine-tunes: [docs/fine-tunes.md](docs/fine-tunes.md).
+prompt gives 55.1. ¹ Measured on development builds (2026-11-30 to 12-02) against llama.cpp-gfx906 numbers from an
+earlier session; fresh same-session numbers on v1.1.1 are on the way. Details: [models/qwen3.8-27b](models/qwen3.8-27b); fine-tunes: [docs/fine-tunes.md](docs/fine-tunes.md).
 
 </details>
 
@@ -99,9 +99,11 @@ isn't published yet. Details: [models/qwen3.8-27b](models/qwen3.8-27b); fine-tun
 | File | Decode | Prefill (1.5K) | Quality (KLD) |
 |---|--:|--:|--:|
 | **unsloth UD-Q4_K_XL** | **84.1 (2.99×)** | **691 (1.55×)** | 0.00589 |
-| ISTA-DASLab GSQ-RCO IQ3_S | | | 0.00532 |
+| ISTA-DASLab GSQ-RCO IQ3_S | 78.1 ¹ | | 0.00532 |
 
-Against upstream llama.cpp (28.1 tok/s decode). Details: [models/inkling-2-mini](models/inkling-2-mini).
+Against upstream llama.cpp (28.1 tok/s decode). ¹ Ruby on a development build (2026-12-02), llama.cpp not measured
+with it yet; a same-session run on v1.1.1 is on the way. Fine-tunes: [docs/fine-tunes.md](docs/fine-tunes.md).
+Details: [models/inkling-2-mini](models/inkling-2-mini).
 
 </details>
 
