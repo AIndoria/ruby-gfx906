@@ -61,6 +61,7 @@ struct GenReq {
     int max_tokens = 4096;
     std::vector<std::string> stop;
     std::vector<ImgSpan> imgs;   // in order
+    std::vector<int32_t> keep;   // sorted: control tokens printed into the reply (the template's preserved tokens)
 };
 
 // RFC 4648 base64 (padding optional, whitespace skipped); throws on other characters
@@ -238,7 +239,7 @@ private:
         if (S.done) return false;
         if (j.cancel) { out.finish = "cancelled"; S.done = true; return false; }
         if (tx->is_eog(t)) { out.finish = "stop"; S.done = true; return false; }
-        out.text += tx->piece(t);
+        out.text += tx->piece(t, std::binary_search(j.r.keep.begin(), j.r.keep.end(), t));
         ++out.n_gen;
         for (auto & s : j.r.stop) {
             const size_t from = out.text.size() > s.size() + 64 ? out.text.size() - s.size() - 64 : 0;
@@ -789,6 +790,11 @@ int main(int argc, char ** argv) {
             *cp = common_chat_templates_apply(tx.templates(), in);
             *pp = common_chat_parser_params(*cp);
             pp->parser = cp->parser;
+            // Print the template's preserved tokens into the reply, as llama-server does: Qwen4 has <think>, </think>,
+            // <tool_call> and </tool_call> as control tokens, and without them the parser sees neither the end of the
+            // reasoning nor the tool calls.
+            for (auto & t : cp->preserved_tokens) { auto v = tx.tokenize(t, false, true); if (v.size() == 1) g.keep.push_back(v[0]); }
+            std::sort(g.keep.begin(), g.keep.end());
             if (images.empty()) toks = tx.prompt_tokens(*cp);
             else {   // text tokens + image rows (encoded here, on the CPU, outside the engine thread)
                 std::vector<VisionSeg> segs;
