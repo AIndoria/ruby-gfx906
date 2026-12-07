@@ -63,6 +63,7 @@ struct GenReq {
     std::vector<std::string> stop;
     std::vector<ImgSpan> imgs;   // in order
     std::vector<int32_t> keep;   // sorted: control tokens printed into the reply (the template's preserved tokens)
+    std::shared_ptr<const common_chat_params> grammar;   // tools with tool_choice auto: its lazy tool-call grammar
 };
 
 // RFC 4648 base64 (padding optional, whitespace skipped); throws on other characters
@@ -319,10 +320,40 @@ private:
         S.used = ++tick_;
     }
 
+    // the 64 best tokens of logits row `row` (device) that the tool-call grammar allows
+    int allowed_row(Slot & S, const float * row, std::vector<int32_t> & ki, std::vector<float> & kv) {
+        std::vector<float> lg(m_->n_vocab());
+        G9_CK(hipMemcpy(lg.data(), row, lg.size() * 4, hipMemcpyDeviceToHost));
+        ki.resize(64); kv.resize(64);
+        return S.smp->topk_allowed(lg.data(), 64, ki.data(), kv.data());
+    }
+    // t if the grammar allows it, else the sampler's pick among the allowed tokens
+    int32_t constrain(Slot & S, int32_t t, const float * row) {
+        if (S.smp->allowed(t)) return t;
+        std::vector<int32_t> ki; std::vector<float> kv;
+        const int n = allowed_row(S, row, ki, kv);
+        return n ? S.smp->sample_topk(ki.data(), kv.data(), n) : t;
+    }
+    // sample_dist with the disallowed tokens taken out (sampled MTP: accept / draw from the constrained distribution)
+    std::vector<std::pair<int32_t, float>> dist_for(Slot & S, const int32_t * ids, const float * v, int K, const float * row) {
+        auto d = sample_dist(ids, v, K, S.job->r.sp);
+        if (!S.smp->constrained()) return d;
+        d.erase(std::remove_if(d.begin(), d.end(), [&](const std::pair<int32_t, float> & e) { return !S.smp->allowed(e.first); }), d.end());
+        if (d.empty()) {
+            std::vector<int32_t> ki; std::vector<float> kv;
+            const int n = allowed_row(S, row, ki, kv);
+            return n ? sample_dist(ki.data(), kv.data(), n, S.job->r.sp) : sample_dist(ids, v, K, S.job->r.sp);
+        }
+        float s = 0.f;
+        for (auto & e : d) s += e.second;
+        if (s > 0.f) for (auto & e : d) e.second /= s;
+        return d;
+    }
+
     // the next token from logits row `row` (device) for a slot decoding plainly
     int32_t pick(Slot & S, const float * row) {
         Qwen35 & m = *m_;
-        if (S.mode == 1) { int32_t y; float v; m.topk_rows(row, 0, 1, 1, &y, &v); return y; }   // greedy, as the MTP verify
+        if (S.mode == 1) { int32_t y; float v; m.topk_rows(row, 0, 1, 1, &y, &v); y = constrain(S, y, row); S.smp->accept(y); return y; }   // greedy, as the MTP verify
         const int K = S.smp->topk_needed();
         int32_t t;
         if (K) {
@@ -334,6 +365,7 @@ private:
             G9_CK(hipMemcpy(lg.data(), row, lg.size() * 4, hipMemcpyDeviceToHost));
             t = S.smp->sample(lg.data());
         }
+        t = constrain(S, t, row);
         S.smp->accept(t);
         return t;
     }
@@ -419,6 +451,7 @@ private:
         // ---- the first token
         S.mode = mtp_d_ > 0 && j.r.sp.temp <= 0.f ? 1 : mtp_d_ > 0 && !getenv("G9_NO_SMTP") ? 2 : 0;
         S.smp = std::make_unique<Sampler>(j.r.sp, m.n_vocab());
+        if (j.r.grammar) S.smp->set_tool_grammar(*tx, *j.r.grammar);
         S.mtp_live = S.mode != 0;
         S.ph = m.hpend();
         int32_t y;
@@ -427,7 +460,8 @@ private:
             const int K = std::min(64, j.r.sp.top_k > 0 ? j.r.sp.top_k : 64);
             std::vector<int32_t> ki(K); std::vector<float> kv(K);
             m.topk_rows(row, 0, 1, K, ki.data(), kv.data());
-            y = draw(sample_dist(ki.data(), kv.data(), K, j.r.sp), S.rng);
+            y = draw(dist_for(S, ki.data(), kv.data(), K, row), S.rng);
+            S.smp->accept(y);
         } else {
             y = pick(S, row);
         }
@@ -461,22 +495,29 @@ private:
         int32_t nxt = -1;
         if (S.mode == 1) {
             m.topk_rows(m.logits_n(0), V, D + 1, 1, ys.data(), vs.data());
-            while (a < D && d[a] == ys[a]) ++a;
-            nxt = ys[a];
+            const float * L = m.logits_n(0);
+            for (; a < D; ++a) {
+                ys[a] = constrain(S, ys[a], L + (size_t) a * V);
+                if (d[a] != ys[a]) break;
+                S.smp->accept(d[a]);
+            }
+            nxt = a < D ? ys[a] : constrain(S, ys[D], L + (size_t) D * V);
+            S.smp->accept(nxt);
         } else {   // sampled MTP: accept draft k with p(draft), else draw from p without it
             const int K = std::min(64, j.r.sp.top_k > 0 ? j.r.sp.top_k : 64);
             std::vector<int32_t> ki((size_t) (D + 1) * K);
             std::vector<float> kv((size_t) (D + 1) * K);
             m.topk_rows(m.logits_n(0), V, D + 1, K, ki.data(), kv.data());
             for (; a < D; ++a) {
-                const auto pd = sample_dist(ki.data() + (size_t) a * K, kv.data() + (size_t) a * K, K, j.r.sp);
+                const auto pd = dist_for(S, ki.data() + (size_t) a * K, kv.data() + (size_t) a * K, K, m.logits_n(0) + (size_t) a * V);
                 float p = 0.f;
                 for (auto & e : pd) if (e.first == d[a]) p = e.second;
-                if (std::uniform_real_distribution<float>(0.f, 1.f)(S.rng) < p) continue;   // accepted
+                if (std::uniform_real_distribution<float>(0.f, 1.f)(S.rng) < p) { S.smp->accept(d[a]); continue; }   // accepted
                 nxt = draw(pd, S.rng, d[a]);
                 break;
             }
-            if (nxt < 0) nxt = draw(sample_dist(ki.data() + (size_t) a * K, kv.data() + (size_t) a * K, K, j.r.sp), S.rng);
+            if (nxt < 0) nxt = draw(dist_for(S, ki.data() + (size_t) a * K, kv.data() + (size_t) a * K, K, m.logits_n(0) + (size_t) a * V), S.rng);
+            S.smp->accept(nxt);
         }
         m.commit(a + 1);
         S.cur.push_back(S.y);
@@ -516,8 +557,8 @@ private:
             for (int b = 0; b < B; ++b) {
                 Slot & S = S_[sl[b]];
                 const int k = S.mode == 1 ? 1 : S.smp->topk_needed();
-                if (S.mode == 1) nt[b] = ki[(size_t) b * K];
-                else if (k > 0) { nt[b] = S.smp->sample_topk(&ki[(size_t) b * K], &kv[(size_t) b * K], k); S.smp->accept(nt[b]); }
+                if (S.mode == 1) { nt[b] = constrain(S, ki[(size_t) b * K], rows + (size_t) b * V); S.smp->accept(nt[b]); }
+                else if (k > 0) { nt[b] = constrain(S, S.smp->sample_topk(&ki[(size_t) b * K], &kv[(size_t) b * K], k), rows + (size_t) b * V); S.smp->accept(nt[b]); }
                 else nt[b] = pick(S, rows + (size_t) b * V);
             }
             const auto c2t = clk::now();
@@ -903,6 +944,8 @@ int main(int argc, char ** argv) {
             // reasoning nor the tool calls.
             for (auto & t : cp->preserved_tokens) { auto v = tx.tokenize(t, false, true); if (v.size() == 1) g.keep.push_back(v[0]); }
             std::sort(g.keep.begin(), g.keep.end());
+            // G9_TOOL_GRAMMAR=0: sample tool calls unconstrained (as before)
+            if (!ink_chat && cp->grammar_lazy && !cp->grammar.empty() && !(getenv("G9_TOOL_GRAMMAR") && atoi(getenv("G9_TOOL_GRAMMAR")) == 0)) g.grammar = cp;
             if (images.empty()) toks = tx.prompt_tokens(*cp);
             else {   // text tokens + image rows (encoded here, outside the engine thread)
                 std::vector<VisionSeg> segs;

@@ -3,6 +3,8 @@
 #include "common.h"
 #include "chat.h"
 #include <stdexcept>
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstdio>
 #include <cctype>
@@ -225,7 +227,53 @@ Sampler::Sampler(const SamplerParams & p, int n_vocab) : n_vocab_(n_vocab) {
     if (getenv("G9_NO_TOPK")) k_need_ = 0;
 }
 
-Sampler::~Sampler() { if (chain_) llama_sampler_free(chain_); }
+Sampler::~Sampler() { if (chain_) llama_sampler_free(chain_); if (gmr_) llama_sampler_free(gmr_); }
+
+bool Sampler::set_tool_grammar(const Text & tx, const common_chat_params & p) {
+    if (!p.grammar_lazy || p.grammar.empty()) return false;
+    std::vector<std::string> pats;
+    std::vector<llama_token> toks;
+    for (const auto & t : p.grammar_triggers) {
+        if (t.type == COMMON_GRAMMAR_TRIGGER_TYPE_TOKEN) { toks.push_back(t.token); continue; }
+        if (t.type != COMMON_GRAMMAR_TRIGGER_TYPE_WORD) { pats.push_back(t.value); continue; }
+        const auto v = tx.tokenize(t.value, false, true);
+        if (v.size() == 1) { toks.push_back(v[0]); continue; }   // a control token has no piece to match as a word
+        std::string e;
+        for (char c : t.value) { if (strchr(".^$|()*+?[]{}\\", c)) e += '\\'; e += c; }
+        pats.push_back(e);
+    }
+    std::vector<const char *> pc;
+    for (auto & s : pats) pc.push_back(s.c_str());
+    gmr_ = llama_sampler_init_grammar_lazy_patterns(llama_model_get_vocab(tx.model()), p.grammar.c_str(), "root",
+                                                    pc.data(), pc.size(), toks.data(), toks.size());
+    if (!gmr_) { fprintf(stderr, "g9: the tool-call grammar did not parse: sampling without it\n"); return false; }
+    auto one = [&](const char * s) { const auto v = tx.tokenize(s, false, true); return v.size() == 1 ? v[0] : -1; };
+    think_start_ = one("<think>");
+    think_end_ = one("</think>");
+    const size_t a = p.generation_prompt.rfind("<think>"), b = p.generation_prompt.rfind("</think>");
+    in_think_ = a != std::string::npos && (b == std::string::npos || b < a);   // the template opened the thinking
+    return true;
+}
+
+bool Sampler::allowed(int32_t tok) const {
+    if (!constrained()) return true;
+    llama_token_data d{tok, 0.f, 0.f};
+    llama_token_data_array a{&d, 1, -1, false};
+    llama_sampler_apply(gmr_, &a);
+    return d.logit > -INFINITY;
+}
+
+int Sampler::topk_allowed(const float * logits, int k, int32_t * ids, float * vals) {
+    auto * c = (llama_token_data *) cand_.data();
+    for (int i = 0; i < n_vocab_; ++i) c[i] = {i, logits[i], 0.f};
+    llama_token_data_array a{c, (size_t) n_vocab_, -1, false};
+    llama_sampler_apply(gmr_, &a);
+    auto * end = std::partition(c, c + n_vocab_, [](const llama_token_data & d) { return d.logit > -INFINITY; });
+    const int n = (int) std::min<ptrdiff_t>(k, end - c);
+    std::partial_sort(c, c + n, end, [](const llama_token_data & x, const llama_token_data & y) { return x.logit > y.logit; });
+    for (int i = 0; i < n; ++i) { ids[i] = c[i].id; vals[i] = c[i].logit; }
+    return n;
+}
 
 int32_t Sampler::sample(const float * logits) {
     auto * c = (llama_token_data *) cand_.data();
@@ -243,6 +291,16 @@ int32_t Sampler::sample_topk(const int32_t * ids, const float * vals, int k) {
     return a.data[a.selected].id;
 }
 
-void Sampler::accept(int32_t tok) { llama_sampler_accept(chain_, tok); }
+void Sampler::accept(int32_t tok) {
+    if (gmr_) {
+        if (tok == think_end_) in_think_ = false;
+        else if (tok == think_start_) in_think_ = true;
+        else if (!in_think_ && allowed(tok)) {
+            try { llama_sampler_accept(gmr_, tok); }
+            catch (const std::exception & e) { fprintf(stderr, "g9: tool-call grammar dropped: %s\n", e.what()); llama_sampler_free(gmr_); gmr_ = nullptr; }
+        }
+    }
+    llama_sampler_accept(chain_, tok);
+}
 
 } // namespace g9

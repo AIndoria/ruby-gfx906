@@ -111,3 +111,7 @@ add_executable(g9-q4bool-test EXCLUDE_FROM_ALL tools/g9-q4bool-test.cpp src/text
 target_link_libraries(g9-q4bool-test PRIVATE llama-common)
 target_include_directories(g9-q4bool-test PRIVATE src/text)
 set_target_properties(g9-q4bool-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_executable(g9-grammar-test EXCLUDE_FROM_ALL tools/g9-grammar-test.cpp src/text/text.cpp)
+target_link_libraries(g9-grammar-test PRIVATE llama-common)
+target_include_directories(g9-grammar-test PRIVATE src/text)
+set_target_properties(g9-grammar-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
