@@ -12,7 +12,7 @@ The example uses the Japanese-tuned MXFP4 model with a split PLE file.
 With Ruby's Docker entrypoint, `MMPROJ` can supply the same projector
 path inside the container. The server accepts PNG or JPEG attachments
 as base64 data URLs in OpenAI-compatible `image_url` content parts. See
-the [client examples](../clients.md) for the request format.
+the [client examples](clients.md) for the request format.
 
 OpenCode can send an image attachment through the custom OpenAI-compatible
 provider. The selected model needs `image` in its input capabilities.

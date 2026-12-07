@@ -129,7 +129,7 @@ sparse attention (QSA block selection, as in llama.cpp), so long prompts and cha
 tested; and `g9-gen --kv-host` keeps the KV cache in host RAM for up to 1M tokens of context. Speed below 2051
 tokens and every other model are unchanged.
 
-- **Models:** Qwen4-35B-A3B (new in v1.1: text and MTP, 7 UD quants, one request at a time), Qwen3.8-27B (text and
+- **Models:** Qwen4-35B-A3B (new in v1.1: text, MTP and, since v1.1.5, [images](docs/qwen4-vision.md); 7 UD quants, one request at a time), Qwen3.8-27B (text and
   images) and Inkling 2 Mini (text; for images use [mi50-playground](https://github.com/G0ldd1/mi50-playground) for
   now), plus [7 tested fine-tunes](docs/fine-tunes.md) of the two
 - **Speculative decoding:** MTP, lossless (the output is what the model would pick anyway)
@@ -180,8 +180,8 @@ model across several gfx906 cards: bigger models and quants, and more context. F
 together (`SLOTS`); Inkling serves one at a time for now and queues the rest, and Qwen4 needs `SLOTS` unset or 1.
 
 More Qwen4-35B-A3B quants come next, then the Qwen3.5-9B family. Also planned: cheaper MTP (one weight read for several
-tokens), n-gram drafting, faster Qwen prefill, and the image encoder on the GPU (v1.0 encodes images on the CPU, a
-few seconds an image).
+tokens), n-gram drafting and faster Qwen prefill. Qwen4 can already encode images on the GPU (`G9_VISION_GPU=1`); the
+other models still encode them on the CPU.
 
 ## How it works
 

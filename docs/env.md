@@ -122,6 +122,8 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | `G9_NO_SMTP` | unset | g9-server: no sampled MTP when temperature > 0 (plain sampling instead). | A/B. | debug |
 | `G9_SRV_PROF` | unset | g9-server: each request log line adds the plain decode steps since the last one (mean width, ms a step in decode / pick / emit). Syncs after every decode step. | Profiling the slot scheduler. | debug |
 | `G9_VRAM_LIMIT_GB` | unset | g9-gen / g9-server: set the rest of the card aside first, so it behaves like an N GB card (GiB, like a card's nominal size); the fit check and every allocation then see only N GB. | Testing 16 GB cards on a 32 GB one. | test |
+| `G9_VISION_GPU` | unset | g9-server with `--mmproj` (Qwen4): run the image encoder and projector on the GPU instead of the CPU (needs a build with `-DGGML_HIP=ON`, as the Docker image is). About 1 GB more VRAM. See [qwen4-vision.md](qwen4-vision.md). | Faster image input (several times at 1080p). | opt-in |
+| `G9_VISION_FA72` | unset | With `G9_VISION_GPU=1`: gfx906 Flash Attention kernel for the encoder's head size 72 on large images (4096+ patches). | A few % off image encoding. | opt-in |
 | `G9_NO_TOPK` | unset | Sampler: no GPU top-k shortcut (the full vocabulary goes to the host). | Sampler correctness checks. | debug |
 
 ## Script variables (scripts/run.sh)
