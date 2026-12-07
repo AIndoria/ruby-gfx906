@@ -116,6 +116,16 @@ int main() {
         printf("%s %s\n", ok ? "PASS" : "FAIL", "keep-alive: only while silent, none after stop or when off");
         if (!ok) { ++fails; printf("  busy %d bytes %zu off %zu\n", busy, end.size(), off.size()); }
     }
+    {   // a call the parser loses half way is reported, a whole one (or none) is not
+        Client a, b, c;
+        auto half = msg("", "", "{\"path\":\"/t\",\"content\":\"<a>\""), whole = msg("", "", "{\"path\":\"/t\"}"), none = msg("", "Hi");
+        a.step("x", false, &half); a.step("xx", true, nullptr);
+        b.step("x", true, &whole);
+        c.step("Hi", true, &none);
+        const bool ok = a.g.unfinished_call() && !b.g.unfinished_call() && !c.g.unfinished_call();
+        printf("%s %s\n", ok ? "PASS" : "FAIL", "unfinished call detected, complete ones not");
+        if (!ok) ++fails;
+    }
     printf(fails ? "FAILED: %d\n" : "all passed\n", fails);
     return fails ? 1 : 0;
 }

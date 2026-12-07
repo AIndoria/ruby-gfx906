@@ -1008,7 +1008,12 @@ int main(int argc, char ** argv) {
             try { o = gen_counted(eng, toks, g, [](const std::string &, bool) { return true; }); }
             catch (const std::exception & e) { res.status = 500; res.set_content(json{{"error", {{"message", e.what()}}}}.dump(), "application/json"); return; }
             common_chat_msg msg;
-            { StreamGuard guard; guard.step(o.text, true, parse); msg = guard.prev; msg.role = "assistant"; }   // same rescue as streaming
+            {   // same rescue as streaming; a half-read call is given as the text it was, not as a call
+                StreamGuard guard;
+                guard.step(o.text, true, parse);
+                msg = guard.prev; msg.role = "assistant";
+                if (o.finish == "stop" && guard.unfinished_call()) { msg.tool_calls.clear(); msg.content = o.text; }
+            }
             json mj = json::parse(msg.to_json_oaicompat().dump());
             mj["role"] = "assistant";
             if (mj.contains("tool_calls")) for (auto & tc : mj["tool_calls"]) if (!tc.contains("id") || tc["id"].get<std::string>().empty()) tc["id"] = rand_id("call_");
@@ -1056,6 +1061,15 @@ int main(int argc, char ** argv) {
             GenOut o;
             try { o = gen_counted(eng, toks, g, push); }
             catch (const std::exception & e) { send(json{{"error", {{"message", e.what()}}}}); ka.stop(); sink.done(); return false; }
+            if (o.finish == "stop" && guard.unfinished_call()) {
+                fprintf(stderr, "g9-server: the model's tool call cannot be read to its end: stream ended with an error\n");
+                send(json{{"error", {{"message", "server error: the model wrote a tool call that cannot be read to its end; do not run it, retry the request"},
+                                     {"type", "server_error"}, {"code", 500}}}});
+                ka.write("data: [DONE]\n\n");
+                ka.stop();
+                sink.done();
+                return true;
+            }
             json last = chunk(json::object(), any_tool ? std::string("tool_calls") : o.finish);
             last["usage"] = usage(o); last["timings"] = timings(o);
             send(last);

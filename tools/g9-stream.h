@@ -83,6 +83,17 @@ struct StreamGuard {
         return d;
     }
 
+    // A call whose arguments never became complete JSON: the model wrote it so that the parser lost it half way. The
+    // client must not run it (some repair the JSON and run what is there: a silently cut-off file write).
+    bool unfinished_call() const {
+        for (const auto & c : prev.tool_calls) {
+            if (c.arguments.empty()) continue;
+            try { (void) common_json::parse(c.arguments); }
+            catch (const std::exception &) { return true; }
+        }
+        return false;
+    }
+
     static bool richer(const common_chat_msg & a, const common_chat_msg & b) {   // more calls, else more content
         if (a.tool_calls.size() != b.tool_calls.size()) return a.tool_calls.size() > b.tool_calls.size();
         return a.content.size() > b.content.size();
