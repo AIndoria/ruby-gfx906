@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <img alt="v1.1.4" src="https://img.shields.io/badge/release-v1.1.4-d4143f">
+  <img alt="v1.1.5" src="https://img.shields.io/badge/release-v1.1.5-d4143f">
   <img alt="gfx906" src="https://img.shields.io/badge/GPU-MI50%20%2F%20MI60%20%2F%20Radeon%20VII-d4143f">
   <img alt="ROCm 7.14" src="https://img.shields.io/badge/ROCm-7.14-informational">
   <img alt="tested on MI50 32 GB" src="https://img.shields.io/badge/tested%20on-MI50%2032%20GB-success">
@@ -111,6 +111,11 @@ Each model folder has the logs and the scripts to reproduce these numbers; every
 and notes, is in [bench/](bench/README.md).
 
 ## What's in v1.1
+
+**v1.1.5:** Qwen4-35B-A3B reads [images](docs/qwen4-vision.md) (`--mmproj`; `G9_VISION_GPU=1` encodes them on
+the GPU), thanks to @kamuiun-source. Long chats no longer time out while the server reads the prompt, Qwen tool calls
+accept Python `True` / `False`, and `GET /` answers like `/health` (for llama-swap); thanks to @andyelka-creator for
+the last two.
 
 **v1.1.4 (fix):** a chat could stop right after the thinking when the model wrote a broken tool call: the reply was
 lost without an error. It now arrives as text and is logged. Qwen tool-call parameters are accepted in any order, and
