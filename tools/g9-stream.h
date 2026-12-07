@@ -58,6 +58,9 @@ struct KeepAlive {
 struct StreamGuard {
     common_chat_msg prev;       // what the client has
     bool warned = false;
+    // optional, from a parser that knows its own delimiters (Inkling): the offset just past the last block close it
+    // consumed in the reply (npos: none). Used only when the final step's parse was taken; text up to there is read.
+    std::function<size_t(const std::string &)> consumed_end;
 
     template <class Parse>      // parse(text, partial) -> common_chat_msg, may throw
     std::vector<common_chat_msg_diff> step(const std::string & text, bool final, Parse && parse) {
@@ -79,7 +82,7 @@ struct StreamGuard {
             warned = true;
             fprintf(stderr, "g9-server: a partial parse failed or lost text or a tool call - step skipped, kept %zu call(s)\n", prev.tool_calls.size());
         }
-        if (final) send_unused(text, d);
+        if (final) send_unused(text, d, ok);
         return d;
     }
 
@@ -124,8 +127,12 @@ struct StreamGuard {
     }
 
     // send the reply text the client never got: as content, unless a tool call was sent (raw markup would confuse it)
-    void send_unused(const std::string & text, std::vector<common_chat_msg_diff> & d) {
+    void send_unused(const std::string & text, std::vector<common_chat_msg_diff> & d, bool parsed = false) {
         size_t from = delivered_end(text);
+        if (parsed && consumed_end) {   // the parser read the reply up to its last block close: none of that is unused
+            const size_t c = consumed_end(text);
+            if (c != std::string::npos && c <= text.size() && from < c) from = c;
+        }
         if (from >= text.size() || !has_text(text, from)) return;
         const size_t e = text.find_first_not_of(" \t\r\n", from);
         if (e != std::string::npos && text.compare(e, 8, "</think>") == 0) from = text.find_first_not_of(" \t\r\n", e + 8);   // not part of the answer

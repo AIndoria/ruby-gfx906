@@ -56,7 +56,10 @@ public:
     // arguments = the raw args JSON). partial: the text is a streaming prefix; the result then only grows as the text
     // does (common_chat_msg_diff needs that): a call shows once its name is read, its arguments as they come, a cut-off
     // control token waits. Without tools a tool block stays in the content as text.
-    static common_chat_msg inkling_parse(const std::string & text, bool tools = false, bool partial = false);
+    // end_at (optional): set to the byte offset just past the last <|end_message|> the parser consumed (npos: none);
+    // the reply-recovery step counts the text up to there as read, so it never re-sends the delimiter
+    static common_chat_msg inkling_parse(const std::string & text, bool tools = false, bool partial = false,
+                                         size_t * end_at = nullptr);
 
 private:
     llama_model * model_ = nullptr;

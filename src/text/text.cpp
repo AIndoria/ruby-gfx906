@@ -148,7 +148,8 @@ static bool ink_tool_call_any(const std::string & body, common_chat_tool_call & 
     } catch (const std::exception &) { return false; }
 }
 
-common_chat_msg Text::inkling_parse(const std::string & text, bool tools, bool partial) {
+common_chat_msg Text::inkling_parse(const std::string & text, bool tools, bool partial, size_t * end_at) {
+    if (end_at) *end_at = std::string::npos;
     static const std::string H = "<|message_model|>", TH = "<|content_thinking|>", TX = "<|content_text|>",
                              TJ = "<|content_invoke_tool_json|>", END = "<|end_message|>";
     common_chat_msg m;
@@ -186,6 +187,7 @@ common_chat_msg Text::inkling_parse(const std::string & text, bool tools, bool p
             if (st == TOOL) close_tool(true);
             else if (st == HEAD) { m.content += label; label.clear(); }
             st = OUT; i = p + END.size();
+            if (end_at) *end_at = i;
         } else if (at(H)) {
             if (st == TOOL) close_tool(true);   // a header inside an open tool block: that block is over
             else if (st == HEAD) { m.content += label; label.clear(); }
