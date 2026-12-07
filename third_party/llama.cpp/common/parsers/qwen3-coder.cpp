@@ -75,8 +75,10 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
         auto generation_prompt = p.literal(GEN_PREFIX);
 
         // The template strips the newline before </think>, so leave it out of the reasoning
-        auto think_body  = p.until_one_of({ "\n</think>", "</think>", "<tool_call>" });
-        auto think_close = p.literal("\n</think>") | p.literal("</think>") | p.peek(p.literal("<tool_call>"));
+        // ruby: a call ends an unclosed think block only with its <function= line; a thought that just names <tool_call>
+        // ended the reasoning, and the real call after </think> came out as text
+        auto think_body  = p.until_one_of({ "\n</think>", "</think>", "<tool_call>\n<function=" });
+        auto think_close = p.literal("\n</think>") | p.literal("</think>") | p.peek(p.literal("<tool_call>\n<function="));
 
         auto reasoning_extracted = p.optional("<think>" + p.space() + p.reasoning(think_body) + think_close);
         auto reasoning_skipped   = p.optional("<think>" + p.space() + think_body + think_close);

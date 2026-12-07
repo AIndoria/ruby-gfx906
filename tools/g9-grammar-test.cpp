@@ -36,6 +36,24 @@ int main(int argc, char ** argv) {
     CHECK(feed("bash>\n<parameter=command>\napiq -n 20 'org.cef.browser.CefPaintEvent.*'\n</parameter>\n"), "a well-formed command parameter");
     CHECK(feed("<parameter=timeout>\n5\n</parameter>\n</function>\n</tool_call>"), "integer parameter and close");
     CHECK(s.allowed(ids("<|im_end|>")[0]), "may stop after the call");
+    {   // a thought that names the tags, then a real call: the call must be read, the mention stays reasoning
+        common_chat_parser_params pp(cp);
+        pp.parser = cp.parser;
+        const std::string think = "The text has <tool_call> and </tool_call> in it. Just write it.";
+        const std::string reply = think + "\n</think>\n\n<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>";
+        const common_chat_msg m = common_chat_parse(common_chat_input(reply), false, pp);
+        CHECK(m.tool_calls.size() == 1 && m.tool_calls[0].name == "bash" && m.content.empty(), "<tool_call> named in the thinking does not break the call after it");
+        CHECK(m.reasoning_content.find("</tool_call> in it") != std::string::npos, "the mention stays in the reasoning");
+        bool grows = true;
+        common_chat_msg prev;
+        for (size_t n = 1; n <= reply.size(); ++n) {
+            try { const common_chat_msg s = common_chat_parse(common_chat_input(reply.substr(0, n)), true, pp);
+                  if (s.reasoning_content.compare(0, prev.reasoning_content.size(), prev.reasoning_content) != 0 || !s.content.empty()) grows = false;
+                  prev = s; }
+            catch (const std::exception &) {}
+        }
+        CHECK(grows, "streamed byte by byte the reasoning only grows and nothing leaks into the content");
+    }
     printf("%s\n", fails ? "FAILED" : "ALL PASS");
     return fails != 0;
 }
