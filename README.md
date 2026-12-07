@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <img alt="v1.1.5" src="https://img.shields.io/badge/release-v1.1.5-d4143f">
+  <img alt="v1.1.6" src="https://img.shields.io/badge/release-v1.1.6-d4143f">
   <img alt="gfx906" src="https://img.shields.io/badge/GPU-MI50%20%2F%20MI60%20%2F%20Radeon%20VII-d4143f">
   <img alt="ROCm 7.14" src="https://img.shields.io/badge/ROCm-7.14-informational">
   <img alt="tested on MI50 32 GB" src="https://img.shields.io/badge/tested%20on-MI50%2032%20GB-success">
@@ -111,6 +111,10 @@ Each model folder has the logs and the scripts to reproduce these numbers; every
 and notes, is in [bench/](bench/README.md).
 
 ## What's in v1.1
+
+**v1.1.6 (tool calls):** with tools in a request, a Qwen tool call can now only be written well formed and with a
+tool that exists (a grammar on the sampler, `G9_TOOL_GRAMMAR`); thinking that merely mentions `<tool_call>` no
+longer breaks the reply, and a call that cannot be read to its end is never handed to the client to run.
 
 **v1.1.5:** Qwen4-35B-A3B reads [images](docs/qwen4-vision.md) (`--mmproj`; `G9_VISION_GPU=1` encodes them on
 the GPU), thanks to @kamuiun-source. Long chats no longer time out while the server reads the prompt, Qwen tool calls
