@@ -81,7 +81,13 @@ public:
     bool constrained() const { return gmr_ && !in_think_; }
     bool allowed(int32_t tok) const;
     int topk_allowed(const float * logits, int k, int32_t * ids, float * vals);   // returns how many (<= k)
+    // The model wants `wanted`, which the grammar refuses, right after a "</parameter>" line, and it is not on its way
+    // to another parameter or the end of the call: the value itself holds that line, and forcing the grammar would run
+    // a silently cut-off call. Then the grammar is dropped for the rest of the reply (true), which comes out as text.
+    bool release_if_cut(int32_t wanted);
 private:
+    const Text * tx_ = nullptr;
+    std::string tail_;   // the last bytes of the reply
     llama_sampler * gmr_ = nullptr;
     bool in_think_ = false;
     int32_t think_start_ = -1, think_end_ = -1;

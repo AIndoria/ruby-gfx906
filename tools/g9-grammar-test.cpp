@@ -54,6 +54,28 @@ int main(int argc, char ** argv) {
         }
         CHECK(grows, "streamed byte by byte the reasoning only grows and nothing leaks into the content");
     }
+    {   // a value with its own </parameter> line: do not force a cut-off call, but still correct an invented parameter
+        auto start = [&](Sampler & q) {
+            q.set_tool_grammar(tx, cp);
+            for (int32_t k : ids("x</think>\n\n<tool_call>\n<function=bash>\n<parameter=command>\n<a>\n</parameter>\n")) q.accept(k);
+        };
+        auto walk = [&](Sampler & q, const std::string & t) {   // feeds t; true once the grammar let go
+            for (int32_t k : ids(t)) { if (!q.allowed(k) && q.release_if_cut(k)) return true; if (!q.allowed(k)) return false; q.accept(k); }
+            return false;
+        };
+        Sampler a(sp, tx.n_vocab()); start(a);
+        CHECK(walk(a, "</a>\n</parameter>\n</function>\n</tool_call>") && !a.constrained(), "content going on after </parameter>: grammar released");
+        Sampler b(sp, tx.n_vocab()); start(b);
+        CHECK(!walk(b, "</function>\n</tool_call>") && b.constrained(), "a normal end of call is untouched");
+        Sampler c(sp, tx.n_vocab()); start(c);
+        CHECK(!walk(c, "<parameter=bogus>") && c.constrained(), "an invented parameter name is still refused, not released");
+        common_chat_parser_params pp(cp);
+        pp.parser = cp.parser;
+        bool call = false;
+        try { call = !common_chat_parse(common_chat_input("x\n</think>\n\n<tool_call>\n<function=bash>\n<parameter=command>\n<a>\n</parameter>\n</a>\n</parameter>\n</function>\n</tool_call>"), false, pp).tool_calls.empty(); }
+        catch (const std::exception &) {}
+        CHECK(!call, "the released reply is not read as a cut-off call");
+    }
     printf("%s\n", fails ? "FAILED" : "ALL PASS");
     return fails != 0;
 }

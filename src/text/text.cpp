@@ -252,6 +252,7 @@ bool Sampler::set_tool_grammar(const Text & tx, const common_chat_params & p) {
     think_end_ = one("</think>");
     const size_t a = p.generation_prompt.rfind("<think>"), b = p.generation_prompt.rfind("</think>");
     in_think_ = a != std::string::npos && (b == std::string::npos || b < a);   // the template opened the thinking
+    tx_ = &tx;
     return true;
 }
 
@@ -291,8 +292,28 @@ int32_t Sampler::sample_topk(const int32_t * ids, const float * vals, int k) {
     return a.data[a.selected].id;
 }
 
+bool Sampler::release_if_cut(int32_t wanted) {
+    if (!constrained()) return false;
+    static const std::string close = "</parameter>";
+    const size_t at = tail_.rfind(close);
+    if (at == std::string::npos || tail_.size() - at - close.size() > 24) return false;
+    std::string t = tail_.substr(at + close.size()) + tx_->piece(wanted, true);
+    t.erase(0, t.find_first_not_of(" \t\r\n"));
+    if (t.empty()) return false;
+    for (const char * next : {"<parameter=", "</function>", "</tool_call>"}) {
+        const std::string n = next;
+        if (t.compare(0, std::min(t.size(), n.size()), n, 0, std::min(t.size(), n.size())) == 0) return false;
+    }
+    fprintf(stderr, "g9: a parameter value holds a </parameter> line: tool-call grammar off for this reply\n");
+    llama_sampler_free(gmr_);
+    gmr_ = nullptr;
+    return true;
+}
+
 void Sampler::accept(int32_t tok) {
     if (gmr_) {
+        tail_ += tx_->piece(tok, true);
+        if (tail_.size() > 64) tail_.erase(0, tail_.size() - 64);
         if (tok == think_end_) in_think_ = false;
         else if (tok == think_start_) in_think_ = true;
         else if (!in_think_ && allowed(tok)) {

@@ -329,7 +329,7 @@ private:
     }
     // t if the grammar allows it, else the sampler's pick among the allowed tokens
     int32_t constrain(Slot & S, int32_t t, const float * row) {
-        if (S.smp->allowed(t)) return t;
+        if (S.smp->allowed(t) || S.smp->release_if_cut(t)) return t;
         std::vector<int32_t> ki; std::vector<float> kv;
         const int n = allowed_row(S, row, ki, kv);
         return n ? S.smp->sample_topk(ki.data(), kv.data(), n) : t;
@@ -337,7 +337,7 @@ private:
     // sample_dist with the disallowed tokens taken out (sampled MTP: accept / draw from the constrained distribution)
     std::vector<std::pair<int32_t, float>> dist_for(Slot & S, const int32_t * ids, const float * v, int K, const float * row) {
         auto d = sample_dist(ids, v, K, S.job->r.sp);
-        if (!S.smp->constrained()) return d;
+        if (!S.smp->constrained() || (!S.smp->allowed(ids[0]) && S.smp->release_if_cut(ids[0]))) return d;
         d.erase(std::remove_if(d.begin(), d.end(), [&](const std::pair<int32_t, float> & e) { return !S.smp->allowed(e.first); }), d.end());
         if (d.empty()) {
             std::vector<int32_t> ki; std::vector<float> kv;
