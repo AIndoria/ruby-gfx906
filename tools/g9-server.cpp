@@ -951,6 +951,11 @@ int main(int argc, char ** argv) {
             if (ink_chat) return Text::inkling_parse(text, ink_tools, partial);
             return common_chat_parse(common_chat_input(text), partial, *pp);
         };
+        // Inkling: where its last consumed <|end_message|> ends, so the final step never re-sends the delimiter
+        std::function<size_t(const std::string &)> consumed;
+        if (ink_chat) consumed = [ink_tools](const std::string & text) {
+            size_t e; Text::inkling_parse(text, ink_tools, false, &e); return e;
+        };
         auto usage = [](const GenOut & o) {
             return json{{"prompt_tokens", o.n_prompt}, {"completion_tokens", o.n_gen}, {"total_tokens", o.n_prompt + o.n_gen}};
         };
@@ -965,7 +970,7 @@ int main(int argc, char ** argv) {
             try { o = gen_counted(eng, toks, g, [](const std::string &, bool) { return true; }); }
             catch (const std::exception & e) { res.status = 500; res.set_content(json{{"error", {{"message", e.what()}}}}.dump(), "application/json"); return; }
             common_chat_msg msg;
-            { StreamGuard guard; guard.step(o.text, true, parse); msg = guard.prev; msg.role = "assistant"; }   // same rescue as streaming
+            { StreamGuard guard; guard.consumed_end = consumed; guard.step(o.text, true, parse); msg = guard.prev; msg.role = "assistant"; }   // same rescue as streaming
             json mj = json::parse(msg.to_json_oaicompat().dump());
             mj["role"] = "assistant";
             if (mj.contains("tool_calls")) for (auto & tc : mj["tool_calls"]) if (!tc.contains("id") || tc["id"].get<std::string>().empty()) tc["id"] = rand_id("call_");
@@ -977,7 +982,7 @@ int main(int argc, char ** argv) {
             return;
         }
         res.set_header("Cache-Control", "no-cache");
-        res.set_chunked_content_provider("text/event-stream", [&eng, toks, g, id, created, alias, parse, usage, timings](size_t, httplib::DataSink & sink) {
+        res.set_chunked_content_provider("text/event-stream", [&eng, toks, g, id, created, alias, parse, consumed, usage, timings](size_t, httplib::DataSink & sink) {
             // G9_SSE_PING: seconds of silence before a keep-alive comment (default 15, 0 off)
             const int ping = getenv("G9_SSE_PING") ? atoi(getenv("G9_SSE_PING")) : 15;
             KeepAlive ka([&sink](const char * p, size_t n) { return sink.write(p, n); }, std::chrono::seconds(ping));
@@ -988,6 +993,7 @@ int main(int argc, char ** argv) {
             };
             send(chunk(json{{"role", "assistant"}, {"content", nullptr}}, nullptr));
             StreamGuard guard;
+            guard.consumed_end = consumed;
             bool any_tool = false;
             auto push = [&](const std::string & text, bool final) {
                 for (auto & d : guard.step(text, final, parse)) {
