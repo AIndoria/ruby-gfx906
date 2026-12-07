@@ -799,6 +799,7 @@ int main(int argc, char ** argv) {
         });
     else if (host != "127.0.0.1" && host != "localhost" && host != "::1")
         fprintf(stderr, "g9-server: warning: listening on %s with no --api-key; anyone who can reach this port can use it\n", host.c_str());
+    svr.Get("/", [](const httplib::Request &, httplib::Response & res) { res.set_content("{\"status\":\"ok\"}", "application/json"); });
     svr.Get("/health", [](const httplib::Request &, httplib::Response & res) { res.set_content("{\"status\":\"ok\"}", "application/json"); });
     svr.Get("/metrics", [&](const httplib::Request &, httplib::Response & res) {
         std::string s;

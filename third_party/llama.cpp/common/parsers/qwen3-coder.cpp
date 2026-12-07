@@ -118,7 +118,10 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
 
                     auto arg_value = p.eps();
                     if (!types.has(common_chat_schema::TYPE_STRING)) {
-                        arg_value = p.tool_arg_json_value(p.schema(p.json(), rule_name + "-schema", doc, *param.schema)) + arg_close;
+                        auto value = p.schema(p.json(), rule_name + "-schema", doc, *param.schema);
+                        // Qwen also emits Python booleans; the mapper already normalizes them.
+                        if (param.schema->kind() == common_chat_schema::KIND_BOOLEAN) value = value | p.python_bool();
+                        arg_value = p.tool_arg_json_value(value) + arg_close;
                     } else if (types.is_only(common_chat_schema::TYPE_STRING)) {
                         arg_value = arg_string;
                     } else {

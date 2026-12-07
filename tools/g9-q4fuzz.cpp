@@ -34,6 +34,7 @@ int main(int argc, char ** argv) {
         {"edit object", call("edit", p("path", "/a") + p("edits", "[]") + p("meta", "{\"k\": {\"n\": 1}}"))},
         {"no params", call("status", "")},
         {"enum", call("effort", p("level", "high"))},
+        {"python bool", call("edit", p("path", "/a") + p("edits", "[]") + p("all", "True"))},
         {"empty value", call("bash", p("command", ""))},
         {"bad integer", call("read", p("path", "/a") + p("offset", "ten"))},
         {"unknown param", call("read", p("path", "/a") + p("zzz", "1"))},
