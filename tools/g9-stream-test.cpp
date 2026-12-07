@@ -101,6 +101,21 @@ int main() {
         k.step("hm\n</think>", false, &m1); k.step("hm\n</think>\n\n", true, &m1);
         k.want("only closing tags left: nothing sent", "hm", "", "");
     }
+    {   // a silent stream gets comment lines; a busy or finished one none; 0 turns them off
+        using ms = std::chrono::milliseconds;
+        std::string got, off;
+        KeepAlive ka([&](const char * p, size_t n) { got.append(p, n); return true; }, ms(50));
+        KeepAlive no([&](const char * p, size_t n) { off.append(p, n); return true; }, ms(0));
+        for (int i = 0; i < 10; ++i) { ka.write("x"); std::this_thread::sleep_for(ms(10)); }
+        const bool busy = got == "xxxxxxxxxx";
+        std::this_thread::sleep_for(ms(180));
+        ka.stop();
+        const std::string end = got;
+        std::this_thread::sleep_for(ms(120));
+        const bool ok = busy && end.size() >= 10 + 2 * 3 && end.compare(10, 3, ":\n\n") == 0 && got == end && off.empty();
+        printf("%s %s\n", ok ? "PASS" : "FAIL", "keep-alive: only while silent, none after stop or when off");
+        if (!ok) { ++fails; printf("  busy %d bytes %zu off %zu\n", busy, end.size(), off.size()); }
+    }
     printf(fails ? "FAILED: %d\n" : "all passed\n", fails);
     return fails ? 1 : 0;
 }

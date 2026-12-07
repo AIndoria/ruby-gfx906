@@ -965,7 +965,10 @@ int main(int argc, char ** argv) {
         }
         res.set_header("Cache-Control", "no-cache");
         res.set_chunked_content_provider("text/event-stream", [&eng, toks, g, id, created, alias, parse, usage, timings](size_t, httplib::DataSink & sink) {
-            auto send = [&](const json & j) { const std::string s = "data: " + j.dump() + "\n\n"; return sink.write(s.data(), s.size()); };
+            // G9_SSE_PING: seconds of silence before a keep-alive comment (default 15, 0 off)
+            const int ping = getenv("G9_SSE_PING") ? atoi(getenv("G9_SSE_PING")) : 15;
+            KeepAlive ka([&sink](const char * p, size_t n) { return sink.write(p, n); }, std::chrono::seconds(ping));
+            auto send = [&](const json & j) { return ka.write("data: " + j.dump() + "\n\n"); };
             auto chunk = [&](const json & delta, const json & fin) {
                 return json{{"id", id}, {"object", "chat.completion.chunk"}, {"created", created}, {"model", alias},
                             {"choices", json::array({json{{"index", 0}, {"delta", delta}, {"finish_reason", fin}}})}};
@@ -996,12 +999,12 @@ int main(int argc, char ** argv) {
             };
             GenOut o;
             try { o = gen_counted(eng, toks, g, push); }
-            catch (const std::exception & e) { send(json{{"error", {{"message", e.what()}}}}); sink.done(); return false; }
+            catch (const std::exception & e) { send(json{{"error", {{"message", e.what()}}}}); ka.stop(); sink.done(); return false; }
             json last = chunk(json::object(), any_tool ? std::string("tool_calls") : o.finish);
             last["usage"] = usage(o); last["timings"] = timings(o);
             send(last);
-            const std::string dn = "data: [DONE]\n\n";
-            sink.write(dn.data(), dn.size());
+            ka.write("data: [DONE]\n\n");
+            ka.stop();
             sink.done();
             return true;
         });

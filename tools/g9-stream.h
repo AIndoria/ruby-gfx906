@@ -9,9 +9,51 @@
 // tool call was sent. Which steps saw those bytes does not matter.
 #pragma once
 #include "chat.h"
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <functional>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
+
+// A streamed reply says nothing while the prompt is read (minutes for a long chat) or waits behind another request, and
+// clients give up on a silent connection. After `every` without a write, an SSE comment line is sent (clients ignore it).
+// All writes of the stream go through write(), so the two threads never interleave.
+struct KeepAlive {
+    std::function<bool(const char *, size_t)> out;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+    bool done = false, ok = true;
+    std::thread th;
+
+    KeepAlive(std::function<bool(const char *, size_t)> w, std::chrono::milliseconds every) : out(std::move(w)) {
+        if (every.count() <= 0) return;
+        th = std::thread([this, every] {
+            std::unique_lock<std::mutex> lk(mu);
+            while (!done && ok) {
+                if (cv.wait_until(lk, last + every, [this] { return done; })) break;
+                if (std::chrono::steady_clock::now() < last + every) continue;   // something was written meanwhile
+                ok = out(":\n\n", 3);
+                last = std::chrono::steady_clock::now();
+            }
+        });
+    }
+    bool write(const std::string & s) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (ok) ok = out(s.data(), s.size());
+        last = std::chrono::steady_clock::now();
+        return ok;
+    }
+    void stop() {   // call before the stream is closed
+        { std::lock_guard<std::mutex> lk(mu); done = true; }
+        cv.notify_all();
+        if (th.joinable()) th.join();
+    }
+    ~KeepAlive() { stop(); }
+};
 
 struct StreamGuard {
     common_chat_msg prev;       // what the client has
