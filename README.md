@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <img alt="v1.1.7" src="https://img.shields.io/badge/release-v1.1.7-d4143f">
+  <img alt="v1.1.8" src="https://img.shields.io/badge/release-v1.1.8-d4143f">
   <img alt="gfx906" src="https://img.shields.io/badge/GPU-MI50%20%2F%20MI60%20%2F%20Radeon%20VII-d4143f">
   <img alt="ROCm 7.14" src="https://img.shields.io/badge/ROCm-7.14-informational">
   <img alt="tested on MI50 32 GB" src="https://img.shields.io/badge/tested%20on-MI50%2032%20GB-success">
@@ -111,6 +111,9 @@ Each model folder has the logs and the scripts to reproduce these numbers; every
 and notes, is in [bench/](bench/README.md).
 
 ## What's in v1.1
+
+**v1.1.8:** the Docker image now ships the per-model tune tables (`tune/`); every earlier image ran without them.
+Reported by [@wlatic](https://github.com/wlatic).
 
 **v1.1.7:** Inkling replies no longer end in a literal `<|end_message|>` (v1.1.4 to v1.1.6); fix by
 [@AIndoria](https://github.com/AIndoria).
