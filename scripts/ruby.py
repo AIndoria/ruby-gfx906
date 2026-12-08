@@ -301,9 +301,10 @@ def plan_pull(man, key, cards, quant=None, ctx=None, vision=True, kv=None):
         mm.setdefault("name", os.path.basename(mm["path"]))
         files.append(mm)
     slots = 1
-    mtp = m.get("mtp", 1)
+    typ = m.get("type", "chat")
+    mtp = m.get("mtp", 1) if typ == "chat" else 0
     est = need_gb(qd["vram"], c or min(AUTO_CTX, mx), kv, split)
-    return {"key": key, "title": m["title"], "tier": tier, "machine_tier": tiers[0], "quant": q, "qd": qd,
+    return {"key": key, "title": m["title"], "type": typ, "tier": tier, "machine_tier": tiers[0], "quant": q, "qd": qd,
             "why": t["why"] if q == t["quant"] else "your --quant %s" % q,
             "ctx": c, "max_ctx": mx, "kv": kv, "split": split, "cards": [x["index"] for x in biggest],
             "files": files, "mmproj": mm["name"] if mm else None, "slots": slots, "mtp": mtp,
@@ -313,15 +314,31 @@ def plan_pull(man, key, cards, quant=None, ctx=None, vision=True, kv=None):
 
 def registry_entry(plan):
     first = [f for f in plan["files"] if f is not None and f["name"] != plan["mmproj"]][0]
-    return {"title": plan["title"], "model": plan["key"], "quant": plan["quant"], "arch": plan["arch"],
-            "file": first["name"], "mmproj": plan["mmproj"], "ctx": plan["ctx"], "kv": plan["kv"],
-            "slots": plan["slots"], "mtp": plan["mtp"], "split": plan["split"], "vram": plan["qd"]["vram"],
-            "host_ram_gb": plan["host_ram_gb"], "source": "%s@%s" % (first["repo"], first["revision"][:12]),
-            "files": [f["name"] for f in plan["files"]]}
+    e = {"title": plan["title"], "model": plan["key"], "type": plan["type"], "quant": plan["quant"], "arch": plan["arch"],
+         "file": first["name"], "mmproj": plan["mmproj"], "ctx": plan["ctx"], "kv": plan["kv"],
+         "slots": plan["slots"], "mtp": plan["mtp"], "split": plan["split"], "vram": plan["qd"]["vram"],
+         "host_ram_gb": plan["host_ram_gb"], "source": "%s@%s" % (first["repo"], first["revision"][:12]),
+         "files": [f["name"] for f in plan["files"]]}
+    if plan["type"] != "chat":                      # --ctx of an embedding / reranker model is its --embed-ctx
+        e["embed_ctx"], e["ctx"] = plan["ctx"], None
+        for k in ("mmproj", "kv", "slots", "mtp", "split"):
+            e.pop(k, None)
+    return e
+
+
+EMBED_FLAG = {"embed": "--embed", "rerank": "--rerank"}
+KIND = {"embed": "embedding", "rerank": "rerank"}     # g9-server's /v1/models meta.kind
 
 
 def server_args(e, mdir, host="0.0.0.0", port=8080):
-    """g9-server arguments and extra environment for a registry entry."""
+    """g9-server arguments and extra environment for a registry entry. An embedding or reranker model runs in
+    g9-server's no-chat mode: `g9-server --embed EMB.gguf | --rerank RR.gguf [--embed-ctx N]` (no --alias, --mtp...)."""
+    typ = e.get("type", "chat")
+    if typ != "chat":
+        a = [EMBED_FLAG[typ], model_path(mdir, e["file"]), "--host", host, "--port", str(port)]
+        if e.get("embed_ctx"):
+            a += ["--embed-ctx", str(e["embed_ctx"])]
+        return a + [str(x) for x in e.get("args", [])], dict(e.get("env", {}))
     a = [model_path(mdir, e["file"]), "--host", host, "--port", str(port), "--mtp", str(e.get("mtp", 1))]
     if e.get("ctx"):
         a += ["--ctx", str(e["ctx"])]
@@ -339,6 +356,10 @@ def server_args(e, mdir, host="0.0.0.0", port=8080):
 
 
 def docker_command(e, name):
+    if e.get("type", "chat") != "chat":
+        f = e["file"] if os.path.isabs(e["file"]) else "/models/" + e["file"]
+        return (DOCKER_RUN + "  -p 127.0.0.1:8080:8080 -v ~/models:/models %s \\\n  g9-server %s %s --host 0.0.0.0 --port 8080%s"
+                % (IMAGE, EMBED_FLAG[e["type"]], f, " --embed-ctx %d" % e["embed_ctx"] if e.get("embed_ctx") else ""))
     s = DOCKER_RUN + "  -p 127.0.0.1:8080:8080 -v ~/models:/models -e MODEL=%s" % e["file"]
     if e.get("ctx"):
         s += " -e CTX=%d" % e["ctx"]
@@ -493,19 +514,26 @@ def print_plan(p, mdir, reg):
         p["title"], p["quant"], p["tier"].replace("x", " x "), p["machine_tier"].replace("x", " x ")))
     print("  why: " + p["why"])
     print("  speed on one MI50 32 GB: " + p["qd"].get("speed", "?"))
-    if p["split"]:
+    if p["type"] != "chat":
+        print("  type: %s model (g9-server --%s; /v1/%s)" % (KIND[p["type"]], p["type"], "embeddings" if p["type"] == "embed" else "rerank"))
+        print("  layout: one card (card %d); small, so ruby serve keeps it beside a chat model" % p["cards"][0])
+        print("  context: %s tokens a text (--embed-ctx; capped at the model's training context)" % (p["ctx"] or 8192))
+    elif p["split"]:
         print("  layout: layer split across cards %s (G9_SPLIT=1,0, K picked by the fit check)" % ",".join(map(str, p["cards"])))
     else:
         print("  layout: one card (card %d)" % p["cards"][0])
-    if p["ctx"]:
+    if p["type"] != "chat":
+        pass
+    elif p["ctx"]:
         print("  context: %d tokens (%s KV cache; estimate: about %.1f GB of %.1f GB a card, about %dK fits)" % (
             p["ctx"], p["kv"], p["est_gb"], p["cap_gb"], p["max_ctx"] // 1024))
     else:
         print("  context: up to %d tokens, lowered by the fit check to what fits (%s KV cache; estimate: about %dK)" % (
             AUTO_CTX, p["kv"], min(AUTO_CTX, p["max_ctx"]) // 1024))
-    print("  slots: 1 (%s)" % ("Qwen3.8 decodes up to 4 requests together: SLOTS=2..4 splits the context between them"
-                               if p["slots_max"] > 1 else "this model decodes one request at a time"))
-    print("  MTP: %s" % ("depth 1 (lossless speculative decoding)" if p["mtp"] else "off (no MTP head)"))
+    if p["type"] == "chat":
+        print("  slots: 1 (%s)" % ("Qwen3.8 decodes up to 4 requests together: SLOTS=2..4 splits the context between them"
+                                   if p["slots_max"] > 1 else "this model decodes one request at a time"))
+        print("  MTP: %s" % ("depth 1 (lossless speculative decoding)" if p["mtp"] else "off (no MTP head)"))
     if p["host_ram_gb"]:
         ram = mem_total_gb()
         print("  system RAM: about %d GB for the per-layer embeddings%s" % (
@@ -541,7 +569,10 @@ def print_command(e, name, mdir):
     print("Server (Docker):")
     print("  " + docker_command(e, name).replace("\n", "\n  "))
     print("Server (native build):")
-    print("  " + " ".join(["%s=%s" % kv for kv in env.items()] + ["g9-server"] + a + ["--alias", name]))
+    print("  " + " ".join(["%s=%s" % kv for kv in env.items()] + ["g9-server"] + a +
+                          (["--alias", name] if e.get("type", "chat") == "chat" else [])))
+    if e.get("type", "chat") != "chat":
+        print("  (or beside a chat model: g9-server CHAT.gguf ... %s %s)" % (EMBED_FLAG[e["type"]], model_path(mdir, e["file"])))
     print("Several models on one endpoint: ruby serve (serves every model in %s)" % "ruby-models.json")
 
 
@@ -649,13 +680,13 @@ def cmd_list(args):
     used = set()
     if reg["models"]:
         print("\nRecorded models (ruby serve serves these):")
-        print("  %-14s %-16s %-14s %-8s %-15s %s" % ("NAME", "MODEL", "QUANT", "CONTEXT", "FITS HERE", "FILES"))
+        print("  %-16s %-6s %-20s %-14s %-8s %-10s %s" % ("NAME", "TYPE", "MODEL", "QUANT", "CONTEXT", "FITS HERE", "FILES"))
         for n, e in sorted(reg["models"].items()):
             fs = e.get("files", [e["file"]])
             used.update(os.path.basename(f) for f in fs)
             miss = [f for f in fs if not os.path.exists(model_path(mdir, f))]
-            print("  %-14s %-16s %-14s %-8s %-15s %s" % (n, e.get("title", "?"), e.get("quant", "?"),
-                  e.get("ctx") or "auto", entry_fit(e, cards), "ok" if not miss else "MISSING " + ", ".join(miss)))
+            print("  %-16s %-6s %-20s %-14s %-8s %-10s %s" % (n, e.get("type", "chat"), e.get("title", "?"), e.get("quant", "?"),
+                  e.get("ctx") or e.get("embed_ctx") or "auto", entry_fit(e, cards), "ok" if not miss else "MISSING " + ", ".join(miss)))
     other = []
     if os.path.isdir(mdir):
         for f in sorted(os.listdir(mdir)):
@@ -688,11 +719,25 @@ def cmd_add(args):
         die("%s not found" % p)
     if args.mmproj and not os.path.isfile(model_path(mdir, args.mmproj)):
         die("%s not found" % model_path(mdir, args.mmproj))
-    vram, arch, title, quant = None, args.arch, os.path.basename(args.file), "?"
+    vram, arch, title, quant, typ = None, args.arch, os.path.basename(args.file), "?", args.type
     for k, m in man["models"].items():               # a file the manifest knows: its measured numbers
         for q, qd in m["quants"].items():
             if os.path.basename(qd["files"][0]["path"]) == os.path.basename(args.file):
                 vram, arch, title, quant = qd["vram"], arch or m.get("arch"), m["title"], q
+                typ = typ or m.get("type", "chat")
+    typ = typ or "chat"
+    if typ != "chat":
+        if vram is None:
+            vram = {"weights_gb": round(os.path.getsize(p) / GB * 1.05 + 0.2, 1), "buffers_gb": 1.0, "kv_kib": 0, "estimate": True}
+        e = {"title": title, "type": typ, "quant": quant, "arch": arch or "qwen3", "file": args.file, "ctx": None,
+             "embed_ctx": args.embed_ctx or args.ctx, "vram": vram, "files": [args.file], "source": "added"}
+        if args.env:
+            e["env"] = dict(x.split("=", 1) for x in args.env)
+        reg["models"][args.name] = e
+        save_registry(rpath, reg)
+        print("Recorded %r (%s model %s) in %s" % (args.name, KIND[typ], args.file, rpath))
+        print_command(e, args.name, mdir)
+        return 0
     arch = arch or ("inkling" if "inkling" in title.lower() else "qwen4" if "qwen4" in title.lower() else "qwen")
     if vram is None:
         vram = generic_vram(os.path.getsize(p), arch)
@@ -756,7 +801,9 @@ def main(argv=None):
     p.add_argument("--slots", type=int, default=1)
     p.add_argument("--mtp", type=int)
     p.add_argument("--split", action="store_true", help="layer split across two cards")
-    p.add_argument("--arch", choices=["qwen", "qwen4", "inkling"])
+    p.add_argument("--arch", choices=["qwen", "qwen4", "inkling", "qwen3"])
+    p.add_argument("--type", choices=["chat", "embed", "rerank"], help="embed / rerank: an embedding or reranker model (Qwen3-Embedding, Qwen3-Reranker)")
+    p.add_argument("--embed-ctx", type=int, help="embed / rerank: most tokens a text (g9-server --embed-ctx; default 8192)")
     p.add_argument("--env", action="append", help="K=V for this model's g9-server (repeatable)")
     common(p)
     p = sub.add_parser("remove", help="forget a recorded model (files are kept)")

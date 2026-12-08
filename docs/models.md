@@ -96,5 +96,23 @@ the only loaded one, else the first recorded), `RUBY_BACKEND_PORT` (first port o
 (`ruby add ... --env G9_KV_HOST=1`). `G9_VRAM_LIMIT_GB` caps what the router plans on each card; it is not passed
 to the model servers.
 
-The VRAM numbers are estimates from each quant's fit check. `g9-server` still runs its own fit check on every load,
+## Embeddings and reranking
+
+`ruby pull qwen3-embedding` (Qwen3-Embedding-0.6B) and `ruby pull qwen3-reranker` (Qwen3-Reranker-0.6B), each
+0.6 GB, record an embedding or reranker model (`type` `embed` / `rerank` in `ruby-models.json`; a file of your own:
+`ruby add NAME FILE --type embed --embed-ctx 8192`). `ruby serve` runs each in its own `g9-server --embed FILE` /
+`--rerank FILE` and routes by `model`:
+
+- `POST /v1/embeddings` (OpenAI format) goes to an embedding model; `POST /v1/rerank` (also `/rerank`,
+  `/reranking`, `/v1/reranking`; Jina or TEI bodies) to a reranker. Without `model`, the only one of that type.
+- They load on first use and stay loaded beside the chat model when they fit (they need about 2 GB); they unload
+  after `RUBY_EMBED_IDLE_MIN` idle minutes (default 15), or earlier when a chat model needs the room.
+- No such model recorded: HTTP 501 `not_supported_error`. A chat model named on `/v1/embeddings`, or an embedding
+  model on a chat route: HTTP 400. `GET /v1/models` marks them with `meta.kind` `embedding` / `rerank`.
+
+`--ctx` on `ruby pull` / `ruby add` of these models is their `--embed-ctx` (the most tokens a text; default 8192,
+capped at the model's training context).
+
+The VRAM numbers are estimates from each quant's fit check (for the embedding and reranker models, from the file
+size: not measured yet). `g9-server` still runs its own fit check on every load,
 and a model that fails to load answers with the tail of its server log.

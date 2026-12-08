@@ -14,6 +14,10 @@ g9-server's own fit check still runs on every load.
   GET  other paths         passed to the most recently used loaded model (?model=NAME picks one)
   POST /ruby/load, /ruby/unload {"model": NAME}    load or unload by hand
   GET  /ruby/status        the cards and what is reserved on them
+  POST /v1/embeddings, /v1/rerank (/rerank, /reranking, /v1/reranking)   routed to the embedding / reranker models
+                           (type embed / rerank: g9-server --embed / --rerank); without "model", the only one of that
+                           type. They stay loaded beside a chat model when they fit and unload after RUBY_EMBED_IDLE_MIN
+                           idle minutes (default 15). No such model recorded: 501 not_supported_error.
 
 Settings (env): API_KEY (clients must send "Authorization: Bearer KEY" or "x-api-key: KEY"), RUBY_BACKEND_PORT
 (first backend port, default 39100), RUBY_LOAD_TIMEOUT (s, default 900), RUBY_QUEUE_TIMEOUT (s a request waits for
@@ -35,6 +39,11 @@ import urllib.parse
 
 import ruby
 
+EMBED_PATHS = {"/v1/embeddings", "/embeddings"}
+RERANK_PATHS = {"/v1/rerank", "/rerank", "/v1/reranking", "/reranking"}
+CHAT_PATHS = {"/v1/chat/completions", "/chat/completions", "/v1/completions", "/completions", "/v1/messages",
+              "/api/chat", "/api/generate"}
+WANT = {"embed": "an embedding", "rerank": "a reranker", "chat": "a chat"}
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
        "transfer-encoding", "upgrade", "content-length", "host", "authorization", "x-api-key"}
 
@@ -65,7 +74,7 @@ class Backend:
 
     def info(self):
         e = self.entry
-        return {"state": self.state, "quant": e.get("quant"), "title": e.get("title"), "cards": self.cards,
+        return {"state": self.state, "type": e.get("type", "chat"), "quant": e.get("quant"), "title": e.get("title"), "cards": self.cards,
                 "vram_gb_est": round(self.need, 1) if self.cards else None, "inflight": self.inflight,
                 "ctx": e.get("ctx"), "split": bool(e.get("split")), "error": self.error}
 
@@ -88,7 +97,9 @@ class Router:
                 if a:
                     self.alias.setdefault(a.lower(), name)
         self.order = list(reg["models"])
-        self.default = os.environ.get("RUBY_DEFAULT_MODEL") or (self.order[0] if self.order else None)
+        chat = [n for n in self.order if self.typ(n) == "chat"]
+        self.default = os.environ.get("RUBY_DEFAULT_MODEL") or (chat[0] if chat else None)
+        self.embed_idle_s = float(os.environ.get("RUBY_EMBED_IDLE_MIN", "15")) * 60
         self.parent_hip = [x for x in (os.environ.get("HIP_VISIBLE_DEVICES") or "").split(",") if x.strip()]
         self.load_timeout = float(os.environ.get("RUBY_LOAD_TIMEOUT", "900"))
         self.queue_timeout = float(os.environ.get("RUBY_QUEUE_TIMEOUT", "600"))
@@ -108,10 +119,28 @@ class Router:
 
     # ------------------------------------------------------------------------------------------------- names, fit
 
+    def typ(self, name):
+        return self.backends[name].entry.get("type", "chat")
+
+    def of_type(self, want):
+        """the model for a request of this type without a "model": the only one, else the most recently used loaded
+        one, else the first recorded (chat: RUBY_DEFAULT_MODEL first)."""
+        names = [n for n in self.order if self.typ(n) == want]
+        if want == "chat" and os.environ.get("RUBY_DEFAULT_MODEL") in names:
+            return os.environ["RUBY_DEFAULT_MODEL"]
+        ready = sorted((self.backends[n] for n in names if self.backends[n].state == "ready"), key=lambda b: -b.last_used)
+        if len(names) == 1 or not ready:
+            return names[0] if names else None
+        return ready[0].name
+
+    def idle_limit(self, b):
+        if "idle_unload_min" in b.entry:
+            return float(b.entry["idle_unload_min"]) * 60
+        return self.embed_idle_s if self.typ(b.name) != "chat" else self.idle_unload_s
+
     def resolve(self, model):
         if not model:
-            ready = [b for b in self.backends.values() if b.state == "ready"]
-            return ready[0].name if len(ready) == 1 else self.default
+            return self.of_type("chat")
         m = model.lower()
         if m in self.alias:
             return self.alias[m]
@@ -231,7 +260,7 @@ class Router:
     def _start(self, b):
         e = b.entry
         args, env_extra = ruby.server_args(e, self.mdir, host="127.0.0.1", port=b.port)
-        argv = shlex.split(self.server_bin) + args + ["--alias", b.name]
+        argv = shlex.split(self.server_bin) + args + (["--alias", b.name] if self.typ(b.name) == "chat" else [])
         env = dict(os.environ)
         env.pop("G9_VRAM_LIMIT_GB", None)            # the router plans the cards; a ballast per process would stack
         env.pop("API_KEY", None)
@@ -350,12 +379,12 @@ class Router:
                         log("%s: its g9-server exited (code %s); see %s" % (b.name, b.proc.returncode, b.log_path))
                         b.state, b.cards, b.proc = "unloaded", [], None
                         self.cond.notify_all()
-                    elif (self.idle_unload_s and b.state == "ready" and b.inflight == 0 and not self.busy and
-                          time.time() - b.last_used > self.idle_unload_s):
+                    elif (self.idle_limit(b) and b.state == "ready" and b.inflight == 0 and not self.busy and
+                          time.time() - b.last_used > self.idle_limit(b)):
                         todo.append(b.name)
             for n in todo:
                 try:
-                    log("%s idle for %.0f min" % (n, self.idle_unload_s / 60))
+                    log("%s idle for %.0f min" % (n, self.idle_limit(self.backends[n]) / 60))
                     self.unload(n, wait_s=0)
                 except LoadError:
                     pass
@@ -431,8 +460,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not self.authorized():
             return self.error(401, "invalid API key", "authentication_error")
         if u.path in ("/v1/models", "/models"):
-            data = [{"id": n, "object": "model", "created": int(R.backends[n].loaded_at or time.time()),
-                     "owned_by": "ruby", "ruby": R.backends[n].info()} for n in R.order]
+            data = [dict({"id": n, "object": "model", "created": int(R.backends[n].loaded_at or time.time()),
+                          "owned_by": "ruby", "ruby": R.backends[n].info()},
+                         **({"meta": {"kind": ruby.KIND[R.typ(n)]}} if R.typ(n) != "chat" else {})) for n in R.order]
             return self.send_json(200, {"object": "list", "data": data})
         if u.path.startswith("/v1/models/"):
             n = R.resolve(urllib.parse.unquote(u.path[len("/v1/models/"):]))
@@ -488,9 +518,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send_json(200, {"model": n, "unloaded": done})
             except LoadError as e:
                 return self.error(e.status, str(e), "server_error")
-        n = R.resolve(model)
+        want = "embed" if u.path in EMBED_PATHS else "rerank" if u.path in RERANK_PATHS else             "chat" if u.path in CHAT_PATHS else None
+        if want in ("embed", "rerank") and not any(R.typ(x) == want for x in R.order):
+            return self.error(501, "%s are not enabled: no %s model is recorded (ruby pull %s, or ruby add NAME FILE --type %s)"
+                              % ("embeddings" if want == "embed" else "reranking", ruby.KIND[want],
+                                 "qwen3-embedding" if want == "embed" else "qwen3-reranker", want), "not_supported_error")
+        n = R.resolve(model) if model else R.of_type(want or "chat")
         if not n:
             return self.error(404, "model %r is not served here; models: %s" % (model, ", ".join(R.order)), "not_found_error")
+        if want and R.typ(n) != want:
+            return self.error(400, "%s is %s model; %s needs %s model (%s)" % (
+                n, WANT[R.typ(n)], u.path, WANT[want], ", ".join(x for x in R.order if R.typ(x) == want) or "none recorded"))
         self.proxy(n, body)
 
     # ---------------------------------------------------------------------------------------------------- proxy

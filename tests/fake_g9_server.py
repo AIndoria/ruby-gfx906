@@ -12,7 +12,17 @@ import sys
 import time
 
 a = sys.argv[1:]
-model = a[0]
+mode = "chat"
+if a[0].startswith("--"):            # no chat model: --embed / --rerank only (g9-rag.h rag_main)
+    mode = "embed" if "--embed" in a else "rerank"
+    bad = [x for x in a if x.startswith("--") and x not in ("--embed", "--rerank", "--embed-ctx", "--host", "--port",
+                                                            "--api-key", "--api-key-file")]
+    if bad:
+        print("g9-server: %s: with no chat model only --embed, --rerank, --embed-ctx, --host, --port ..." % bad[0], file=sys.stderr)
+        sys.exit(1)
+    model = a[a.index("--" + mode) + 1]
+else:
+    model = a[0]
 
 
 def opt(k, d=None):
@@ -27,7 +37,8 @@ print("fake g9-server: loading %s (HIP_VISIBLE_DEVICES=%s G9_SPLIT=%s)" % (model
       os.environ.get("G9_SPLIT")), file=sys.stderr, flush=True)
 time.sleep(float(os.environ.get("FAKE_LOAD_S", "0.5")))
 info = {"alias": alias, "hip": os.environ.get("HIP_VISIBLE_DEVICES"), "split": os.environ.get("G9_SPLIT"),
-        "ctx": opt("--ctx"), "pid": os.getpid(), "vram_limit": os.environ.get("G9_VRAM_LIMIT_GB")}
+        "ctx": opt("--ctx"), "pid": os.getpid(), "vram_limit": os.environ.get("G9_VRAM_LIMIT_GB"), "mode": mode,
+        "embed_ctx": opt("--embed-ctx")}
 
 
 class H(http.server.BaseHTTPRequestHandler):
@@ -55,7 +66,12 @@ class H(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
-        content = json.dumps(dict(info, got_model=body.get("model"), auth=self.headers.get("Authorization")))
+        content = json.dumps(dict(info, got_model=body.get("model"), auth=self.headers.get("Authorization"), path=self.path))
+        rag = self.path in ("/v1/embeddings", "/v1/rerank", "/rerank", "/reranking", "/v1/reranking")
+        if rag or mode != "chat":
+            if not rag or (mode == "embed") != (self.path == "/v1/embeddings"):
+                return self.js({"error": {"message": "not enabled", "type": "not_supported_error"}}, 501)
+            return self.js({"object": "list", "model": alias, "data": [{"index": 0, "info": json.loads(content)}]})
         if not body.get("stream"):
             return self.js({"id": "x", "object": "chat.completion", "model": alias,
                             "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}]})

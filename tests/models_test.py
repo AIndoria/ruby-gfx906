@@ -130,6 +130,8 @@ PLANS = [   # model, --vram, expected quant (None: does not fit), layout, contex
     ("inkling", "32", "UD-Q4_K_XL", "one card", "context: 131072", ["MODEL=Inkling-2-Mini-UD-Q4_K_XL.gguf", "CTX=131072"]),
     ("inkling", "16,16", "GSQ-RCO-IQ3_S", "one card", "context: up to 32768", []),
     ("inkling", "32,32", "UD-Q4_K_XL", "one card", "context: 131072", []),
+    ("qwen3-embedding", "16", "Q8_0", "one card", "context: 8192", []),
+    ("qwen3-reranker", "32,32", "Q8_0", "one card", "context: 8192", []),
 ]
 
 
@@ -145,6 +147,9 @@ def check_plan(tmp):
             continue
         miss = [s for s in ["Model: ", quant, layout, ctx, "dry run"] + ["-e " + c for c in cmd] if s not in out]
         res(rc == 0 and not miss, n, ("%s, %s" % (quant, layout)) if not miss else "missing %s (rc %d): %s" % (miss, rc, out[-400:]))
+    rc, out = run_ruby(["pull", "embed", "-n", "--vram", "32", "--ctx", "4096"] + base, mounts=[tmp])
+    res(rc == 0 and "g9-server --embed /models/Qwen3-Embedding-0.6B-Q8_0.gguf --host 0.0.0.0 --port 8080 --embed-ctx 4096" in out
+        and "--alias" not in out and "MTP" not in out, "plan.embed-command", "g9-server --embed ... --embed-ctx 4096, no chat flags")
     rc, out = run_ruby(["pull", "qwen4", "-n", "--vram", "32", "--quant", "UD-IQ2_M"] + base, mounts=[tmp])
     res(rc == 0 and "UD-IQ2_M" in out and "one card" in out, "plan.quant-override", out.splitlines()[1] if rc == 0 else out[-300:])
     rc, out = run_ruby(["pull", "qwen4", "-n", "--vram", "16,16", "--quant", "UD-IQ4_XS"] + base, mounts=[tmp])
@@ -436,6 +441,60 @@ def check_router(tmp):
         c = jget(content(body) or "")
         res(st == 200 and c.get("split") == "1,0" and len((c.get("hip") or "").split(",")) == 2, "router.split",
             "split model on cards %s, G9_SPLIT=%s" % (c.get("hip"), c.get("split")))
+        st, body = http("POST", R.url + "/v1/embeddings", {"model": "x", "input": "hi"})
+        res(st == 501 and "not_supported_error" in body, "router.embed-none", "no embedding model recorded: HTTP %d" % st)
+    finally:
+        R.stop()
+    check_router_rag(tmp, mdir, fake)
+
+
+def check_router_rag(tmp, mdir, fake):
+    for n in ["emb", "rr"]:
+        open(os.path.join(mdir, n + ".gguf"), "wb").write(b"GGUF")
+    V = lambda w: {"weights_gb": w, "buffers_gb": 1.0, "kv_kib": 0}
+    reg = {"version": 1, "verified": {}, "models": {
+        "a": {"title": "A", "file": "a.gguf", "ctx": 4096, "vram": V(18), "mtp": 1},
+        "c": {"title": "C", "file": "c.gguf", "ctx": 4096, "vram": V(30), "mtp": 1},        # 31.3: no room for more
+        "e": {"title": "E", "type": "embed", "file": "emb.gguf", "embed_ctx": 2048, "vram": V(0.7)},
+        "r": {"title": "R", "type": "rerank", "file": "rr.gguf", "vram": V(0.7)}}}
+    rpath = os.path.join(tmp, "router-rag.json")
+    json.dump(reg, open(rpath, "w"))
+    R = RouterRun(tmp, rpath, mdir, "32", {"FAKE_LOAD_S": "0.3", "RUBY_EMBED_IDLE_MIN": "0.1"}, server_bin=fake, tag="rag")
+    info = lambda body: ((jget(body).get("data") or [{}])[0]).get("info", {})
+    try:
+        R.chat("a")
+        st, body = http("POST", R.url + "/v1/embeddings", {"model": "e", "input": ["hi"]})
+        i = info(body)
+        res(st == 200 and i.get("mode") == "embed" and i.get("embed_ctx") == "2048" and i.get("alias") == "emb.gguf",
+            "router.embed", "g9-server --embed emb.gguf --embed-ctx 2048 (no --alias)" if st == 200 else body[:200])
+        st, body = http("POST", R.url + "/v1/rerank", {"query": "q", "documents": ["a", "b"], "top_n": 1})
+        st2, body2 = http("POST", R.url + "/reranking", {"texts": ["a"], "query": "q"})
+        res(st == 200 and info(body).get("mode") == "rerank" and st2 == 200 and info(body2).get("path") == "/reranking",
+            "router.rerank", "no model field: the only reranker; /reranking alias routed")
+        st, body = http("POST", R.url + "/v1/embeddings", {"input": "hi"})
+        res(st == 200 and info(body).get("mode") == "embed", "router.embed-default", "no model field: the only embedding model")
+        m = R.models()
+        res(all(m[n]["state"] == "ready" for n in ("a", "e", "r")), "router.embed-beside-chat",
+            "chat a, embed e and rerank r loaded together on one card")
+        st, body = http("POST", R.url + "/v1/embeddings", {"model": "a", "input": "hi"})
+        st2, body2 = R.chat("e")
+        res(st == 400 and st2 == 400 and "chat model" in body and "embedding model" in body2, "router.wrong-type",
+            "chat model on /v1/embeddings and embed model on chat: HTTP 400")
+        models = jget(http("GET", R.url + "/v1/models")[1]).get("data", [])
+        kinds = {d["id"]: (d.get("meta") or {}).get("kind") for d in models}
+        res(kinds == {"a": None, "c": None, "e": "embedding", "r": "rerank"}, "router.models-kind", kinds)
+        st, body = R.chat("c")                    # 31.3 GB: a, e and r (idle) must go
+        m = R.models()
+        gone = [n for n in ("a", "e", "r") if m[n]["state"] == "unloaded"]
+        res(st == 200 and m["c"]["state"] == "ready" and "a" in gone and len(gone) == 2, "router.embed-evicted",
+            "c (31.3 GB) unloaded only what it needed: %s" % gone)
+        http("POST", R.url + "/v1/embeddings", {"input": "hi"})   # e (2.0) fits beside c (31.3) on 34.2
+        m = R.models()
+        res(m["e"]["state"] == "ready" and m["c"]["state"] == "ready", "router.embed-reload", "embed loaded on use beside c")
+        t0 = time.time()
+        while time.time() - t0 < 30 and R.models()["e"]["state"] != "unloaded":
+            time.sleep(1)
+        res(R.models()["e"]["state"] == "unloaded", "router.embed-idle", "embed unloaded after %.0f s idle (RUBY_EMBED_IDLE_MIN=0.1)" % (time.time() - t0))
     finally:
         R.stop()
 
