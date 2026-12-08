@@ -128,7 +128,7 @@ int main(int argc, char ** argv) {
     if (kv_host) setenv("G9_KV_HOST", "1", 1);   // fit_qwen and the constructor read it
     try {
         vram_limit_from_env();
-        fit_ctx(fit_qwen(f, mc.qwen, mtp_d > 0, kv_q8, 0, mtp_file), n_ctx, true, batch > 0 ? batch : 1, argv[1]);
+        fit_qwen_ctx(f, mc.qwen, mtp_d > 0, kv_q8, 0, mtp_file, n_ctx, true, batch > 0 ? batch : 1, argv[1]);
     } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
     QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_q8;
     if (batch > 0) o.n_slots = batch;

@@ -816,7 +816,7 @@ int main(int argc, char ** argv) {
                             n_ctx, ctx_given, 1, argv[1]);
         }
         if (mc.arch == Arch::QWEN35)
-            n_ctx = fit_ctx(fit_qwen(ff, mc.qwen, mtp_d > 0, kv_q8, std::max(1, 4 / n_slots), mtp_file), n_ctx, ctx_given, n_slots, argv[1]);
+            n_ctx = fit_qwen_ctx(ff, mc.qwen, mtp_d > 0, kv_q8, std::max(1, 4 / n_slots), mtp_file, n_ctx, ctx_given, n_slots, argv[1]);
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     std::unique_ptr<GenEngine> engp;
     try {

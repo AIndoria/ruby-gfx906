@@ -37,19 +37,28 @@ static size_t mat_bytes(const TensorInfo & t) {
 }
 
 FitPlan fit_qwen(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path) {
+    return fit_qwen_part(f, c, load_mtp, kv_q8, ckpt_per_slot, mtp_path, 0, c.n_layer, true, -1);
+}
+
+FitPlan fit_qwen_part(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
+                      int lo, int hi, bool head, int dev) {
     FitPlan p;
-    // weights: the same tensors and layouts as Weights::load in the Qwen35 constructor
+    // weights: the same tensors and layouts as Weights::load in the Qwen35 constructor (layer split: blk.<lo..hi-1> here,
+    // everything else, the MTP block included, with the head)
     const bool tied = f.find("output.weight") == nullptr;
     for (auto & t : f.tensors()) {
         if (t.name == "token_embd.weight" && !tied) continue;
         if (t.name == "per_layer_token_embd.weight") continue;   // host mmap
-        if (!load_mtp && t.name.rfind("blk.", 0) == 0 && std::stoi(t.name.substr(4)) >= c.n_layer) continue;
+        const int il = t.name.rfind("blk.", 0) == 0 ? std::stoi(t.name.substr(4)) : -1;
+        if (!load_mtp && il >= c.n_layer) continue;
+        if (il >= 0 && il < c.n_layer ? (il < lo || il >= hi) : !head) continue;
         p.weights += mat_bytes(t);
     }
-    // KV: every attention layer of the trunk, plus the MTP block when loaded (from this file or --mtp-file)
-    int n_attn = c.n_attn_layers();
-    if (load_mtp) for (int il = c.n_layer; il < c.n_layer_all; ++il) n_attn += !c.is_recr[il];
-    if (load_mtp && !c.has_mtp && !mtp_path.empty()) {
+    // KV: the attention layers of the trunk here, plus the MTP block when loaded (from this file or --mtp-file)
+    int n_attn = 0, n_recr = 0;
+    for (int il = lo; il < hi; ++il) (c.is_recr[il] ? n_recr : n_attn) += 1;
+    if (load_mtp && head) for (int il = c.n_layer; il < c.n_layer_all; ++il) n_attn += !c.is_recr[il];
+    if (load_mtp && head && !c.has_mtp && !mtp_path.empty()) {
         GGUFFile m;
         m.open(mtp_path);
         const std::string pre = "blk." + std::to_string(c.n_layer) + ".";
@@ -72,7 +81,9 @@ FitPlan fit_qwen(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool k
             p.fixed += (size_t) n_attn * ((2 * H + P * S) * 2 * c.n_head_kv * rb + 2 * H * DI * 2);   // ring + cache, raw-key ring
         }
     }
-    const size_t state = c.gdn_state_bytes() + (size_t) (c.n_layer - c.n_attn_layers()) * c.conv_dim() * (c.ssm_conv - 1) * 4;  // conv ping-pong
+    const int n_recr_all = c.n_layer - c.n_attn_layers();
+    const size_t state = (n_recr_all > 0 ? c.gdn_state_bytes() / n_recr_all * n_recr : 0) +
+                         (size_t) n_recr * c.conv_dim() * (c.ssm_conv - 1) * 4;  // conv ping-pong
     p.per_slot = state * (1 + std::max(0, ckpt_per_slot));
     // prefill chunk buffers, as sized in the Qwen35 constructor
     const size_t E = c.n_embd, F = c.n_ff, hd = c.head_dim;
@@ -83,9 +94,68 @@ FitPlan fit_qwen(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool k
     // MoE rows' padding (up to 7 an expert)
     const size_t FW = c.moe ? std::max<size_t>({F, (size_t) c.conv_dim(), (size_t) 2 * c.n_head * hd}) : F;
     p.fixed = (size_t) CHUNK * row + 2 * (2 * FW * E * 2) + (size_t) 7 * c.n_expert * c.moe_row_bytes() + 512 * MB + SPARE + MISC;
+    int prev = -1;
+    if (dev >= 0) { G9_CK(hipGetDevice(&prev)); G9_CK(hipSetDevice(dev)); }
     p.free = device_free_bytes();
     p.total = device_total_bytes();
+    if (dev >= 0) G9_CK(hipSetDevice(prev));
     return p;
+}
+
+int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
+                 int n_ctx, bool ctx_given, int n_slots, const std::string & model_path) {
+    const char * sp = getenv("G9_SPLIT");
+    if (!sp || !*sp || (getenv("G9_TSPLIT") && *getenv("G9_TSPLIT")))
+        return fit_ctx(fit_qwen(f, c, load_mtp, kv_q8, ckpt_per_slot, mtp_path), n_ctx, ctx_given, n_slots, model_path);
+    // layer split: layers [0, K) on card far, the rest and the head on card home. Checkpoints are kept in host RAM
+    // (a VRAM copy would cross cards), so none in VRAM. No K: the K that fits the most context (ties: the most even weights).
+    int a = -1, b = -1, k = 0, nd = 0;
+    G9_CK(hipGetDeviceCount(&nd));
+    const int n = sscanf(sp, "%d,%d:%d", &a, &b, &k);
+    if (n < 2 || a == b || a < 0 || b < 0 || a >= nd || b >= nd)
+        throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": want far,home or far,home:K with two of the " + std::to_string(nd) + " visible cards");
+    const int k_lo = std::max(1, c.qwen4 ? c.ple_layer + 1 : 1), k_hi = c.n_layer - 1;
+    auto plans = [&](int kk) {
+        return std::make_pair(fit_qwen_part(f, c, load_mtp, kv_q8, 0, mtp_path, 0, kk, false, a),
+                              fit_qwen_part(f, c, load_mtp, kv_q8, 0, mtp_path, kk, c.n_layer, true, b));
+    };
+    if (n < 3) {
+        int best = -1, best_ctx = -1;
+        double best_diff = 0;
+        for (int kk = k_lo; kk <= k_hi; ++kk) {
+            const auto pp = plans(kk);
+            const int mx = std::min(pp.first.max_ctx(n_slots), pp.second.max_ctx(n_slots));
+            const double diff = std::abs((double) pp.first.weights - (double) pp.second.weights);
+            if (mx > best_ctx || (mx == best_ctx && diff < best_diff)) { best = kk; best_ctx = mx; best_diff = diff; }
+        }
+        k = best;
+        char v[64];
+        snprintf(v, sizeof v, "%d,%d:%d", a, b, k);
+        setenv("G9_SPLIT", v, 1);   // the Qwen35 constructor reads it
+        fprintf(stderr, "fit: layer split: K = %d chosen (G9_SPLIT=%s)\n", k, v);
+    } else if (k < k_lo || k > k_hi) {
+        throw std::runtime_error("G9_SPLIT=" + std::string(sp) + ": K must be " + std::to_string(k_lo) + " .. " + std::to_string(k_hi));
+    }
+    const auto pp = plans(k);
+    const int mx = std::min(pp.first.max_ctx(n_slots), pp.second.max_ctx(n_slots));
+    auto line = [&](const FitPlan & p, int d, const char * what, int ctx) {
+        fprintf(stderr, "fit: card %d (%s): weights %.1f GB + buffers %.1f GB + KV %.0f KiB a token x %d tokens: %.1f of %.1f GB free\n", d, what,
+                gb(p.weights), gb(p.fixed + (size_t) n_slots * p.per_slot), (p.per_token + p.per_token_all) / 1024.0, ctx, gb(p.need(ctx, n_slots)), gb(p.free));
+    };
+    if (mx <= 0) {
+        line(pp.first, a, "far", 0); line(pp.second, b, "home", 0);
+        throw std::runtime_error(model_path + " does not fit on the two cards, not even with a tiny context: a smaller quant is needed.");
+    }
+    const int ctx = std::min(n_ctx, mx);
+    if (n_ctx > mx && ctx_given) {
+        line(pp.first, a, "far", mx); line(pp.second, b, "home", mx);
+        throw std::runtime_error("--ctx " + std::to_string(n_ctx) + " does not fit on the two cards; the most that fits is --ctx " + std::to_string(mx) +
+                                 (n_slots > 1 ? " per slot" : "") + ".\n  --kv q8_0 halves the KV cache, and fewer --slots need less.");
+    }
+    line(pp.first, a, "far", ctx); line(pp.second, b, "home", ctx);
+    fprintf(stderr, "fit: layer split: most that fits --ctx %d%s\n", mx, n_slots > 1 ? " per slot" : "");
+    if (n_ctx > mx) fprintf(stderr, "fit: --ctx %d does not fit on the two cards; using --ctx %d (the most that fits)\n", n_ctx, mx);
+    return ctx;
 }
 
 FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int ckpt, bool kv_q8) {
@@ -159,15 +229,22 @@ int fit_ctx(const FitPlan & p, int n_ctx, bool ctx_given, int n_slots, const std
     throw std::runtime_error(b);
 }
 
-void vram_limit_from_env() {
+void vram_limit_from_env() {   // every visible card (a layer split uses two)
     const char * e = getenv("G9_VRAM_LIMIT_GB");
     if (!e || !*e) return;
-    const size_t lim = (size_t) (atof(e) * 1073741824.0), tot = device_total_bytes(), fr = device_free_bytes();   // a "16 GB" card is 16 GiB
-    if (lim >= tot) return;
-    const size_t ballast = std::min(tot - lim, fr);
-    void * p = nullptr;
-    G9_CK(hipMalloc(&p, ballast));   // held for the life of the process
-    fprintf(stderr, "G9_VRAM_LIMIT_GB=%s: %.1f GB set aside, %.1f GB left free\n", e, gb(ballast), gb(device_free_bytes()));
+    int nd = 0, prev = 0;
+    G9_CK(hipGetDeviceCount(&nd));
+    G9_CK(hipGetDevice(&prev));
+    for (int d = 0; d < nd; ++d) {
+        G9_CK(hipSetDevice(d));
+        const size_t lim = (size_t) (atof(e) * 1073741824.0), tot = device_total_bytes(), fr = device_free_bytes();   // a "16 GB" card is 16 GiB
+        if (lim >= tot) continue;
+        const size_t ballast = std::min(tot - lim, fr);
+        void * p = nullptr;
+        G9_CK(hipMalloc(&p, ballast));   // held for the life of the process
+        fprintf(stderr, "G9_VRAM_LIMIT_GB=%s: card %d: %.1f GB set aside, %.1f GB left free\n", e, d, gb(ballast), gb(device_free_bytes()));
+    }
+    G9_CK(hipSetDevice(prev));
 }
 
 void print_vram_use(const char * tool) {

@@ -4,7 +4,8 @@ void Qwen35::prepare_checkpoint() {
     if (ts_fan()) { ts_run([](Qwen35 & r) { r.prepare_checkpoint(); }); return; }
     if (!pconv_.p || pcp_ == 0) return;
     const size_t bytes = pconv_.n / 2;
-    G9_CK(hipMemcpyAsync(pconv_.p, pconv_.as<uint8_t>() + bytes, bytes, hipMemcpyDeviceToDevice, st_));
+    hipStream_t s = split_ && c_.ple_layer < split_ ? far_st() : st_;   // layer split: pconv_ lives on the far card
+    G9_CK(hipMemcpyAsync(pconv_.p, pconv_.as<uint8_t>() + bytes, bytes, hipMemcpyDeviceToDevice, s));
     pcp_ = 0;
 }
 

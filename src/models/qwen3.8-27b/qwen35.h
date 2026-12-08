@@ -224,6 +224,7 @@ private:
     void swap_side();
     void go_far() { if (split_ && !far_) swap_side(); }
     void go_home() { if (split_ && far_) swap_side(); }
+    hipStream_t far_st() const { return far_ ? st_ : alt_st_; }   // the far card's stream, whichever side is active
     void hop(DevBuf & b, size_t bytes);    // on the far side: b's first bytes to home's b, home becomes current
     void hop_x(const float * pend, int nt); // qwen35: add the pending FFN output, hop xres_
     void zero_state(std::vector<DevBuf> & v);   // per-layer buffers on their cards (stream-ordered on one card)

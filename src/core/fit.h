@@ -23,6 +23,15 @@ struct FitPlan {
 // ckpt_per_slot: recurrent-state checkpoints a slot keeps in VRAM (g9-server); mtp_path: a separate MTP GGUF (--mtp-file)
 FitPlan fit_qwen(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path = "");
 
+// one card of a layer split: trunk layers [lo, hi), head: the embeddings, output and MTP block; dev: the card (-1: current)
+FitPlan fit_qwen_part(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
+                      int lo, int hi, bool head, int dev);
+
+// fit_ctx(fit_qwen(...)), or with G9_SPLIT=far,home[:K] both cards of the layer split (no K: picks the K that fits the
+// most context and writes it back into G9_SPLIT for the model constructor)
+int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
+                 int n_ctx, bool ctx_given, int n_slots, const std::string & model_path);
+
 // Inkling: n_ubatch the prefill chunk (InkOptions), ckpt the checkpoints kept in VRAM (g9-server), kv_q8 the q8_0 KV
 // cache (G9_INK_KV=q8_0 counts too)
 FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int ckpt, bool kv_q8 = false);

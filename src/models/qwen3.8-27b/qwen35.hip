@@ -3240,9 +3240,12 @@ void Qwen35::bench_depth(int n) {
 std::vector<StateRegion> Qwen35::state_regions() {
     std::vector<StateRegion> r;
     for (int il = 0; il < c_.n_layer; ++il)
-        if (c_.is_recr[il]) { r.push_back({ssm_[il].p, ssm_[il].n}); r.push_back({conv_[il].p, conv_[il].n}); }
+        if (c_.is_recr[il]) {   // layer split: the far card's layers are copied on its stream (host checkpoints, no peer copy)
+            hipStream_t s = split_ && il < split_ ? far_st() : nullptr;
+            r.push_back({ssm_[il].p, ssm_[il].n, s}); r.push_back({conv_[il].p, conv_[il].n, s});
+        }
     r.push_back({hpend_.p, hpend_.n});
-    if (pconv_.p) r.push_back({pconv_.p, pconv_.n});   // prepare_checkpoint() canonicalizes the active half
+    if (pconv_.p) r.push_back({pconv_.p, pconv_.n, split_ && c_.ple_layer < split_ ? far_st() : nullptr});   // prepare_checkpoint() canonicalizes the active half
     if (ts_)
         for (StateRegion x : ts_->peer->state_regions()) { x.s = ts_->peer->st_; r.push_back(x); }
     return r;
