@@ -428,21 +428,7 @@ template <> struct kq<GGML_TYPE_IQ3_S> {
     static __device__ __forceinline__ float comb(int ra, int rb, const S & s, const Y & v) { return v.d * s.dl * (float) (ra + rb); }
 };
 // a per-type LDS table filled at the start of a block (N entries; 0 = none)
-template <ggml_type type> struct ktab {
-    static constexpr int N = 0;
-    static __device__ __forceinline__ void fill(int, int) {}
-    static __device__ __forceinline__ void fillv(int, int) {}
-};
-// (ruby v1.1) a grid copy in 16-byte pieces (XV bit 2 kernels): one dwordx4 load a thread for a 2 KB grid at 128+
-// threads instead of a dword load, wait and store per 4 bytes (3 dependent L2 trips at 192 threads for IQ3_S); the
-// LDS bytes are the same (the uint2 tables are the uint64 grids' little-endian halves).
-static __device__ __forceinline__ void g906_copy16(void * lds, const void * glob, int bytes, int t, int n) {
-    for (int i = t; i < bytes / 16; i += n) {
-        const u4v v = ld16((const uint8_t *) glob + 16 * i);
-        uint32_t * d = (uint32_t *) lds + 4 * i;
-        d[0] = v[0]; d[1] = v[1]; d[2] = v[2]; d[3] = v[3];
-    }
-}
+template <ggml_type type> struct ktab { static constexpr int N = 0; static __device__ __forceinline__ void fill(int, int) {} };
 template <> struct ktab<GGML_TYPE_IQ3_S> {
     static constexpr int N = 512;
     static __device__ __forceinline__ void fill(int t, int n) {
@@ -450,12 +436,6 @@ template <> struct ktab<GGML_TYPE_IQ3_S> {
         g906_sgn_fill(t, n, true);
 #endif
         for (int i = t; i < N; i += n) g906_iq3s_tab[i] = iq3s_grid[i];
-    }
-    static __device__ __forceinline__ void fillv(int t, int n) {
-#if G906_IQ3S_SB
-        g906_sgn_fill(t, n, true);
-#endif
-        g906_copy16(g906_iq3s_tab, iq3s_grid, 4 * N, t, n);
     }
 };
 
@@ -617,7 +597,6 @@ template <> struct kq<GGML_TYPE_IQ3_XXS> {
 template <> struct ktab<GGML_TYPE_IQ3_XXS> {
     static constexpr int N = G906_IQ_LDS ? 256 : 0;
     static __device__ __forceinline__ void fill(int t, int n) { g906_sgn_fill(t, n, false); for (int i = t; i < N; i += n) g906_iq3xxs_tab[i] = iq3xxs_grid[i]; }
-    static __device__ __forceinline__ void fillv(int t, int n) { g906_sgn_fill(t, n, false); g906_copy16(g906_iq3xxs_tab, iq3xxs_grid, 4 * N, t, n); }
 };
 
 // IQ2_S: 82-byte super-block (d, qs[32] grid index low bytes, qs[32] signs, qh[8], scales[8]). Chunk c = 32 weights:
@@ -675,7 +654,7 @@ template <> struct ktab<GGML_TYPE_IQ2_S> {
     static constexpr int N = G906_IQ_LDS ? 1024 : 0;
     static __device__ __forceinline__ void fill(int t, int n) { g906_sgn_fill(t, n, true);
         for (int i = t; i < N; i += n) { const uint64_t g = iq2s_grid[i]; g906_iq2s_tab[i] = make_uint2((uint32_t) g, (uint32_t) (g >> 32)); }
-    }    static __device__ __forceinline__ void fillv(int t, int n) { g906_sgn_fill(t, n, true); g906_copy16(g906_iq2s_tab, iq2s_grid, 8 * N, t, n); }
+    }
 };
 
 
@@ -716,7 +695,7 @@ template <> struct ktab<GGML_TYPE_IQ2_XXS> {
     static constexpr int N = G906_IQ_LDS ? 256 : 0;
     static __device__ __forceinline__ void fill(int t, int n) { g906_sgn_fill(t, n, false);
         for (int i = t; i < N; i += n) { const uint64_t g = iq2xxs_grid[i]; g906_iq2xxs_tab[i] = make_uint2((uint32_t) g, (uint32_t) (g >> 32)); }
-    }    static __device__ __forceinline__ void fillv(int t, int n) { g906_sgn_fill(t, n, false); g906_copy16(g906_iq2xxs_tab, iq2xxs_grid, 8 * N, t, n); }
+    }
 };
 
 // IQ2_XS: 74-byte super-block (d, qs[32] uint16: 9-bit index into iq2xs_grid + 7-bit signs, scales[8]). Chunk c = 32
@@ -758,7 +737,7 @@ template <> struct ktab<GGML_TYPE_IQ2_XS> {
     static constexpr int N = G906_IQ_LDS ? 512 : 0;
     static __device__ __forceinline__ void fill(int t, int n) { g906_sgn_fill(t, n, false);
         for (int i = t; i < N; i += n) { const uint64_t g = iq2xs_grid[i]; g906_iq2xs_tab[i] = make_uint2((uint32_t) g, (uint32_t) (g >> 32)); }
-    }    static __device__ __forceinline__ void fillv(int t, int n) { g906_sgn_fill(t, n, false); g906_copy16(g906_iq2xs_tab, iq2xs_grid, 8 * N, t, n); }
+    }
 };
 
 
@@ -799,7 +778,7 @@ template <> struct kq<GGML_TYPE_IQ1_S> {
 };
 template <> struct ktab<GGML_TYPE_IQ1_S> {
     static constexpr int N = G906_IQ_LDS ? 2048 : 0;
-    static __device__ __forceinline__ void fill(int t, int n) { for (int i = t; i < N; i += n) g906_iq1s_tab[i] = iq1s_grid_gpu[i]; } static __device__ __forceinline__ void fillv(int t, int n) { g906_copy16(g906_iq1s_tab, iq1s_grid_gpu, 4 * N, t, n); }
+    static __device__ __forceinline__ void fill(int t, int n) { for (int i = t; i < N; i += n) g906_iq1s_tab[i] = iq1s_grid_gpu[i]; }
 };
 
 // Q2_K: 84-byte super-block (scales[16]: low nibble scale, high nibble min of 16 weights; qs[64]; d, dmin). Weight
@@ -1022,37 +1001,6 @@ template <> struct kq2<GGML_TYPE_Q6_K> {
     }
 };
 
-// (ruby v1.1) header path of the multi-column kernels (MTP verify), XV bit 0: same values as kq2, cheaper to get.
-// IQ3_S: kq2's header load is a ushort on lane c % 4 == 0 and a dword elsewhere, which compiles to a divergent branch
-// a chunk, and the 3 header dwords come by ds_bpermute, so each chunk waits on two LDS round trips in a row (bpermute,
-// then the grid lookup that needs qh). Here: one dword load a lane at a picked offset (lane 0 reads d plus 2 quant
-// bytes; prep only uses the low half), and the 4 header dwords of a chunk are in its own quad (lanes c % 4 = 0..3),
-// so quad_perm DPP broadcasts replace the shuffles (VALU, no LDS). Types without a variant use kq2 (ok = false).
-template <ggml_type type> struct kq2x : kq2<type> { static constexpr bool ok = false; };
-template <int K> static __device__ __forceinline__ uint32_t g906_qbcast(uint32_t v) {   // lane K of each quad
-#if defined(__gfx906__)
-    return (uint32_t) __builtin_amdgcn_mov_dpp((int) v, K * 0x55, 0xF, 0xF, false);
-#else
-    return __shfl(v, ((int) threadIdx.x & ~3) + K, 64);
-#endif
-}
-template <> struct kq2x<GGML_TYPE_IQ3_S> {
-    static constexpr bool ok = true;
-    typedef kq<GGML_TYPE_IQ3_S> Q;
-    typedef kq2<GGML_TYPE_IQ3_S>::Wr Wr;
-    static __device__ __forceinline__ void load(const uint8_t * blk, int c, Wr & w) {
-        const int k = c & 3;
-        w.hd = ldw<uint32_t>(blk + (k == 0 ? 0 : k == 1 ? 106 : 66 + 4 * (k - 2)));
-        w.q = ldw<uint2>(blk + 2 + 8 * c); w.sg = ldw<uint32_t>(blk + 74 + 4 * c);
-    }
-    static __device__ __forceinline__ void full(const Wr & r, int, int c, Q::W & w) {
-        w.d = g906_qbcast<0>(r.hd); w.sc = g906_qbcast<1>(r.hd);
-        const uint32_t h0 = g906_qbcast<2>(r.hd), h1 = g906_qbcast<3>(r.hd);
-        w.qhw = (c & 4) ? h1 : h0;
-        w.sg = r.sg; w.q = r.q;
-    }
-};
-
 // decode once, dot NC times (ruby, MTP verify / batched decode): a type with dec() (its chunk as 8 int8x4 words, the
 // first 4 against the activation's a half, the last 4 against b) and comb() (the float scaling of the two integer
 // sums) is decoded once a chunk for all NC columns. Integer sums are order-free and comb() is dot()'s float math, so
@@ -1109,50 +1057,6 @@ template <int M, int O> struct rs_red {
     }
 };
 
-// one-pass LDS epilogue (ruby v1.1, scratch/v11/plan.md candidate 2), for the NC >= 2 kernels: rs_red costs ~23
-// instructions a column (v_cndmask selects for keep / send, bpermute address math, adds). Here each wave transposes its
-// R x NV partials through wave-private LDS, 4 outputs a round: lane l writes its value of output o0 + k to slot
-// k 64 + (l % 16) 4 + (l / 16 + 2 (l % 16 >= 8)) % 4 (the rotation keeps the two lanes of a half-wave that share a
-// bank apart), so lane L = 16 q + i reads lanes i, i + 16, i + 32, i + 48 of output o0 + q in one ds_read_b128 and
-// adds them as rounds 32 and 16 of the butterfly, (x[i] + x[i + 32]) + (x[i + 16] + x[i + 48]), then rounds 8, 4, 2,
-// 1 by shuffles inside its 16 lanes. Every add pairs the same lane sets as rs_red and the all-reduce (a + b == b + a
-// exactly, and the rotation by 2 only swaps the operands of the first two adds), so the outputs are bit-identical
-// to rs_red: MTP verify (forward_n) stays bit-equal to decode(). The cross-wave sum after the barrier is unchanged.
-// No block barrier between rounds: one wave's LDS operations run in order; the fences + wave_barrier keep the
-// compiler from moving the LDS accesses across them. 1 KB of LDS a wave.
-// G906_ROW_LDS1: 0 rs_red everywhere (A/B), 1 the NC >= 2 kernels (default), 2 every kernel (NC 1 and GATE too).
-#ifndef G906_ROW_LDS1
-#define G906_ROW_LDS1 1
-#endif
-template <int NC> static constexpr bool row_lds1() { return G906_ROW_LDS1 >= 2 || (G906_ROW_LDS1 == 1 && NC >= 2); }
-static __device__ __forceinline__ void g906_wave_sync() {
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
-    __builtin_amdgcn_wave_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
-}
-// f: the lane's N0 partials (dead lanes hold exact zeros); xs: this wave's 256-float scratch (16-byte aligned);
-// out: the wave's N0 sums (part[wv]), written by lane 16 q of each round
-template <int N0> static __device__ __forceinline__ void lds1_red(const float * f, int lane, float * xs, float * out) {
-    const int i = lane & 15, q = lane >> 4;
-    const int ws = i * 4 + ((q + (i >= 8 ? 2 : 0)) & 3);   // this lane's write slot within an output's 64
-#pragma unroll
-    for (int o0 = 0; o0 < N0; o0 += 4) {
-#pragma unroll
-        for (int k = 0; k < 4; ++k) xs[k * 64 + ws] = o0 + k < N0 ? f[o0 + k] : 0.0f;
-        g906_wave_sync();
-        // lanes (i, i + 16, i + 32, i + 48) of output o0 + q; for i >= 8 the four come rotated by 2 (i + 32, i + 48, i,
-        // i + 16), which only swaps the operands of the two first adds
-        const float4 x = *(const float4 *) (xs + q * 64 + i * 4);
-        float v = (x.x + x.z) + (x.y + x.w);
-        v += __shfl_xor(v, 8, 64);
-        v += __shfl_xor(v, 4, 64);
-        v += __shfl_xor(v, 2, 64);
-        v += __shfl_xor(v, 1, 64);
-        if (i == 0 && o0 + q < N0) out[o0 + q] = v;
-        g906_wave_sync();   // this round's reads before the next round's writes
-    }
-}
-
 // A block of TPB (<= 256, a multiple of 8) threads takes R rows; thread t owns chunks t, t + TPB, ... (CPT of them,
 // clamped and masked past the row's end), loads their activations for all NC columns once, then every row's weights
 // for them (all R rows issued before any math), and the block sums each (row, column) partial. The weights are read
@@ -1166,23 +1070,18 @@ template <int N0> static __device__ __forceinline__ void lds1_red(const float * 
 #else
 #define G906_WPE_ATTR
 #endif
-// XV (ruby v1.1, the multi-column kernels; 0 = the stock kernel): bit 0 = kq2x header path; bit 1 = ask for 3 waves
-// a SIMD (<= 84 VGPRs); bit 2 = the LDS table filled in 16-byte pieces and its barrier before the activation and
-// weight loads, not after them (the loads are then not all live across the barrier, which is what kept the long-row
-// 2-3 column kernels above 84 VGPRs). None of them changes a value or the order of a sum.
-template <ggml_type type, int NC, bool GATE, bool BIAS, int R, int CPT, int MAXT = 256, int XV = 0>
-__global__ void __launch_bounds__(MAXT) G906_WPE_ATTR __attribute__((amdgpu_waves_per_eu((XV & 2) ? 3 : 1))) mmvq1_kernel(const void * vx, const void * vgate, const float * bias, const block_q8_1 * y,
+template <ggml_type type, int NC, bool GATE, bool BIAS, int R, int CPT, int MAXT = 256>
+__global__ void __launch_bounds__(MAXT) G906_WPE_ATTR mmvq1_kernel(const void * vx, const void * vgate, const float * bias, const block_q8_1 * y,
                                                     float * dst, int nch, int nrows, int stride_row_bytes, int stride_col_y,
                                                     int stride_col_dst) {
 #if G906_DEVICE
     using Q = kq<type>;
-    using Q2 = typename std::conditional<(XV & 1) != 0 && kq2x<type>::ok, kq2x<type>, kq2<type>>::type;
+    using Q2 = kq2<type>;
     const int t = threadIdx.x, lane = t & 63, base = lane & ~7;
     constexpr bool RS = row_rs<NC>();
     const int TPB = RS ? ((nch + CPT - 1) / CPT + 7) / 8 * 8 : (int) blockDim.x;   // RS: the chunk stride (block = whole waves)
     const int row0 = blockIdx.x * R;
-    if constexpr (ktab<type>::N > 0 && (XV & 4) == 0) ktab<type>::fill(t, blockDim.x);
-    if constexpr (ktab<type>::N > 0 && (XV & 4) != 0) { ktab<type>::fillv(t, blockDim.x); __syncthreads(); }
+    if constexpr (ktab<type>::N > 0) ktab<type>::fill(t, blockDim.x);
     typename Q::Y Y[CPT][NC];
     int cc[CPT], sbk[CPT];
     bool live[CPT];
@@ -1209,7 +1108,7 @@ __global__ void __launch_bounds__(MAXT) G906_WPE_ATTR __attribute__((amdgpu_wave
             for (int k = 0; k < CPT; ++k) Q2::load(wg + (size_t) sbk[k] * Q::BS, cc[k], WG[r][k]);
         }
     }
-    if constexpr (ktab<type>::N > 0 && (XV & 4) == 0) __syncthreads();
+    if constexpr (ktab<type>::N > 0) __syncthreads();
     float acc[R][NC], accg[GATE ? R : 1];
 #pragma unroll
     for (int r = 0; r < R; ++r) {
@@ -1247,7 +1146,6 @@ __global__ void __launch_bounds__(MAXT) G906_WPE_ATTR __attribute__((amdgpu_wave
     }
     constexpr int NV = NC + (GATE ? 1 : 0);
     __shared__ float part[MAXT / 64][R][NV];
-    __shared__ __align__(16) float lds1x[RS && row_lds1<NC>() ? MAXT / 64 : 1][RS && row_lds1<NC>() ? 256 : 4];
     const int wv = t >> 6, nw = ((int) blockDim.x + 63) >> 6;
     if constexpr (RS) {
         constexpr int N0 = R * NV;
@@ -1262,9 +1160,7 @@ __global__ void __launch_bounds__(MAXT) G906_WPE_ATTR __attribute__((amdgpu_wave
             for (int j = 0; j < NC; ++j) f[r * NV + j] = acc[r][j];
             if constexpr (GATE) f[r * NV + NC] = accg[r];
         }
-        if constexpr (row_lds1<NC>()) {
-            lds1_red<N0>(f, lane, &lds1x[wv][0], &part[wv][0][0]);
-        } else if constexpr (G906_ROW_RS_SPLIT && N1 > 0) {
+        if constexpr (G906_ROW_RS_SPLIT && N1 > 0) {
             float v[P1], u[P2];
 #pragma unroll
             for (int i = 0; i < P1; ++i) v[i] = f[i];
@@ -1600,9 +1496,9 @@ static bool row_launch1(const uint8_t * vx, const uint8_t * vgate, const block_q
                                                                                    (int) row_bytes, (int) ys, (int) os)
     switch (cpt) {
         case 1: G9_L1(1); break;
-        case 2: if constexpr (NC <= 4 && !(R >= 6 && NC > 1)) { G9_L1(2); } break;
-        case 3: if constexpr (NC <= 2 && !(R >= 6 && NC > 1)) { G9_L1(3); } break;
-        default: if constexpr (NC <= 2 && !(R >= 6 && NC > 1)) { G9_L1(4); } break;
+        case 2: if constexpr (NC <= 4 && !(R == 8 && NC > 1)) { G9_L1(2); } break;
+        case 3: if constexpr (NC <= 2 && !(R == 8 && NC > 1)) { G9_L1(3); } break;
+        default: if constexpr (NC <= 2 && !(R == 8 && NC > 1)) { G9_L1(4); } break;
     }
 #undef G9_L1
     return true;
@@ -1621,81 +1517,6 @@ static int row_regs() {
     return r;
 }
 static int row_waves(int regs) { return regs <= 0 ? 10 : std::min(10, 256 / ((regs + 3) / 4 * 4)); }
-
-// (ruby v1.1) VGPRs and scratch bytes of one kernel instance (hipFuncGetAttributes, once); scratch -1 = unknown
-struct RowRes { int regs, scratch; };
-template <ggml_type T, int NC, int R, int C, int XV>
-static RowRes row_res() {
-    static const RowRes r = [] {
-        hipFuncAttributes a{};
-        if (hipFuncGetAttributes(&a, (const void *) fk::mmvq1_kernel<T, NC, false, false, R, C, 256, XV>) != hipSuccess) return RowRes{0, -1};
-        return RowRes{a.numRegs, (int) a.localSizeBytes};
-    }();
-    return r;
-}
-static bool row_env_off(const char * name) { const char * e = getenv(name); return e && !strcmp(e, "0"); }
-
-// (ruby v1.1) 2-3 column ROW matvecs at 3 chunks a thread (K 16385..24576: the Qwen ffn_down, K 17408). The block is
-// 3 waves, so 2 waves a SIMD (85-128 VGPRs) fit 2 blocks a CU (6 waves) and 3 waves a SIMD 4 blocks (12): the stock
-// 2-column kernels sit at 101-127 VGPRs (6 waves) where the 1-column kernel runs 12, and IQ3_S, whose chunk waits on a
-// ds_bpermute and then an LDS grid lookup, paid most (kernel trace, Qwen UD --mtp 1: 153.7 us a call vs 98 for one
-// column, 1.57x; IQ3_XXS 1.31x). Candidates (rows, XV) are scored by the waves a CU they leave resident (blocks x
-// waves a block, counted up to 12, with scratch: not a candidate), ties to more rows; the stock rows (2 / 4) are
-// among them. IQ3_S always takes the kq2x header (XV bit 0). Instances compiled for the types that reach K > 16384 in
-// a ROW layout. G9_ROW_C3X=0: the stock 2-column kernels (the 2 / 4 auto rule); G9_ROW_C3N3=0: 3 columns run as 2 + 1.
-// G9_ROW_C3PICK=R:XV forces one candidate (A/B); G9_ROW_RNC_LOG prints the scores.
-template <ggml_type T> struct RowC3 { static constexpr bool ok = RowOk<T>::ok && T != GGML_TYPE_Q1_0 && T != GGML_TYPE_Q2_0 && T != GGML_TYPE_IQ4_NL; };
-template <ggml_type T, int NC, int R, int XV>
-static bool row_c3_run(const uint8_t * vx, const block_q8_1 * y, float * dst, int K, int N, size_t rb, int64_t ys, int64_t os,
-                       hipStream_t s) {
-    const int nch = K / 256 * 8, tpb = ((nch + 2) / 3 + 7) / 8 * 8;
-    fk::mmvq1_kernel<T, NC, false, false, R, 3, 256, XV><<<dim3((N + R - 1) / R), dim3(fk::row_rs<NC>() ? (tpb + 63) / 64 * 64 : tpb), 0, s>>>(
-        vx, nullptr, nullptr, y, dst, nch, N, (int) rb, (int) ys, (int) os);
-    return true;
-}
-template <ggml_type T, int NC, int R, int XV>
-static int row_c3_score(int wpb) {
-    const RowRes r = row_res<T, NC, R, 3, XV>();
-    if (r.scratch != 0 || r.regs <= 0) return -1;
-    return std::min(12, 4 * row_waves(r.regs) / wpb * wpb);
-}
-// returns false when no candidate is worth it (3 columns: under 2 blocks a CU), so the caller keeps its old path
-template <ggml_type T, int NC>
-static bool row_c3(const uint8_t * vx, const block_q8_1 * y, float * dst, int K, int N, size_t rb, int64_t ys, int64_t os,
-                   hipStream_t s) {
-    if constexpr (!RowC3<T>::ok || (NC != 2 && NC != 3)) { return false; }
-    else {
-        constexpr int H = fk::kq2x<T>::ok ? 1 : 0;                  // header path where a type has one
-        constexpr int E = fk::ktab<T>::N > 0 ? H | 6 : 2;            // 3 waves a SIMD (+ early table barrier with a table)
-        constexpr int RA = NC == 2 ? 4 : 2, RB = NC == 2 ? 2 : 1;    // the plain candidates: 4 / 2 rows (2 columns), 2 / 1 (3)
-        const int nch = K / 256 * 8, wpb = (((nch + 2) / 3 + 7) / 8 * 8 + 63) / 64;
-        static int pick[5] = {-2, -2, -2, -2, -2};                   // by waves a block: index into the candidates, -1 none
-        const int pi = std::min(wpb, 4);
-        if (pick[pi] == -2) {
-            int sc[4] = {row_c3_score<T, NC, RA, H>(wpb), row_c3_score<T, NC, RB, H>(wpb),
-                         row_c3_score<T, NC, 2, E>(wpb), row_c3_score<T, NC, 1, E>(wpb)};
-            const int rr[4] = {RA, RB, 2, 1}, xx[4] = {H, H, E, E};
-            int b = -1;
-            for (int i = 0; i < 4; ++i) if (sc[i] >= 0 && (b < 0 || sc[i] > sc[b] || (sc[i] == sc[b] && rr[i] > rr[b]))) b = i;
-            if (NC == 3 && b >= 0 && sc[b] < 2 * wpb) b = -1;          // 3 columns: at least 2 blocks a CU, else 2 + 1
-            if (const char * e = getenv("G9_ROW_C3PICK")) {             // R:XV
-                int fr = 0, fx = 0;
-                if (sscanf(e, "%d:%d", &fr, &fx) == 2) { b = -1; for (int i = 0; i < 4; ++i) if (rr[i] == fr && xx[i] == fx) b = i; }
-            }
-            pick[pi] = b;
-            if (getenv("G9_ROW_RNC_LOG"))
-                fprintf(stderr, "row c3: type %d nc %d K %d waves/block %d scores R%d:X%d %d, R%d:X%d %d, R2:X%d %d, R1:X%d %d -> %s%d:X%d\n",
-                        (int) T, NC, K, wpb, RA, H, sc[0], RB, H, sc[1], E, sc[2], E, sc[3], b < 0 ? "none " : "R", b < 0 ? 0 : rr[b], b < 0 ? 0 : xx[b]);
-        }
-        switch (pick[pi]) {
-            case 0: return row_c3_run<T, NC, RA, H>(vx, y, dst, K, N, rb, ys, os, s);
-            case 1: return row_c3_run<T, NC, RB, H>(vx, y, dst, K, N, rb, ys, os, s);
-            case 2: return row_c3_run<T, NC, 2, E>(vx, y, dst, K, N, rb, ys, os, s);
-            case 3: return row_c3_run<T, NC, 1, E>(vx, y, dst, K, N, rb, ys, os, s);
-            default: return false;
-        }
-    }
-}
 
 // 4 rows a block unless that drops the kernel to 1 wave a SIMD where 2 rows keep 2+ (measured: IQ3_S / Q4_K at
 // K 17408, Q6_K at K 10240 run 1.3-1.5x slower at 4 rows; types that stay at 2+ waves, or drop to 1 either way, are faster at 4)
@@ -1723,32 +1544,6 @@ static bool row_launch(const uint8_t * vx, const block_q8_1 * y, float * dst, in
     else {
         if (NC > 1) {   // fork: 2 rows for 2..4 columns; ruby: auto 2 / 4, G9_ROW_RNC=2/4 forces (ruby: 8 measured slower: the LDS grid fill shared by more rows)
             static const int rnc_env = getenv("G9_ROW_RNC") ? atoi(getenv("G9_ROW_RNC")) : 0;
-            const int cpt = (K / 256 * 8 + 255) / 256;
-            if constexpr (NC == 2 || NC == 3) {   // (ruby v1.1) 3 chunks a thread: row_c3 (G9_ROW_C3X=0: off)
-                static const bool c3x_off = row_env_off("G9_ROW_C3X") || getenv("G9_ROW_PERSIST") != nullptr;
-                if (cpt == 3 && !c3x_off && !rnc_env && !g_rnc_default && row_c3<T, NC>(vx, y, dst, K, N, rb, ys, os, s)) return true;
-            }
-            if constexpr (NC == 3) {
-                if (cpt == 3)   // 3 chunks a thread and no 3-column candidate (or C3X off): 2 + 1, as before v1.1
-                    return row_launch<T, 2>(vx, y, dst, K, N, rb, ys, os, s) && row_launch<T, 1>(vx, y + 2 * ys, dst + 2 * os, K, N, rb, ys, os, s);
-                // (ruby v1.1) 3 columns (MTP d2 verify) at one chunk a thread: 8 rows a block, else 6, when that keeps 3
-                // waves a SIMD with no scratch and N >= 4096; else the 2 / 4 auto rule. The rule the 2-column R8 list
-                // follows in VGPRs: its measured winners (R4X / R4S / IQ4_XS / IQ2_XXS / Q2_K: 72-84 VGPRs at 8 rows)
-                // keep 3 waves, its losers (Q3_K / Q4_K / Q6_K: 93-112) drop to 2. At 3 columns (this build) 8 rows keep 3
-                // waves for R4X / R4S (80 VGPRs), IQ2_XXS (71), IQ3_XXS (74), IQ3_S (81); IQ4_XS takes 6 (74; 131 at 8);
-                // the K-quants stay on the auto rule (99-149 at 8 rows, 101-125 at 6).
-                // G9_ROW_R8N3=0: off; G9_ROW_RNC=8 / 6 force 8 / 6 rows (3 columns, one chunk a thread).
-                static const bool r8n3_off = row_env_off("G9_ROW_R8N3");
-                if (cpt == 1 && !g_rnc_default && (rnc_env == 8 || rnc_env == 6 || (!rnc_env && !r8n3_off && N >= 4096))) {
-                    auto ok3 = [](RowRes r) { return r.scratch == 0 && r.regs > 0 && row_waves(r.regs) >= 3; };
-                    static const int r86 = ok3(row_res<T, 3, 8, 1, 0>()) ? 8 : ok3(row_res<T, 3, 6, 1, 0>()) ? 6 : 0;
-                    const int r = rnc_env == 8 || rnc_env == 6 ? rnc_env : r86;
-                    if (getenv("G9_ROW_RNC_LOG")) { static bool once = false; if (!once) { once = true;
-                        fprintf(stderr, "row r8n3: type %d K %d regs R8 %d R6 %d -> %d\n", (int) T, K, row_res<T, 3, 8, 1, 0>().regs, row_res<T, 3, 6, 1, 0>().regs, r); } }
-                    if (r == 8) return row_launch1<T, NC, false, 8>(vx, nullptr, y, dst, K, N, rb, ys, os, s);
-                    if (r == 6) return row_launch1<T, NC, false, 6>(vx, nullptr, y, dst, K, N, rb, ys, os, s);
-                }
-            }
             if constexpr (NC == 2) {   // (ruby) 8 rows a block at cpt 1 (one chunk a thread), as the 1-column table: --mtp 1
                 // trace, Qwen UD: R4X / R4S / IQ4_XS / IQ2_XXS / Q2_K 7-22 % faster a call at N 5120-17408, slower at N 1024;
                 // Q3_K / Q4_K / Q5_K slower, Q6_K even (those stay auto). G9_ROW_RNC=8: every type; G9_ROW_R8=0: off
@@ -1758,7 +1553,7 @@ static bool row_launch(const uint8_t * vx, const block_q8_1 * y, float * dst, in
                     (rnc_env == 8 || (!rnc_env && !g_rnc_default && !r8_off && r8t && N >= 4096)))
                     return row_launch1<T, NC, false, 8>(vx, nullptr, y, dst, K, N, rb, ys, os, s);
             }
-            const int rnc = rnc_env && rnc_env != 8 && rnc_env != 6 ? rnc_env : g_rnc_default ? g_rnc_default : row_rnc_auto<T, NC>(K);
+            const int rnc = rnc_env && rnc_env != 8 ? rnc_env : g_rnc_default ? g_rnc_default : row_rnc_auto<T, NC>(K);
             if (rnc == 4) return row_launch1<T, NC, false, 4>(vx, nullptr, y, dst, K, N, rb, ys, os, s);
             return row_launch1<T, NC, false, 2>(vx, nullptr, y, dst, K, N, rb, ys, os, s);
         }
