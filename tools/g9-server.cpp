@@ -164,6 +164,7 @@ public:
     Engine(const std::string & path, int n_ctx, int mtp_d, const std::string & mtp_file, bool kv_q8, int n_slots, int bmax)
         : mtp_d_(mtp_d), n_ctx_(n_ctx), bmax_(std::max(1, std::min(bmax, (int) Qwen35::BMAX))) {
         tx = std::make_unique<Text>(path);
+        G9_CK(hipSetDevice(0));   // the llama backend init leaves another card current when several are visible
         f_.open(path);
         mc_ = load_config(f_);
         if (mc_.arch != Arch::QWEN35) throw std::runtime_error("g9-server: only qwen35 so far");
@@ -179,7 +180,8 @@ public:
         }
         m_->use_slot(0);
         warmup();
-        th_ = std::thread([this] { loop(); });
+        G9_CK(hipGetDevice(&dev_));   // the model's card (a layer split: the home card)
+        th_ = std::thread([this] { G9_CK(hipSetDevice(dev_)); loop(); });   // HIP's current card is per thread
     }
     // G9_WARMUP (default 1): at load, a dummy prefill on slot 0 down both of start()'s paths (GEMM prefill of a long
     // prompt, forward_n chunks + the MTP pairs of a short one), then reset. The first prefill in a process pays one-time
@@ -636,6 +638,7 @@ private:
     std::deque<std::shared_ptr<Job>> q_;
     bool stop_ = false;
     std::thread th_;
+    int dev_ = 0;
 };
 
 // Inkling 2 Mini: one sequence, requests in turn (the HTTP thread runs its request under the lock)
@@ -643,6 +646,7 @@ class InkEngine : public GenEngine {
 public:
     InkEngine(const std::string & path, int n_ctx, bool kv_q8) : n_ctx_(n_ctx) {
         tx = std::make_unique<Text>(path);
+        G9_CK(hipSetDevice(0));   // the llama backend init leaves another card current; requests run on HTTP threads (card 0)
         f_.open(path);
         mc_ = load_config(f_);
         InkOptions o; o.n_ctx = n_ctx; o.kv_q8 = kv_q8;

@@ -450,7 +450,7 @@ void Qwen35::qsa_init(const QwenOptions & o, size_t NB) {
     kst_.alloc(16 * 4);
     kmiss_.alloc((size_t) 2 * QG * qsa_kb_ * 4);
     G9_CK(hipHostMalloc((void **) &kflag_, 16 * 4, hipHostMallocDefault));
-    kvh_reset();
+    if (!split_) kvh_reset();   // layer split: reset() does it once both cards' streams and scratch exist
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     fprintf(stderr, "qwen4: host KV: %.1f GB pinned host RAM (%d ctx), VRAM ring %d rows + %d cached blocks a layer (%.2f s)\n",
             host / 1e9, o.n_ctx, qsa_W_, qsa_S_, s);
