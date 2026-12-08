@@ -46,6 +46,8 @@ RUN cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
     && cp build/bin/g9-server build/bin/g9-gen build/bin/g9-info /usr/local/bin/ \
     && rm -rf build
 
+# per-model kernel tables, looked up at <exe dir>/../tune
+COPY tune /usr/local/tune
 COPY docker/entrypoint.sh /usr/local/bin/ruby-entrypoint
 RUN chmod +x /usr/local/bin/ruby-entrypoint
 

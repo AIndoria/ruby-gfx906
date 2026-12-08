@@ -2006,6 +2006,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) 
         if (!tp.empty()) {
             const int n = tune_load(tp);
             if (n >= 0) fprintf(stderr, "g9: tune %s: %d entries\n", tp.c_str(), n);
+            else fprintf(stderr, "g9: no tune table loaded (built-in kernel choices)\n");
         }
     }
     w_.load(f,

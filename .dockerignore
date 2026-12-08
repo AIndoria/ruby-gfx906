@@ -5,4 +5,5 @@
 !third_party
 !src
 !tools
+!tune
 !docker/entrypoint.sh
