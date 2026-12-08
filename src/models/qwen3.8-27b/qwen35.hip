@@ -3452,16 +3452,23 @@ const float * Qwen35::mtp(const float * h, const int32_t * toks, int n, int pos0
     if (!want_logits || ts_rank_) return nullptr;
     if (prof_lm) G9_CK(hipEventRecord(prof_lm, st_));
     const bool tied = f_.find("output.weight") == nullptr;
-    const DevMat & Wo = M(tied ? "token_embd.weight" : "output.weight");
-    mtp_nlog_ = (int) Wo.L.N;
-    if (mtp_vocab > 0 && Wo.quant() && Wo.L.n_mat == 1) {   // reduced draft vocab: the first rows of the same matrix
-        DevMat Wr = Wo;
-        if (Wr.L.row) Wr.L.N = std::min<int64_t>(mtp_vocab, Wo.L.N);
+    return draft_head(M(tied ? "token_embd.weight" : "output.weight"), hl);
+}
+
+// the draft lm_head on one row x (any model's MTP): mtp_vocab > 0 scores only the first rows of the same matrix
+// (ids 0 .. mtp_vocab - 1, BPE merge order: the frequent tokens) - quantized (ROW: exact count, v4: whole 64-row
+// groups) or float (v4). mtp_nlog() = the logits written, for the draft top-k.
+const float * Qwen35::draft_head(const DevMat & Wo, const float * x) {
+    const int64_t E = Wo.L.K;
+    DevMat Wr = Wo;
+    if (mtp_vocab > 0 && Wo.L.n_mat == 1 && mtp_vocab < Wo.L.N) {
+        if (Wr.L.row) Wr.L.N = mtp_vocab;
         else { Wr.L.N = std::min<int64_t>((mtp_vocab + 63) / 64 * 64, Wo.L.N); Wr.L.n_rg = (Wr.L.N + 63) / 64; }
-        if (q8_src_ != hl) { quantize_q8_1(hl, q8_.p, E, 1, st_); q8_src_ = hl; }
-        mvq(Wr, mtplog_.as<float>());
-        mtp_nlog_ = (int) Wr.L.N;
-    } else mv(tied ? "token_embd.weight" : "output.weight", hl, E, mtplog_.as<float>(), 1);
+    }
+    mtp_nlog_ = (int) Wr.L.N;
+    if (!Wr.quant()) { mv_f32(Wr, 0, x, E, mtplog_.as<float>(), Wr.L.N, 1, st_); return mtplog_.as<float>(); }
+    if (q8_src_ != x) { quantize_q8_1(x, q8_.p, E, 1, st_); q8_src_ = x; }
+    mvq(Wr, mtplog_.as<float>());
     return mtplog_.as<float>();
 }
 
