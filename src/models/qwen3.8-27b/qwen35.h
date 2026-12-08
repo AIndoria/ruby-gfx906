@@ -27,6 +27,8 @@ struct QwenOptions {
 };
 
 class Gemm;
+struct TsGroup;
+struct TsComm;
 
 class Qwen35 {
 public:
@@ -40,7 +42,7 @@ public:
     // RoPE position of KV row i is i + pos_off() for text. An image of n embedding rows on an nx x ny grid advances
     // the position by max(nx, ny), not n (llama.cpp mtmd M-RoPE), so pos_off() <= 0 after images. Per slot.
     int pos_off() const { return pos_off_; }
-    void set_pos_off(int o) { pos_off_ = o; }
+    void set_pos_off(int o);
 
     void reset();                                   // empty sequence: zero GDN/conv state, KV length 0 (the current slot)
     // slots (QwenOptions::n_slots): every call below works on the current slot's sequence. Switching is O(1) (the
@@ -62,6 +64,8 @@ public:
     hipStream_t stream() const { return st_; }
     // two-card layer split (G9_SPLIT=far,home:K): layers [0, K) on card far, the rest and the head on card home; 0: one card
     int split() const { return split_; }
+    // two-card tensor split (G9_TSPLIT=a,b; tsplit.inc): this object is card a's half and drives card b's. 0 / 1 rank
+    bool tsplit() const { return ts_ != nullptr; }
 
     // ---- multi-token forward (MTP verify, chunked prefill) and the MTP head (ruby)
     static constexpr int NMAX = 5;                  // tokens a forward_n (draft depth <= 4)
@@ -77,7 +81,7 @@ public:
     std::vector<StateRegion> state_regions();       // recurrent state + the pending MTP h (CheckpointStore)
     void prepare_checkpoint();
     void restore_checkpoint_prefix(const int32_t * tokens, int n);
-    void set_n_past(int n) { n_past_ = n; last_n_ = 0; if (kvh_) kvh_rewind(n); }   // host KV: rows past n come from the ring again
+    void set_n_past(int n);   // host KV: rows past n come from the ring again
     void bench_depth(int n);                        // bench only: n zero KV rows before the prompt (attention cost of depth n)   // after restoring a checkpoint taken at n tokens
     // the MTP head on n (1..NMAX) pairs (h rows on the device, n_embd apart; tokens) at MTP positions pos0 ..
     // pos0 + n - 1 (its own KV cache). Leaves the last pair's shared-head-normed hidden in mtp_h(); returns the
@@ -105,6 +109,18 @@ public:
     const float * prefill_embd(const float * embd, int nx, int ny, bool mtp_pairs);
 
 private:
+    // ---- tensor split. ts_ (rank 0 only) holds the other rank; comm_ is set on both
+    struct TsRankArg { TsComm * comm; int rank, dev; };
+    Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o, const TsRankArg * peer_of);
+    std::unique_ptr<TsGroup> ts_;
+    TsComm * comm_ = nullptr;
+    int ts_rank_ = 0, ts_dev_ = 0;
+    bool ts_fan() const;                   // a public call to run on both ranks
+    template <class F> auto ts_run(F f);   // f(rank 1) on the worker thread, f(*this) here
+    void ts_sum(float * x, size_t n);      // the two ranks' partial block outputs, added (no-op without tensor split)
+    const float * ts_h(const float * h, size_t n);   // the MTP head's input: rank 0's rows, on both ranks
+    DevBuf ts_hin_;
+
     void layer_gdn(int il);
     void layer_gdn_n(int il, int nt);              // forward_n: no state write, saves k / v / gates for commit
     void layer_gdn_pf(int il, int nt);             // prefill: the chunk's tokens, state committed

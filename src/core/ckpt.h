@@ -13,7 +13,9 @@
 
 namespace g9 {
 
-struct StateRegion { void * dev; size_t bytes; };
+// s: the region lives on another card and is copied on that card's stream s (tensor split). A store with such a region
+// keeps every checkpoint in host RAM (a VRAM copy across cards would be a peer copy).
+struct StateRegion { void * dev; size_t bytes; hipStream_t s = nullptr; };
 
 class CheckpointStore {
 public:
@@ -33,6 +35,7 @@ private:
     struct Item { std::vector<int32_t> prefix; void * vram = nullptr; void * host = nullptr; };
     void copy_out(void * dst, hipMemcpyKind k, hipStream_t s);
     void copy_in(const void * src, hipMemcpyKind k, hipStream_t s);
+    void sync_all(hipStream_t s);
     std::vector<StateRegion> regions_;
     size_t per_ = 0;
     int n_vram_;

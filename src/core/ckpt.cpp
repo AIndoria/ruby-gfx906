@@ -5,7 +5,7 @@ namespace g9 {
 
 CheckpointStore::CheckpointStore(std::vector<StateRegion> regions, int n_vram, size_t host_budget)
     : regions_(std::move(regions)), n_vram_(n_vram), host_budget_(host_budget) {
-    for (auto & r : regions_) per_ += r.bytes;
+    for (auto & r : regions_) { per_ += r.bytes; if (r.s) n_vram_ = 0; }
     for (int i = 0; i < n_vram_; ++i) {
         void * p = nullptr;
         G9_CK(hipMalloc(&p, per_));
@@ -28,12 +28,17 @@ void CheckpointStore::clear() {
 
 void CheckpointStore::copy_out(void * dst, hipMemcpyKind k, hipStream_t s) {
     uint8_t * d = (uint8_t *) dst;
-    for (auto & r : regions_) { G9_CK(hipMemcpyAsync(d, r.dev, r.bytes, k, s)); d += r.bytes; }
+    for (auto & r : regions_) { G9_CK(hipMemcpyAsync(d, r.dev, r.bytes, k, r.s ? r.s : s)); d += r.bytes; }
 }
 
 void CheckpointStore::copy_in(const void * src, hipMemcpyKind k, hipStream_t s) {
     const uint8_t * p = (const uint8_t *) src;
-    for (auto & r : regions_) { G9_CK(hipMemcpyAsync(r.dev, p, r.bytes, k, s)); p += r.bytes; }
+    for (auto & r : regions_) { G9_CK(hipMemcpyAsync(r.dev, p, r.bytes, k, r.s ? r.s : s)); p += r.bytes; }
+}
+
+void CheckpointStore::sync_all(hipStream_t s) {
+    G9_CK(hipStreamSynchronize(s));
+    for (auto & r : regions_) if (r.s) G9_CK(hipStreamSynchronize(r.s));
 }
 
 void CheckpointStore::save(const std::vector<int32_t> & prefix, hipStream_t s) {
@@ -68,7 +73,7 @@ void CheckpointStore::save(const std::vector<int32_t> & prefix, hipStream_t s) {
         G9_CK(hipHostMalloc(&item.host, per_));
         host_used_ += per_;
         copy_out(item.host, hipMemcpyDeviceToHost, s);
-        G9_CK(hipStreamSynchronize(s));
+        sync_all(s);
     } else {
         return;   // no room anywhere
     }
@@ -84,7 +89,7 @@ size_t CheckpointStore::restore_longest(const std::vector<int32_t> & tokens, hip
     }
     if (best == items_.end()) return 0;
     if (best->vram) copy_in(best->vram, hipMemcpyDeviceToDevice, s);
-    else { copy_in(best->host, hipMemcpyHostToDevice, s); G9_CK(hipStreamSynchronize(s)); }
+    else { copy_in(best->host, hipMemcpyHostToDevice, s); sync_all(s); }
     const size_t n = best->prefix.size();
     items_.splice(items_.begin(), items_, best);
     return n;

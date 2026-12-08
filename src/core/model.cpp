@@ -9,14 +9,26 @@ namespace g9 {
 static size_t align256(size_t n) { return (n + 255) & ~(size_t) 255; }
 
 void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo &)> & is_mat,
-                   const std::function<bool(const TensorInfo &)> & skip, bool verbose) {
+                   const std::function<bool(const TensorInfo &)> & skip, bool verbose,
+                   const std::function<TensorSlice(const TensorInfo &)> & slice, int part) {
     auto t0 = std::chrono::steady_clock::now();
-    struct Item { const TensorInfo * t; bool mat; V4Layout L; size_t off, bytes; bool deq = false; };
+    struct Item { const TensorInfo * t; bool mat; V4Layout L; size_t off, bytes; bool deq = false; TensorSlice cut; TensorInfo sh; };
     std::vector<Item> items;
     size_t total = 0, stage = 0;
     for (auto & t : f.tensors()) {
         if (skip(t)) continue;
         Item it{&t, is_mat(t), {}, 0, 0};
+        it.sh = t;
+        if (slice) it.cut = slice(t);
+        if (it.cut.dim >= 0) {
+            const int d = it.cut.dim;
+            const int64_t C = it.cut.chunk, blk = ggml_blck_size(t.type);
+            if (d > 1 || C < 2 || C % 2 || t.ne[d] % C || (d == 0 && (C / 2) % blk))
+                throw std::runtime_error("weights: cannot halve " + t.name);
+            it.sh.ne[d] = t.ne[d] / 2;
+        }
+        {
+        const TensorInfo & t = it.sh;
         if (it.mat) {
             it.L = pick_layout(t.type, t.ne[0], t.ne[1], t.ne[2] * t.ne[3]);
             // GDN alpha / beta: raw bf16 / fp32 rows for the fused k_gdn_head (qwen35.hip; gdn_ab_raw in repack.h)
@@ -25,6 +37,7 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
             it.bytes = it.L.bytes;
         } else {
             it.bytes = (size_t) t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3] * 4;
+        }
         }
         it.off = total;
         total += align256(it.bytes) + 256;   // slack: kernels may read a full superblock past a partial one
@@ -35,18 +48,40 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
     void * host = nullptr;
     G9_CK(hipHostMalloc(&host, stage));
     uint8_t * h = (uint8_t *) host;
+    std::vector<uint8_t> cutbuf;
     for (auto & it : items) {
-        const TensorInfo & t = *it.t;
+        const TensorInfo & t = it.sh;
+        const uint8_t * src = f.data(*it.t);
+        if (it.cut.dim >= 0) {   // the kept half, in the file's own type
+            const TensorInfo & full = *it.t;
+            const size_t rb = ggml_row_size(full.type, full.ne[0]), orb = ggml_row_size(t.type, t.ne[0]);
+            const int64_t nmat = full.ne[2] * full.ne[3], half = it.cut.chunk / 2;
+            cutbuf.resize(orb * (size_t) (t.ne[1] * nmat));
+            uint8_t * o = cutbuf.data();
+            for (int64_t m = 0; m < nmat; ++m) {
+                const uint8_t * mp = src + (size_t) (m * full.ne[1]) * rb;
+                if (it.cut.dim == 1) {
+                    for (int64_t c0 = 0; c0 < full.ne[1]; c0 += it.cut.chunk, o += (size_t) half * rb)
+                        memcpy(o, mp + (size_t) (c0 + part * half) * rb, (size_t) half * rb);
+                } else {
+                    const size_t hb = ggml_row_size(full.type, half);
+                    for (int64_t r = 0; r < full.ne[1]; ++r)
+                        for (int64_t c0 = 0; c0 < full.ne[0]; c0 += it.cut.chunk, o += hb)
+                            memcpy(o, mp + (size_t) r * rb + ggml_row_size(full.type, c0 + part * half), hb);
+                }
+            }
+            src = cutbuf.data();
+        }
         if (it.mat) {
-            if (it.deq) ggml_get_type_traits(t.type)->to_float(f.data(t), (float *) h, t.ne[0] * t.ne[1]);
-            else v4_pack(it.L, f.data(t), h);
+            if (it.deq) ggml_get_type_traits(t.type)->to_float(src, (float *) h, t.ne[0] * t.ne[1]);
+            else v4_pack(it.L, src, h);
         } else {
             const int64_t n = t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3];
-            if (t.type == GGML_TYPE_F32) memcpy(h, f.data(t), n * 4);
+            if (t.type == GGML_TYPE_F32) memcpy(h, src, n * 4);
             else {
                 const auto * tr = ggml_get_type_traits(t.type);
                 if (!tr->to_float) throw std::runtime_error("weights: cannot convert " + t.name);
-                tr->to_float(f.data(t), (float *) h, n);
+                tr->to_float(src, (float *) h, n);
             }
         }
         uint8_t * d = arena_.as<uint8_t>() + it.off;
