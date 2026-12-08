@@ -494,7 +494,7 @@ const DevMat * Qwen35::q4_qkvz_mat(int il) {
     static const bool on = !getenv("G9_QKVZ") || atoi(getenv("G9_QKVZ")) != 0;
     const QwenConfig & c = c_;
     if (!on || !c.qwen4 || !fuse_) return nullptr;   // the unfused GDN path reads z_
-    const DevMat * Wm = w_.find_mat(L(il, "attn_qkv_gate.weight"));
+    const DevMat * Wm = (split_ && il < split_ ? wf_ : w_).find_mat(L(il, "attn_qkv_gate.weight"));   // layer split: the far card's layers in wf_
     const int64_t C = c.conv_dim();
     if (!Wm || !Wm->quant() || Wm->L.row || Wm->L.n_mat != 1 || Wm->L.K != c.n_embd || Wm->L.N != C + c.ssm_inner || C % 64 ||
         qkv_.n < (size_t) Wm->L.N * 4 || mv_splits(*Wm) != 1) return nullptr;
