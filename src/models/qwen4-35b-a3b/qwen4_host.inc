@@ -214,7 +214,10 @@ void Qwen35::ple_commit(const int32_t * toks, int a) {
     const QwenConfig & c = c_;
     const int HW = c.hcw(), HN = (c.ple_conv - 1) * c.ple_ngram;
     float * h = pconv_.as<float>();
+    const bool home = split_ && !far_;   // the PLE layer's buffers are on the far card
+    go_far();
     k_ple_hist<<<(HW + 255) / 256, 256, 0, st_>>>(h + (size_t) pcp_ * HN * HW, pn_.as<float>(), a, HW, HN, h + (size_t) (pcp_ ^ 1) * HN * HW);
+    if (home) go_home();
     pcp_ ^= 1;
     for (int i = 0; i < a; ++i) {
         ptok_.erase(ptok_.begin());
@@ -249,6 +252,12 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode) {
     const float * pend = nullptr;
     for (int il = 0; il < c.n_layer; ++il) {
         if (il == c.ple_layer) { if (pend) hc_post(nt); pend = nullptr; ple_apply(nt); }
+        if (split_ && il == split_) {   // the combine first (as for PLE), then the hc residual crosses
+            if (pend) hc_post(nt);
+            pend = nullptr;
+            hop(hres_, (size_t) nt * HW * 4);
+            if (mode == 2 && gemm_) gemm_->begin();
+        }
         hc_pre(L(il, "hc_attn_"), hres_.as<float>(), nt, true, pend);
         if (c.is_recr[il]) {
             if (mode == 0) layer_gdn(il); else if (mode == 1) layer_gdn_n(il, nt); else layer_gdn_pf(il, nt);
@@ -269,6 +278,7 @@ const float * Qwen35::q4_decode(int token, const float * embd, const int * pos4i
     const int E = c.n_embd;
     if (n_past_ + 1 > o_.n_ctx) throw std::runtime_error("qwen4: context full");
     if (token >= 0) { embed_row(f_, *emb_, token, hrow_.data()); embd = hrow_.data(); }
+    go_far();
     q4_embed(embd, 1);
     int pos4[4] = {n_past_ + pos_off_, n_past_ + pos_off_, n_past_ + pos_off_, n_past_ + pos_off_};
     if (pos4in) for (int i = 0; i < 4; ++i) pos4[i] = pos4in[i];
@@ -288,6 +298,7 @@ void Qwen35::q4_forward_n(const int32_t * toks, int n) {
     if (n < 1 || n > NMAX) throw std::runtime_error("qwen4: forward_n 1..NMAX tokens");
     if (n_past_ + n > o_.n_ctx) throw std::runtime_error("qwen4: context full");
     for (int i = 0; i < n; ++i) embed_row(f_, *emb_, toks[i], hrow_.data() + (size_t) i * E);
+    go_far();
     q4_embed(hrow_.data(), n);
     fwd_toks_.assign(toks, toks + n);
     if (c.ple_layer >= 0) ple_prep(toks, n);
@@ -330,6 +341,7 @@ const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, fl
     const int nch = (n + pm_ - 1) / pm_;
     for (int s = 0, ci = 0; s < n; s += P, ++ci) {
         P = (n - s + nch - ci - 1) / (nch - ci);
+        go_far();
         gemm_->begin();
         for (int i = 0; i < P; ++i) embed_row(f_, *emb_, toks[s + i], hrow_.data() + (size_t) i * E);
         q4_embed(hrow_.data(), P);

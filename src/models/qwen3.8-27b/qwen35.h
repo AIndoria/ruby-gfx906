@@ -60,6 +60,8 @@ public:
     // the K (1..64) largest logits, ids and values, largest first (equal values: lower id first), synchronous
     void topk_to_host(int K, int32_t * ids, float * vals);
     hipStream_t stream() const { return st_; }
+    // two-card layer split (G9_SPLIT=far,home:K): layers [0, K) on card far, the rest and the head on card home; 0: one card
+    int split() const { return split_; }
 
     // ---- multi-token forward (MTP verify, chunked prefill) and the MTP head (ruby)
     static constexpr int NMAX = 5;                  // tokens a forward_n (draft depth <= 4)
@@ -184,7 +186,31 @@ private:
     };
     std::vector<SlotState> park_;          // n_slots entries; park_[slot_] is empty while slot_ is current
     int slot_ = 0;
-    void build_commit_table(const std::vector<DevBuf> & ssm, const std::vector<DevBuf> & conv, DevBuf & cl);
+    int build_commit_table(const std::vector<DevBuf> & ssm, const std::vector<DevBuf> & conv, DevBuf & cl, int lo = 0, int hi = 1 << 30);
+    int nr_home_ = 0;                      // recurrent layers in cl_ (all of them on one card)
+
+    // ---- two-card layer split. One object drives both cards: every scratch buffer in reg_ has a copy on each card and
+    // swap_side() exchanges them (with the stream and the GEMM) at the split layer; weights and per-layer state live on the
+    // card that runs the layer. The head card (home) is the current one between calls, so stream() and every device
+    // pointer the callers read are home's. The residual crosses through pinned host memory (no peer copies).
+    int split_ = 0, dev_far_ = -1, dev_home_ = -1;
+    bool far_ = false;                     // the far card's buffers are swapped in
+    Weights wf_;                           // the far card's layers
+    std::vector<DevBuf *> reg_;
+    std::vector<DevBuf> alt_;              // the other card's copies of reg_
+    hipStream_t alt_st_ = nullptr;
+    std::unique_ptr<Gemm> alt_gemm_;
+    DevBuf alt_cl_;                        // the far card's commit table
+    int nr_far_ = 0;
+    float * xfer_ = nullptr;               // pinned: the residual rows of a hop
+    hipEvent_t ev_far_ = nullptr, ev_home_ = nullptr;
+    int owner(int il) const { return split_ && il < split_ ? dev_far_ : dev_home_; }
+    void swap_side();
+    void go_far() { if (split_ && !far_) swap_side(); }
+    void go_home() { if (split_ && far_) swap_side(); }
+    void hop(DevBuf & b, size_t bytes);    // on the far side: b's first bytes to home's b, home becomes current
+    void hop_x(const float * pend, int nt); // qwen35: add the pending FFN output, hop xres_
+    void zero_state(std::vector<DevBuf> & v);   // per-layer buffers on their cards (stream-ordered on one card)
 
     // ---- qwen4exp (QwenConfig::qwen4): qwen4.inc (kernels), qwen4_host.inc (these). DRAFT: one slot, dense QSA (phase 1)
     const float * q4_decode(int token, const float * embd, const int * pos4);

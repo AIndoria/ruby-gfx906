@@ -409,6 +409,7 @@ void Qwen35::qsa_init(const QwenOptions & o, size_t NB) {
     const size_t nblk = (size_t) o.n_ctx / P + 1;
     for (int il = 0; il < nl; ++il)
         if (kv_k_[il].n) {
+            DevScope ds(owner(il));
             ik_[il].alloc((size_t) qsa_W_ * DI * 2);    // raw keys: a ring of qsa_W_ rows (n_ctx without host KV)
             ip_[il].alloc(nblk * DI * 2);
         }
