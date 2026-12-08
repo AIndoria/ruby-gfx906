@@ -59,7 +59,7 @@ Quality is the mean KL divergence against llama.cpp's own output (0 is identical
 <details>
 <summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/6215ca5692c0ecfba9186921/hrRM50-6XcdWgg2AKpENG.jpeg" alt="Qwen" width="20" height="20" align="absmiddle">&nbsp;<b>Qwen4-35B-A3B</b> · 7 quants · up to 2.7× llama.cpp · 1M context</summary>
 
-| Quant | Size | Decode | Decode with MTP | Prefill (512) | Quality (KLD; llama.cpp's own noise) |
+| Quant | Size | Decode | Decode with MTP | Prefill (512) | Quality (KLD) |
 |---|--:|--:|--:|--:|--:|
 | UD-IQ2_M | 26.6 GB | 80.7 (1.5×) | 111.2 (2.1×) | 1158 (1.2×) | 0.0106 (0.0112) |
 | UD-IQ3_XXS | 28.7 GB | 104.4 (1.9×) | 133.3 (2.5×) | 1696 (1.8×) | 0.0109 (0.0108) |
@@ -70,7 +70,7 @@ Quality is the mean KL divergence against llama.cpp's own output (0 is identical
 | UD-Q5_K_XL | 43.2 GB | 109.9 (1.8×) | 132.7 (2.2×) | 1606 (1.4×) | 0.0176 (0.0187) |
 
 Against upstream llama.cpp (54 to 60 tok/s decode). Sizes are both file parts; the per-layer embeddings part stays
-in system RAM. Every quant is within llama.cpp's own noise. Context to 1M tokens, logs, and the memory table:
+in system RAM. Quality in brackets is llama.cpp's own noise (its default batch against batch 1); every quant is within it. Context to 1M tokens, logs, and the memory table:
 [models/qwen4-35b-a3b](models/qwen4-35b-a3b).
 
 </details>
@@ -78,16 +78,16 @@ in system RAM. Every quant is within llama.cpp's own noise. Context to 1M tokens
 <details>
 <summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/6215ca5692c0ecfba9186921/hrRM50-6XcdWgg2AKpENG.jpeg" alt="Qwen" width="20" height="20" align="absmiddle">&nbsp;<b>Qwen3.8-27B</b> · text and images · up to 1.9× llama.cpp-gfx906</summary>
 
-| File | Decode | Decode with MTP | Prefill (512) | Prefill (8K, sustained) | Quality (KLD) |
+| Quant | Size | Decode | Decode with MTP | Prefill (512) | Quality (KLD) |
 |---|--:|--:|--:|--:|--:|
-| **unsloth UD-IQ3_XXS** | **38.9 (1.28×)** | **57.6 (1.90×)** | **336 (1.43×)** | **289 (1.50×)** | 0.00052 |
-| ISTA-DASLab GSQ-RCO IQ2_S | 39.0 (1.29×) | 47.3 ¹ | 289 (1.25×) | | 0.00033 |
-| ISTA-DASLab GSQ-RCO IQ3_XXS | 38.7 (1.32×) ¹ | 48.0 ¹ | 287 ¹ | | 0.00045 |
-| Huihui abliterated UD-DW-Q4_K_M | 34.9 (1.15×) ¹ | 43.5 ¹ | 279 ¹ | | 0.00045 |
+| **unsloth UD-IQ3_XXS** | 10.9 GB | **38.9 (1.28×)** | **57.6 (1.90×)** | **336 (1.43×)** | 0.00052 |
+| ISTA-DASLab GSQ-RCO IQ2_S | 9.3 GB | 39.0 (1.29×) | 47.3 ¹ | 289 (1.25×) | 0.00033 |
+| ISTA-DASLab GSQ-RCO IQ3_XXS | 10.1 GB | 38.7 (1.32×) ¹ | 48.0 ¹ | 287 ¹ | 0.00045 |
+| Huihui abliterated UD-DW-Q4_K_M | 16.6 GB | 34.9 (1.15×) ¹ | 43.5 ¹ | 279 ¹ | 0.00045 |
 
 Against llama.cpp-gfx906 (llama.cpp with the gfx906 kernels from
 [mi50-playground](https://github.com/G0ldd1/mi50-playground)); its MTP drafts nothing on this file, so its plain
-decode (30.3 tok/s) is the comparison. MTP speed depends on the text: the number above is a prose prompt; a code
+decode (30.3 tok/s) is the comparison. An 8K prompt, sustained, prefills at 289 tok/s (1.50×) on UD-IQ3_XXS. MTP speed depends on the text: the number above is a prose prompt; a code
 prompt gives 55.1. ¹ Measured on development builds (2026-11-30 to 12-02) against llama.cpp-gfx906 numbers from an
 earlier session; fresh same-session numbers on v1.1.1 are on the way. Details: [models/qwen3.8-27b](models/qwen3.8-27b); fine-tunes: [docs/fine-tunes.md](docs/fine-tunes.md).
 
@@ -96,13 +96,13 @@ earlier session; fresh same-session numbers on v1.1.1 are on the way. Details: [
 <details>
 <summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/680a76de1b8d08640089fab0/r60-JyW_pv4llgjEyDYj9.png" alt="Thinking Machines" width="20" height="20" align="absmiddle">&nbsp;<b>Inkling 2 Mini</b> · up to 3.0× llama.cpp</summary>
 
-| File | Decode | Prefill (1.5K) | Quality (KLD) |
-|---|--:|--:|--:|
-| **unsloth UD-Q4_K_XL** | **84.1 (2.99×)** | **691 (1.55×)** | 0.00589 |
-| ISTA-DASLab GSQ-RCO IQ3_S | 78.1 ¹ | | 0.00532 |
+| Quant | Size | Decode | Decode with MTP | Prefill (512) | Quality (KLD) |
+|---|--:|--:|--:|--:|--:|
+| **unsloth UD-Q4_K_XL** | 17.6 GB | **84.1 (2.99×)** | – | **691 (1.55×)** ² | 0.00589 |
+| ISTA-DASLab GSQ-RCO IQ3_S | 11.4 GB | 78.1 ¹ | – | – | 0.00532 |
 
 Against upstream llama.cpp (28.1 tok/s decode). ¹ Ruby on a development build (2026-12-02), llama.cpp not measured
-with it yet; a same-session run on v1.1.1 is on the way. Fine-tunes: [docs/fine-tunes.md](docs/fine-tunes.md).
+with it yet; a same-session run on v1.1.1 is on the way. ² A 1.5K-token prompt. Inkling has no MTP head. Fine-tunes: [docs/fine-tunes.md](docs/fine-tunes.md).
 Details: [models/inkling-2-mini](models/inkling-2-mini).
 
 </details>
