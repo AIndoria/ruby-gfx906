@@ -897,6 +897,8 @@ int main(int argc, char ** argv) {
                     mtp_settings(hd, mc.qwen.has_mtp || !hd.path.empty(), mtp_d, gap_arg, vocab_arg, false, true, ms).c_str());
             mtp_d = ms.depth; mtp_gap = ms.gap; draft_vocab = ms.vocab; mtp_file = mtp_d > 0 ? hd.path : "";
         }
+        if (mc.arch == Arch::QWEN35 && mc.qwen.qwen4 && n_slots > 1 && getenv("G9_KV_HOST") && atoi(getenv("G9_KV_HOST")))
+            setenv("G9_KV_SLOTS", "4096", 0);   // host KV: a smaller VRAM block cache a slot (the fit and the model read it)
         if (mc.arch == Arch::QWEN35)
             n_ctx = fit_qwen_ctx(ff, mc.qwen, mtp_d > 0, kv_q8, std::max(1, 4 / n_slots), mtp_file, n_ctx, ctx_given, n_slots, argv[1]);
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }

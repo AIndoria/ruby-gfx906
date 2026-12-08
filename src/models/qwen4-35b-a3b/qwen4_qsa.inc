@@ -425,8 +425,22 @@ void Qwen35::qsa_init(const QwenOptions & o, size_t NB) {
     qsel_.alloc((size_t) QG * qsa_ldsel_ * 4);
     qpart_.alloc((size_t) QSA_NCH * QG * c.n_head * (c.head_dim + 2) * 4);
     if (!kvh_) return;
-    const size_t rowb = (size_t) c.n_head_kv * kv_rb_;
     const auto t0 = std::chrono::steady_clock::now();
+    const size_t host = kvh_alloc(o.n_ctx);
+    kneed_.alloc(nblk * 4);
+    kst_.alloc(16 * 4);
+    kmiss_.alloc((size_t) 2 * QG * qsa_kb_ * 4);
+    G9_CK(hipHostMalloc((void **) &kflag_, 16 * 4, hipHostMallocDefault));
+    if (!split_) kvh_reset();   // layer split: reset() does it once both cards' streams and scratch exist
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    fprintf(stderr, "qwen4: host KV: %.1f GB pinned host RAM (%d ctx), VRAM ring %d rows + %d cached blocks a layer (%.2f s)\n",
+            host / 1e9, o.n_ctx, qsa_W_, qsa_S_, s);
+}
+
+size_t Qwen35::kvh_alloc(int n_ctx) {
+    const QwenConfig & c = c_;
+    const int nl = (int) kv_k_.size(), P = c.idx_pool, DI = c.idx_dim;
+    const size_t nblk = (size_t) n_ctx / P + 1, rowb = (size_t) c.n_head_kv * kv_rb_;
     hk_.assign(nl, nullptr); hv_.assign(nl, nullptr); hik_.assign(nl, nullptr);
     hkd_.assign(nl, nullptr); hvd_.assign(nl, nullptr);
     kmap_.resize(nl); krev_.resize(nl); kstamp_.resize(nl);
@@ -439,24 +453,31 @@ void Qwen35::qsa_init(const QwenOptions & o, size_t NB) {
             host += n;
             return (uint8_t *) p;
         };
-        hk_[il] = hal((size_t) o.n_ctx * rowb); hv_[il] = hal((size_t) o.n_ctx * rowb); hik_[il] = hal((size_t) o.n_ctx * DI * 2);
+        hk_[il] = hal((size_t) n_ctx * rowb); hv_[il] = hal((size_t) n_ctx * rowb); hik_[il] = hal((size_t) n_ctx * DI * 2);
         DevScope ds(owner(il));   // layer split: the layer's tables on its card
         void * d = nullptr;
         G9_CK(hipHostGetDevicePointer(&d, hk_[il], 0)); hkd_[il] = (uint8_t *) d;
         G9_CK(hipHostGetDevicePointer(&d, hv_[il], 0)); hvd_[il] = (uint8_t *) d;
         kmap_[il].alloc(nblk * 4); krev_[il].alloc((size_t) qsa_S_ * 4); kstamp_[il].alloc((size_t) qsa_S_ * 4);
+        G9_CK(hipMemset(kmap_[il].p, 0xff, kmap_[il].n));
+        G9_CK(hipMemset(krev_[il].p, 0xff, krev_[il].n));
+        G9_CK(hipMemset(kstamp_[il].p, 0xff, kstamp_[il].n));
     }
-    kneed_.alloc(nblk * 4);
-    kst_.alloc(16 * 4);
-    kmiss_.alloc((size_t) 2 * QG * qsa_kb_ * 4);
-    G9_CK(hipHostMalloc((void **) &kflag_, 16 * 4, hipHostMallocDefault));
-    if (!split_) kvh_reset();   // layer split: reset() does it once both cards' streams and scratch exist
-    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    fprintf(stderr, "qwen4: host KV: %.1f GB pinned host RAM (%d ctx), VRAM ring %d rows + %d cached blocks a layer (%.2f s)\n",
-            host / 1e9, o.n_ctx, qsa_W_, qsa_S_, s);
+    return host;
+}
+
+void Qwen35::kvh_swap(SlotState & S) {
+    std::swap(hk_, S.hk); std::swap(hv_, S.hv); std::swap(hik_, S.hik); std::swap(hkd_, S.hkd); std::swap(hvd_, S.hvd);
+    std::swap(kmap_, S.kmap); std::swap(krev_, S.krev); std::swap(kstamp_, S.kstamp); std::swap(hc_, S.hc);
 }
 
 void Qwen35::qsa_free() {
+    for (auto & S : park_) {   // the parked slots' host rows
+        for (auto * p : S.hk) if (p) (void) hipHostFree(p);
+        for (auto * p : S.hv) if (p) (void) hipHostFree(p);
+        for (auto * p : S.hik) if (p) (void) hipHostFree(p);
+        S.hk.clear(); S.hv.clear(); S.hik.clear();
+    }
     for (auto * p : hk_) if (p) (void) hipHostFree(p);
     for (auto * p : hv_) if (p) (void) hipHostFree(p);
     for (auto * p : hik_) if (p) (void) hipHostFree(p);
@@ -480,7 +501,6 @@ void Qwen35::kvh_reset() {
         G9_CK(hipMemsetAsync(kst_.p, 0, kst_.n, st_));
         if (side) swap_side();
     }
-    kstep_ = 0;
 }
 
 // host KV: copy the ring rows [hc_, hc_ + H) of every attention layer to host RAM once no pass rewrites them
