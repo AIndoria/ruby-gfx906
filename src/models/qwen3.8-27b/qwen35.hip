@@ -2018,6 +2018,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) 
         },
         [&](const TensorInfo & t) {
             if (t.name == "token_embd.weight") return !tied;
+            if (t.name == "per_layer_token_embd.weight") return true;   // qwen4exp n-gram table: host mmap (a split model's file 2)
             if (!o.load_mtp && t.name.rfind("blk.", 0) == 0 && std::stoi(t.name.substr(4)) >= n_trunk) return true;
             return false;
         });
