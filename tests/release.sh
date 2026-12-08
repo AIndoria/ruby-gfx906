@@ -1,0 +1,62 @@
+#!/bin/bash
+# tests/release.sh IMAGE [--prev IMAGE] [--quick] [--out DIR] [--bless] [--models a,b]: the release gate for an image.
+# Run it through gpuq on one GPU (the docker shim gives every container that GPU):
+#   gpuq add -n gate --gpu 1 -- tests/release.sh ghcr.io/g0ldd1/ruby-gfx906:1.1.9-rc --prev ghcr.io/g0ldd1/ruby-gfx906:1.1.8
+# Writes OUT/SUMMARY.txt (one PASS / FAIL / WAIVED line a check) and OUT/results.jsonl; exits 1 on any FAIL.
+# Rules (tests/README.md): exact checks, a check that cannot run is a FAIL, a clean GPU before and after every server,
+# known failures only through tests/waivers.txt. --quick: layers A, B, C, F (about 25 min). --bless: write the golden
+# replies from this image (review the diff before committing them).
+set -u
+cd "$(dirname "$0")/.."
+ROOT=$(pwd); T=$ROOT/tests
+IMG=""; PREV=""; QUICK=0; BLESS=0; OUT=""; ONLY=""
+while [ $# -gt 0 ]; do case "$1" in
+  --prev) PREV=$2; shift 2 ;; --quick) QUICK=1; shift ;; --bless) BLESS=1; shift ;; --out) OUT=$2; shift 2 ;;
+  --models) ONLY=$2; shift 2 ;; -*) echo "release.sh: unknown option $1" >&2; exit 2 ;; *) IMG=$1; shift ;; esac; done
+[ -n "$IMG" ] || { sed -n 2,9p "$0"; exit 2; }
+OUT=${OUT:-$T/out/$(echo "$IMG" | sed 's#.*/##; s#:#-#')-$(date +%m%d-%H%M)}
+mkdir -p "$OUT"
+. "$T/lib.sh"
+echo "== $(date '+%F %T') release gate: $IMG$([ -n "$PREV" ] && echo " (previous: $PREV)") -> $OUT" | tee "$OUT/SUMMARY.txt"
+echo "   source $(git log --oneline -1 | cut -c1-60)$(git diff --quiet || echo ' + working tree'), GPU ${ROCR_VISIBLE_DEVICES:-all}" | tee -a "$OUT/SUMMARY.txt"
+docker image inspect "$IMG" > /dev/null 2>&1 || { res image.present FAIL "no image $IMG"; finish; }
+gpu_clean start || finish
+
+# ---- A. CPU unit tests (the source tree's test programs, built here)
+layer A "unit tests"
+if [ -n "${G9_SKIP_BUILD:-}" ] || bash scripts/build.sh $UNIT > "$OUT/A-build.log" 2>&1; then
+  Q4M=$(models_dir)/$(models_conf | awk '$1 == "qwen4" { print $2 "/" $3 }')
+  python3 -I "$T/gguf_template.py" "$Q4M" "$OUT/qwen4.jinja" || res A.template FAIL "cannot read the Qwen4 chat template from $Q4M"
+  for u in $UNIT; do
+    if [ ! -x build/bin/$u ]; then res A.$u FAIL "not built"; continue; fi
+    case $u in   # the programs that need a model file or its chat template
+      g9-grammar-test|g9-q4bool-test) args="$Q4M" ;; g9-q4tools-test) args="$OUT/qwen4.jinja $Q4M" ;; g9-q4fuzz) args="$OUT/qwen4.jinja" ;; *) args="" ;; esac
+    timeout 600 bash scripts/run.sh build/bin/$u $args > "$OUT/A-$u.log" 2>&1 < /dev/null
+    rc=$?; [ $rc = 0 ] && res A.$u PASS "$(tail -1 "$OUT/A-$u.log" | cut -c1-100)" || res A.$u FAIL "exit $rc (A-$u.log)"
+  done
+else res A.build FAIL "build failed (A-build.log)"; fi
+
+# ---- B. image contents
+layer B "image contents"
+python3 -I "$T/image.py" "$IMG" "$ROOT" "$OUT" | while read -r st name detail; do res "$name" "$st" "$detail"; done
+
+# ---- C + F. server contract and load log, per model
+layer C "server contract (golden replies, endpoints, streaming, keep-alive, disconnect) + F load log"
+while read -r name dir file env; do
+  case "$name" in ""|\#*) continue ;; esac
+  [ -z "$ONLY" ] || [[ ",$ONLY," == *",$name,"* ]] || continue
+  M=$(models_dir)/$dir/$file
+  if [ ! -f "$M" ]; then res C.$name.model FAIL "model file missing: $M"; continue; fi
+  if ! srv_start "$name" "$(dirname "$M")" "$(basename "$M")" $env; then res C.$name.start FAIL "server did not come up ($name-server.log)"; srv_stop "$name"; continue; fi
+  res C.$name.start PASS "ready in ${SRV_S}s"
+  python3 -I "$T/contract.py" $PORT "$name" "$T/golden/$name.json" "$OUT" $([ $BLESS = 1 ] && echo --bless) \
+    | while read -r st cname detail; do res "$cname" "$st" "$detail"; done
+  srv_stop "$name"
+  python3 -I "$T/loadlog.py" "$OUT/$name-server.log" "$M" "$ROOT/tune" "$name" | while read -r st cname detail; do res "$cname" "$st" "$detail"; done
+  gpu_clean "after $name" || break
+done < <(models_conf)
+
+[ $QUICK = 1 ] && finish
+layer D "tool calls, vision, numerics, speed, long context: not in the suite yet (plans/release-test-suite.md)"
+res D-I.pending FAIL "layers D-I are not written yet: run the old chain (scratch/test1NN.sh) and say so in the notes"
+finish
