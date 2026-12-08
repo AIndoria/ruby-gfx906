@@ -19,9 +19,10 @@ non-zero if anything failed. No tag without a green SUMMARY in the release notes
 | H | pp512 and decode at MTP 0 and 1 on a cool GPU, best of two each; 5 % or more below the last release fails |
 | I | Qwen4: a ~200K-token streamed prompt with host KV (keep-alives, no silence over 25 s), a 4-slot soak (concurrent replies equal to solo ones) |
 
+| M | model management (`models_test.py`): `ruby pull --dry-run` picks on 1x16, 1x32, 2x16, 2x32; downloads from a fake hub (resume, sha256, token not redirected, registry); `ruby serve` with fake backends (two models together, least-recently-used unloading, streaming, busy model kept, errors); full gate: the router with real g9-servers, two models on one card and switching |
 | S | layer split (`G9_SPLIT=1,0`) with both cards capped at 16 GB (`G9_VRAM_LIMIT_GB=16`): C's golden replies for Qwen3.8 and Qwen4 (Qwen4 Q4_K_XL needs both cards at 16 GB) |
 
-`--quick` runs A, B, C and F (about 25 min). The full gate needs `--prev` and runs everything (a few hours). D and I
+`--quick` runs A, B, C, F and M without its GPU part (about 25 min). The full gate needs `--prev` and runs everything (a few hours). D and I
 need node and the OpenAI JS SDK (`G9_TEST_NODE`, `G9_TEST_OPENAI`).
 
 Rules:

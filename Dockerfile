@@ -15,6 +15,7 @@
 #     -p 127.0.0.1:8080:8080 -v ~/models:/models -e MODEL=Qwen3.8-27B-UD-IQ3_XXS.gguf ruby
 #
 # Settings are env vars, read by docker/entrypoint.sh: MODEL, CTX, MTP, KV, MMPROJ, SLOTS, PORT, API_KEY, ALIAS, ARGS.
+# Model management: docker run ... ruby pull qwen4 | list | serve (docs/models.md).
 
 FROM mixa3607/rocm-gfx906:7.14-complete@sha256:2dfc7673bc16a68ad1b3b72d4e9ec9304f335f8a41c037143e58f1541538b3ae AS toolchain
 
@@ -50,6 +51,9 @@ RUN cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
 COPY tune /usr/local/tune
 COPY docker/entrypoint.sh /usr/local/bin/ruby-entrypoint
 RUN chmod +x /usr/local/bin/ruby-entrypoint
+# model management (docs/models.md): ruby pull / list / add / remove / serve
+COPY scripts/ruby.py scripts/ruby_router.py models/manifest.json /usr/local/lib/ruby/
+RUN chmod +x /usr/local/lib/ruby/ruby.py && ln -s /usr/local/lib/ruby/ruby.py /usr/local/bin/ruby
 
 ENV HOME=/tmp
 EXPOSE 8080

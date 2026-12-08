@@ -56,6 +56,11 @@ while read -r name dir file env; do
   gpu_clean "after $name" || break
 done < <(models_conf)
 
+# ---- M. model management: ruby pull plans and downloads (from a fake hub), ruby serve (fake backends; full: real ones)
+layer M "model management (ruby pull / list / serve)"
+python3 "$T/models_test.py" --image "$IMG" --out "$OUT" $([ $QUICK = 1 ] && echo --no-gpu) 2> "$OUT/M.log"   | while read -r st name detail; do res "$name" "$st" "$detail"; done
+gpu_clean "after M" || finish
+
 [ $QUICK = 1 ] && finish
 . "$T/full.sh"   # layers D-I
 finish

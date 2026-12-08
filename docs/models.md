@@ -1,0 +1,100 @@
+# Models: `ruby pull`, `ruby list`, `ruby serve`
+
+Ruby picks the quant and the settings for you. `ruby pull` looks at your gfx906 cards, picks the best tested file
+of a model for them, downloads it from Hugging Face (resumable, sha256 checked) and prints the exact server
+command. `ruby serve` then serves every model you pulled from one OpenAI-compatible endpoint, loading each one when
+a request asks for it.
+
+In the Docker image these are subcommands. Make an alias once:
+
+```bash
+alias ruby="docker run --rm -it --device=/dev/kfd --device=/dev/dri --group-add video \
+  --group-add $(getent group render | cut -d: -f3) --security-opt seccomp=unconfined \
+  -p 127.0.0.1:8080:8080 -v ~/models:/models ghcr.io/g0ldd1/ruby-gfx906:latest"
+```
+
+From a clone of this repo, `python3 scripts/ruby.py` does the same with `~/models` (or `--models-dir`).
+
+## Pull a model
+
+```bash
+ruby pull qwen4 --dry-run     # the plan: quant, layout, context, files, command; downloads nothing
+ruby pull qwen4               # download and record it
+```
+
+Models: `qwen4` (Qwen4-35B-A3B), `qwen3.8-27b` (Qwen3.8-27B), `inkling` (Inkling 2 Mini). What it picks:
+
+| Cards | qwen4 | qwen3.8-27b | inkling |
+|---|---|---|---|
+| 1 x 16 GB | does not fit | UD-IQ3_XXS, q8_0 KV, context up to 32K | GSQ-RCO IQ3_S, context up to 32K |
+| 1 x 32 GB | UD-Q4_K_XL, 128K context | UD-IQ3_XXS, 128K | UD-Q4_K_XL, 128K |
+| 2 x 16 GB | UD-Q4_K_XL split across both cards, 64K | UD-IQ3_XXS on one card, q8_0 KV | GSQ-RCO IQ3_S on one card |
+| 2 x 32 GB | UD-Q4_K_XL on one card, 128K | UD-IQ3_XXS on one card, 128K | UD-Q4_K_XL on one card, 128K |
+
+These are the headline quants of the [README](../README.md#speed) tables: the fastest tested file that fits. On
+two 32 GB cards a model stays on one card (a layer split is slower), so the other card is free for a second model.
+A mix of a 32 GB and a 16 GB card gets the 1 x 32 GB pick. Qwen4 also needs about 12 GB of system RAM for its
+per-layer embeddings, and for the Qwen models the vision projector is downloaded too (`--no-vision` skips it).
+"Up to 32K" means Ruby's fit check lowers the context to what fits the card.
+
+Options: `--quant UD-IQ3_XXS` (another tested quant), `--ctx N`, `--kv q8_0`, `--name NAME` (the name to serve it
+under), `--vram 16,16` (plan for other cards), `--offline` (never download; use what is in the folder), `--force`
+(replace a different file of the same name). Gated repositories need `-e HF_TOKEN=...`; the token goes to Hugging
+Face only, never to the download host it redirects to.
+
+A download that stops resumes where it was on the next `ruby pull`. A file that fails its sha256 check is kept as
+`NAME.bad` and nothing is recorded. Files already in the folder are checked once and not downloaded again.
+
+## See what you have
+
+```bash
+ruby list
+```
+
+It shows the cards found, the models recorded in `~/models/ruby-models.json` (and whether they fit), other GGUF
+files in the folder, and what `ruby pull` would pick for each model. A GGUF of your own (a fine-tune) can be served
+too:
+
+```bash
+ruby add mymodel My-Finetune-Q4_K_M.gguf --ctx 32768      # also --mmproj, --kv, --slots, --mtp, --split, --env
+ruby remove mymodel                                        # forgets it; the files stay
+```
+
+## Serve several models
+
+```bash
+ruby serve
+```
+
+One endpoint on port 8080 (`--port`), every recorded model under its name:
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" \
+  -d '{"model": "qwen4", "messages": [{"role": "user", "content": "Hi"}]}'
+```
+
+- The request's `model` picks the model. The first request for a model starts its `g9-server` (on 127.0.0.1
+  inside the container) and waits until it is ready. Streaming, tool calls, images and the other routes pass
+  straight through; any request with a JSON `model` field is routed (OpenAI, Anthropic and Ollama style bodies,
+  and `name:latest` works).
+- Ruby plans which models fit together from the measured VRAM numbers of each quant, card by card: on two 32 GB
+  cards, Qwen4 on one card and Qwen3.8 on the other both stay loaded. When a model doesn't fit next to the loaded
+  ones, the least recently used idle models are unloaded first, only as many as needed. A model that is answering
+  a request is never unloaded; the new request waits.
+- `GET /v1/models` lists every recorded model, with its state (`unloaded`, `loading`, `ready`, `failed`) under
+  `ruby`. `GET /health` is the router's own health. `POST /ruby/load` and `POST /ruby/unload` with
+  `{"model": NAME}` load or unload by hand; `GET /ruby/status` shows the cards and what is planned on each.
+- `--preload qwen4` loads a model at start; `--idle-unload 30` unloads a model idle for 30 minutes.
+- `-e API_KEY=...`: clients must send `Authorization: Bearer KEY` (or `x-api-key: KEY`).
+- Each model's server log is `/tmp/ruby-serve/NAME.log` in the container (`RUBY_LOG_DIR`).
+
+Other settings: `RUBY_LOAD_TIMEOUT` (seconds a model may take to load, default 900), `RUBY_QUEUE_TIMEOUT` (seconds a
+request waits for busy models to free a card, default 600), `RUBY_REQUEST_TIMEOUT` (seconds of silence from a model
+before the request is dropped, default 3600), `RUBY_DEFAULT_MODEL` (the model for a request without one; default:
+the only loaded one, else the first recorded), `RUBY_BACKEND_PORT` (first port of the per-model servers, default
+39100). A model's own server settings (`G9_KV_HOST=1` and so on) go in its entry in `ruby-models.json` under `env`
+(`ruby add ... --env G9_KV_HOST=1`). `G9_VRAM_LIMIT_GB` caps what the router plans on each card; it is not passed
+to the model servers.
+
+The VRAM numbers are estimates from each quant's fit check. `g9-server` still runs its own fit check on every load,
+and a model that fails to load answers with the tail of its server log.

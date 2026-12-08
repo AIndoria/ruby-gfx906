@@ -11,12 +11,20 @@
 #   MMPROJ   vision projector GGUF in /models (or a full path): accept images
 #   ARGS     anything else, passed through to g9-server
 # Any arguments given to `docker run ... ruby <args>` replace all of the above: `docker run ... ruby g9-gen ...`.
+# pull, list, add, remove and serve are model management: `docker run ... ruby pull qwen4` (docs/models.md).
 set -e
+
+# ---- model management (docs/models.md): docker run ... IMAGE pull MODEL | list | add | remove | serve
+case "${1:-}" in
+    pull|list|add|remove|serve) exec python3 /usr/local/lib/ruby/ruby.py "$@" ;;
+esac
+# ---- end model management
 
 if [ $# -gt 0 ]; then exec "$@"; fi
 
 if [ -z "$MODEL" ]; then
     echo "ruby: set MODEL to a GGUF file in /models, e.g. -e MODEL=Qwen3.8-27B-UD-IQ3_XXS.gguf" >&2
+    echo "      (or download one picked for your GPUs: docker run ... IMAGE pull qwen4; see docs/models.md)" >&2
     echo "      files in /models:" >&2
     ls -1 /models/*.gguf 2>/dev/null | sed 's#^/models/#        #' >&2 || echo "        (none; mount your model folder with -v ~/models:/models)" >&2
     exit 1

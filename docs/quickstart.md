@@ -35,6 +35,10 @@ docker build -t ruby .
 
 ## 3. Download a model
 
+**Shortcut:** `docker run --rm -v ~/models:/models ruby pull qwen3.8-27b` picks the best file for your cards,
+downloads it and prints the command for step 4; `ruby serve` serves several models from one endpoint. See
+[models.md](models.md). By hand:
+
 Any Qwen3.8-27B GGUF works. Unsloth's UD-IQ3_XXS (11 GB) is the one most numbers in this repo use, it fits a
 16 GB card, and it has the MTP head that makes decoding faster:
 
