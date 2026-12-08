@@ -294,7 +294,8 @@ ModelConfig load_config(const GGUFFile & f) {
         m.arch = Arch::INKLING;
         m.ink = load_inkling(f);
     } else {
-        throw std::runtime_error("config: unsupported architecture " + f.arch());
+        throw std::runtime_error("config: unsupported architecture " + f.arch() +
+                                 (f.arch() == "qwen3" ? " for chat (an embedding or reranker model? give it to --embed / --rerank)" : ""));
     }
     return m;
 }

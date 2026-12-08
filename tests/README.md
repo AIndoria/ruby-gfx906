@@ -12,6 +12,7 @@ non-zero if anything failed. No tag without a green SUMMARY in the release notes
 | A | the CPU test programs (`g9-*-test`, `g9-q4fuzz`), built from this tree |
 | B | what is in the image: binaries, every `tune/*.tune` of the tree, entrypoint, labels |
 | C | per model (`tests/models.conf`): golden replies at temperature 0, streamed = non-streamed, no special tokens or tool markup, finish reason, usage, thinking on, `/`, `/health`, `/v1/models`, `/metrics`, error format, keep-alive, a client hanging up mid-stream |
+| R | embeddings and reranking: an `EMBED` + `RERANK` server (Qwen3-Embedding / Qwen3-Reranker 0.6B Q8_0 under `rag/models`) against llama-server on the same GGUFs (`tests/golden/rag-*.json`, `rag_check.py bless`): cosine >= min(0.999, llama.cpp CPU-vs-GPU noise), rerank order and scores, request formats; and in C, each chat server answers `/v1/embeddings` and `/v1/rerank` with 501 "not enabled" |
 | F | the server log: the tune table loaded when the tree has one, no errors or warnings |
 | D | per model, image and `--prev` one after the other: `tools.py` (287 tool-call requests: schemas, values, agent loops; no more failures than the last release), `agent.py` (answer, streamed call, answer after the tool result), `sdk.mjs` (the OpenAI JS SDK pi uses) |
 | E | per model with a projector (`tests/gate.conf`): one image, two images, image after and before a long text; replies equal to the last release |

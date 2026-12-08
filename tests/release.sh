@@ -51,10 +51,27 @@ while read -r name dir file env; do
   res C.$name.start PASS "ready in ${SRV_S}s"
   python3 -I "$T/contract.py" $PORT "$name" "$T/golden/$name.json" "$OUT" $([ $BLESS = 1 ] && echo --bless) \
     | while read -r st cname detail; do res "$cname" "$st" "$detail"; done
+  python3 -I "$T/rag_check.py" off http://127.0.0.1:$PORT | while read -r st cname detail; do res "C.$name.$cname" "$st" "$detail"; done
   srv_stop "$name"
   python3 -I "$T/loadlog.py" "$OUT/$name-server.log" "$M" "$ROOT/tune" "$name" | while read -r st cname detail; do res "$cname" "$st" "$detail"; done
   gpu_clean "after $name" || break
 done < <(models_conf)
+
+# ---- R. embeddings and reranking: an EMBED + RERANK server (no chat model) against llama.cpp's vectors and scores
+# (tests/golden/rag-*.json, blessed from llama-server on the same GGUFs: tests/rag_check.py bless)
+layer R "embeddings and reranking (--embed / --rerank) vs llama.cpp"
+RAGD=$(models_dir)/${G9_RAG_DIR:-rag/models}
+RAGE=${G9_RAG_EMBED:-Qwen3-Embedding-0.6B-Q8_0.gguf}; RAGR=${G9_RAG_RERANK:-qwen3-reranker-0.6b-q8_0.gguf}
+if [ ! -f "$RAGD/$RAGE" ] || [ ! -f "$RAGD/$RAGR" ]; then res R.models FAIL "missing $RAGD/$RAGE or $RAGR"
+elif ! srv_start rag "$RAGD" "" EMBED=$RAGE RERANK=$RAGR; then res R.start FAIL "server did not come up (rag-server.log)"; srv_stop rag
+else
+  res R.start PASS "ready in ${SRV_S}s"
+  for k in embed rerank; do
+    timeout 900 python3 -I "$T/rag_check.py" check $k http://127.0.0.1:$PORT "$T/golden/rag-$k.json" | while read -r st cname detail; do res "R.$cname" "$st" "$detail"; done
+  done
+  srv_stop rag
+  gpu_clean "after rag"
+fi
 
 [ $QUICK = 1 ] && finish
 . "$T/full.sh"   # layers D-I
