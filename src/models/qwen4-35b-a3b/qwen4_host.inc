@@ -265,8 +265,10 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode) {
             if (idx_on_) qsa_index(il, nt, pbase);
             layer_attn(il, pos4, nt, pbase);
         }
+        ts_sum(t_.as<float>(), (size_t) nt * c.n_embd);
         hc_pre(L(il, "hc_ffn_"), hres_.as<float>(), nt, true, t_.as<float>());
         layer_moe(il, nt);
+        ts_sum(t_.as<float>(), (size_t) nt * c.n_embd);
         pend = t_.as<float>();
     }
     hc_pre("output_hc_", hres_.as<float>(), nt, false, pend);   // the final mixer is the output norm -> xn_ (R combined in place)
@@ -326,7 +328,7 @@ const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, fl
             const int k = std::min(NMAX, n - s), p0 = n_past_;
             q4_forward_n(toks + s, k);
             if (all_logits) {
-                G9_CK(hipMemcpyAsync(all_logits + (size_t) s * V, logits_.p, (size_t) k * V * 4, hipMemcpyDeviceToHost, st_));
+                if (!ts_rank_) G9_CK(hipMemcpyAsync(all_logits + (size_t) s * V, logits_.p, (size_t) k * V * 4, hipMemcpyDeviceToHost, st_));
                 G9_CK(hipStreamSynchronize(st_));
             }
             commit(k);
@@ -354,7 +356,7 @@ const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, fl
             for (int r = 0; r < P; r += NMAX) {
                 const int k = std::min(NMAX, P - r);
                 mv(q4_lm(f_), xn_.as<float>() + (size_t) r * E, E, logits_.as<float>(), k);
-                G9_CK(hipMemcpyAsync(all_logits + (size_t) (s + r) * V, logits_.p, (size_t) k * V * 4, hipMemcpyDeviceToHost, st_));
+                if (!ts_rank_) G9_CK(hipMemcpyAsync(all_logits + (size_t) (s + r) * V, logits_.p, (size_t) k * V * 4, hipMemcpyDeviceToHost, st_));
                 G9_CK(hipStreamSynchronize(st_));
             }
         if (s + P == n) mv(q4_lm(f_), xn_.as<float>() + (size_t) (P - 1) * E, E, logits_.as<float>(), 1);   // before the MTP pass reuses xn_
@@ -379,6 +381,7 @@ const float * Qwen35::q4_mtp(const float * h, const int32_t * toks, int n, int p
     if (!embd) { for (int i = 0; i < n; ++i) embed_row(f_, *emb_, toks[i], hrow_.data() + (size_t) i * E); embd = hrow_.data(); }
     G9_CK(hipMemcpyAsync(mtpe_.p, embd, (size_t) n * E * 4, hipMemcpyHostToDevice, st_));
     const std::string nx = "blk." + std::to_string(il) + ".nextn.";
+    h = ts_h(h, (size_t) n * HW);
     k_mtp_cat<256><<<dim3(c.hc, n), 256, 0, st_>>>(mtpe_.as<float>(), Vv(nx + "enorm.weight"), h, Vv(nx + "hnorm.weight"), cat_.as<float>(), E, c.eps);
     for (int r = 0; r < NC; r += mnb_)   // the output rows (t, s) are the residual's layout
         mv(nx + "eh_proj.weight", cat_.as<float>() + (size_t) r * 2 * E, 2 * E, hres_.as<float>() + (size_t) r * E, std::min(mnb_, NC - r));
@@ -387,12 +390,14 @@ const float * Qwen35::q4_mtp(const float * h, const int32_t * toks, int n, int p
     q4_record_pool_positions(pos0, n);
     if (idx_on_) qsa_index(il, n, pos0);
     layer_attn(il, pos4, n, pos0);
+    ts_sum(t_.as<float>(), (size_t) n * E);
     hc_pre(L(il, "hc_ffn_"), hres_.as<float>(), n, true, t_.as<float>());
     layer_moe(il, n);
+    ts_sum(t_.as<float>(), (size_t) n * E);
     hc_post(n);
     float * hl = hres_.as<float>() + (size_t) (n - 1) * HW;
     G9_CK(hipMemcpyAsync(mtph_.p, hl, (size_t) HW * 4, hipMemcpyDeviceToDevice, st_));
-    if (!want_logits) return nullptr;
+    if (!want_logits || ts_rank_) return nullptr;
     hc_pre(nx + "hc_head_", hl, 1, false);   // -> xn_ row 0
     if (prof_lm) G9_CK(hipEventRecord(prof_lm, st_));
     const DevMat & Wo = M(q4_lm(f_));

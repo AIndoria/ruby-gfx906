@@ -15,6 +15,11 @@
 #include <algorithm>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <atomic>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <thread>
 
 namespace g9 {
 
@@ -1979,8 +1984,79 @@ struct DevScope {   // run allocations on card d (-1: the current card), then sw
 };
 }
 
-Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) : f_(f), c_(c), o_(o) {
-    if (const char * sp = getenv("G9_SPLIT"); sp && *sp) {
+#include "tsplit.inc"
+
+bool Qwen35::ts_fan() const { return ts_ && !ts_->inside; }
+
+template <class F> auto Qwen35::ts_run(F f) {
+    TsGroup & g = *ts_;
+    G9_CK(hipSetDevice(ts_dev_));   // the caller may be a new thread
+    struct Join {
+        TsGroup & g;
+        int uncaught = std::uncaught_exceptions();
+        ~Join() {
+            std::exception_ptr e = g.worker->wait();
+            g.inside = false;
+            if (e && std::uncaught_exceptions() == uncaught) {   // only rank 1 failed: the ranks differ now
+                try { std::rethrow_exception(e); } catch (const std::exception & x) { fprintf(stderr, "g9: tensor split: card 2: %s\n", x.what()); }
+                abort();
+            }
+            g.comm.check();
+        }
+    } join{g};
+    g.inside = true;
+    Qwen35 * p = g.peer.get();
+    g.worker->post([f, p] { f(*p); });
+    return f(*this);
+}
+
+void Qwen35::ts_sum(float * x, size_t n) {
+    if (!comm_) return;
+    comm_->sum(ts_rank_, x, n, st_);
+    q8_src_ = nullptr;
+}
+
+const float * Qwen35::ts_h(const float * h, size_t n) {
+    if (!comm_) return h;
+    float * d = ts_hin_.as<float>();
+    if (ts_rank_ == 0) G9_CK(hipMemcpyAsync(d, h, n * 4, hipMemcpyDeviceToDevice, st_));
+    else G9_CK(hipMemsetAsync(d, 0, n * 4, st_));   // never reads the caller's pointer (rank 0's card)
+    comm_->sum(ts_rank_, d, n, st_);
+    return d;
+}
+
+void Qwen35::set_pos_off(int o) {
+    if (ts_fan()) { ts_run([=](Qwen35 & r) { r.set_pos_off(o); }); return; }
+    pos_off_ = o;
+}
+
+void Qwen35::set_n_past(int n) {
+    if (ts_fan()) { ts_run([=](Qwen35 & r) { r.set_n_past(n); }); return; }
+    n_past_ = n; last_n_ = 0;
+    if (kvh_) kvh_rewind(n);
+}
+
+Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) : Qwen35(f, c, o, nullptr) {}
+
+Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o, const TsRankArg * peer_of) : f_(f), c_(c0), o_(o) {
+    const char * tse = getenv("G9_TSPLIT");
+    if (peer_of) {
+        comm_ = peer_of->comm; ts_rank_ = peer_of->rank; ts_dev_ = peer_of->dev;
+        G9_CK(hipSetDevice(ts_dev_));
+    } else if (tse && *tse) {
+        int a = -1, b = -1, nd = 0;
+        G9_CK(hipGetDeviceCount(&nd));
+        if (sscanf(tse, "%d,%d", &a, &b) != 2 || a < 0 || b < 0 || a >= nd || b >= nd)
+            throw std::runtime_error("G9_TSPLIT=a,b (two visible cards; a,a: both halves on one card, for testing)");
+        if (const char * sp = getenv("G9_SPLIT"); sp && *sp) throw std::runtime_error("G9_TSPLIT and G9_SPLIT exclude each other");
+        if (!o.mtp_path.empty()) throw std::runtime_error("tensor split: a separate drafter file is not supported yet");
+        ts_ = std::make_unique<TsGroup>(a, b);
+        comm_ = &ts_->comm; ts_rank_ = 0; ts_dev_ = a;
+        fprintf(stderr, "g9: tensor split: half of every layer on card %d and half on card %d\n", a, b);
+    }
+    if (comm_) c_ = ts_config(c0);
+    const QwenConfig & c = c_;
+    if (const char * sp = getenv("G9_SPLIT"); sp && *sp && !comm_) {
         int a = -1, b = -1, k = 0, nd = 0;
         G9_CK(hipGetDeviceCount(&nd));
         if (sscanf(sp, "%d,%d:%d", &a, &b, &k) != 3 || a == b || a < 0 || b < 0 || a >= nd || b >= nd || k < 1 || k >= c.n_layer)
@@ -2035,13 +2111,16 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) 
                t.name.find("norm") == std::string::npos;
     };
     auto far_layer = [&](const TensorInfo & t) { return split_ && t.name.rfind("blk.", 0) == 0 && std::stoi(t.name.substr(4)) < split_; };
+    std::function<TensorSlice(const TensorInfo &)> cut;
+    if (comm_) cut = [&](const TensorInfo & t) { return ts_slice(c0, t); };
     w_.load(f, is_mat,
         [&](const TensorInfo & t) {
+            if (ts_rank_ == 1 && (t.name == "output.weight" || t.name == "token_embd.weight")) return true;   // the head: rank 0
             if (t.name == "token_embd.weight") return !tied;
             if (t.name == "per_layer_token_embd.weight") return true;   // qwen4exp n-gram table: host mmap (a split model's file 2)
             if (!o.load_mtp && t.name.rfind("blk.", 0) == 0 && std::stoi(t.name.substr(4)) >= n_trunk) return true;
             return far_layer(t);
-        });
+        }, true, cut, ts_rank_);
     if (split_) { DevScope d(dev_far_); wf_.load(f, is_mat, [&](const TensorInfo & t) { return !far_layer(t); }); }
     for (int d : {dev_far_, -1}) {
         if (d >= 0 && !split_) continue;
@@ -2233,7 +2312,19 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) 
         S.hpend.alloc(hpend_.n); G9_CK(hipMemset(S.hpend.p, 0, S.hpend.n));
         build_commit_table(S.ssm, S.conv, S.cl);
     }
+    if (comm_) ts_hin_.alloc((size_t) std::max<int>(NMAX, pm_) * h_width() * 4);
     reset();
+    if (ts_) {
+        const TsRankArg arg{comm_, 1, ts_->comm.dev[1]};
+        ts_->peer.reset(new Qwen35(f, c0, o, &arg));
+        Qwen35 & p = *ts_->peer;
+        pm_ = p.pm_ = std::min(pm_, p.pm_);   // both ranks must cut a prompt into the same chunks
+        // the merged GDN matvec decides once and writes a tune entry: do it before two threads read the table
+        for (int il = 0; il < c.n_layer; ++il)
+            if (c.is_recr[il]) { G9_CK(hipSetDevice(ts_dev_)); (void) q4_qkvz_mat(il); G9_CK(hipSetDevice(p.ts_dev_)); (void) p.q4_qkvz_mat(il); break; }
+        G9_CK(hipSetDevice(ts_dev_));
+        ts_->worker = std::make_unique<TsWorker>(p.ts_dev_);
+    }
 }
 
 int Qwen35::build_commit_table(const std::vector<DevBuf> & ssm, const std::vector<DevBuf> & conv, DevBuf & cl, int lo, int hi) {
@@ -2284,6 +2375,7 @@ void Qwen35::zero_state(std::vector<DevBuf> & v) {
 }
 
 void Qwen35::use_slot(int s) {
+    if (ts_fan()) { ts_run([=](Qwen35 & r) { r.use_slot(s); }); return; }
     if (s < 0 || s >= (int) park_.size()) throw std::runtime_error("qwen35: no slot " + std::to_string(s));
     if (s == slot_) return;
     if (last_n_) throw std::runtime_error("qwen35: use_slot between forward_n and commit");
@@ -2310,6 +2402,16 @@ const float * Qwen35::Vv(const std::string & n) const {
 }
 
 Qwen35::~Qwen35() {
+    if (ts_) {
+        ts_->worker.reset();
+        G9_CK(hipSetDevice(ts_->comm.dev[1]));
+        if (ts_->peer) (void) hipStreamSynchronize(ts_->peer->st_);
+        G9_CK(hipSetDevice(ts_dev_));
+        if (st_) (void) hipStreamSynchronize(st_);
+        G9_CK(hipSetDevice(ts_->comm.dev[1]));
+        ts_->peer.reset();
+        G9_CK(hipSetDevice(ts_dev_));
+    } else if (comm_) G9_CK(hipSetDevice(ts_dev_));
     if (split_) {
         go_home();
         if (alt_st_) { (void) hipStreamSynchronize(alt_st_); }
@@ -2325,6 +2427,7 @@ Qwen35::~Qwen35() {
 }
 
 void Qwen35::reset() {
+    if (ts_fan()) { ts_run([](Qwen35 & r) { r.reset(); }); return; }
     if (split_) { G9_CK(hipStreamSynchronize(st_)); G9_CK(hipStreamSynchronize(alt_st_)); }
     zero_state(ssm_);
     zero_state(conv_);
@@ -2373,6 +2476,7 @@ void Qwen35::mvm(std::initializer_list<std::pair<std::string, float *>> mo, cons
 }
 
 void Qwen35::mv(const std::string & name, const float * x, int64_t K, float * out, int nt) {
+    if (ts_rank_ == 1 && (name == "output.weight" || name == "token_embd.weight")) return;
     const DevMat & W = M(name);
     if (W.L.K != K) throw std::runtime_error("qwen35: " + name + " K mismatch");
     if (nt > mv_cols_ && (!gemm_ || !dq_supported(W.L.type) || W.L.K % 32)) {   // no dequant for this type: matvecs, NMAX columns a launch
@@ -2820,6 +2924,7 @@ void Qwen35::layer_gdn_pf(int il, int nt) {
 }
 
 const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float * all_logits) {
+    if (ts_fan()) return ts_run([=](Qwen35 & r) { return r.prefill(toks, n, mtp_pairs, all_logits); });
     const QwenConfig & c = c_;
     const int E = c.n_embd, V = c.n_vocab;
     if (c.qwen4) return q4_prefill(toks, n, mtp_pairs, all_logits);
@@ -2861,8 +2966,10 @@ const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float
             if (split_ && il == split_) { hop_x(pend, P); pend = nullptr; gemm_->begin(); }
             norm_q8(pend, Vv(L(il, "attn_norm.weight")), P);
             if (c.is_recr[il]) layer_gdn_pf(il, P); else layer_attn(il, pos4, P, n_past_);
+            ts_sum(t_.as<float>(), (size_t) P * E);
             norm_q8(t_.as<float>(), Vv(L(il, "post_attention_norm.weight")), P);
             layer_ffn(il, P);
+            ts_sum(t_.as<float>(), (size_t) P * E);
             pend = t_.as<float>();
         }
         norm_q8(pend, Vv("output_norm.weight"), P);
@@ -2871,7 +2978,7 @@ const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float
             for (int r = 0; r < P; r += NMAX) {
                 const int k = std::min(NMAX, P - r);
                 mv(lm, hbuf_.as<float>() + (size_t) r * E, E, logits_.as<float>(), k);
-                G9_CK(hipMemcpyAsync(all_logits + (size_t) (s + r) * V, logits_.p, (size_t) k * V * 4, hipMemcpyDeviceToHost, st_));
+                if (!ts_rank_) G9_CK(hipMemcpyAsync(all_logits + (size_t) (s + r) * V, logits_.p, (size_t) k * V * 4, hipMemcpyDeviceToHost, st_));
                 G9_CK(hipStreamSynchronize(st_));
             }
         if (mtp_on_ && mtp_pairs) {   // pairs (h_{j-1}, x_j) at MTP positions n_past .. n_past + P - 1
@@ -2894,6 +3001,7 @@ const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float
 }
 
 const float * Qwen35::prefill_embd(const float * embd, int nx, int ny, bool mtp_pairs) {
+    if (ts_fan()) return ts_run([=](Qwen35 & r) { return r.prefill_embd(embd, nx, ny, mtp_pairs); });
     const QwenConfig & c = c_;
     const int E = c.n_embd, n = nx * ny;
     if (c.qwen4) return q4_prefill_image(embd, nx, ny, mtp_pairs);
@@ -2938,8 +3046,10 @@ const float * Qwen35::prefill_embd(const float * embd, int nx, int ny, bool mtp_
             if (split_ && il == split_) { hop_x(pend, P); pend = nullptr; gemm_->begin(); }
             norm_q8(pend, Vv(L(il, "attn_norm.weight")), P);
             if (c.is_recr[il]) layer_gdn_pf(il, P); else layer_attn(il, pos4, P, n_past_);
+            ts_sum(t_.as<float>(), (size_t) P * E);
             norm_q8(t_.as<float>(), Vv(L(il, "post_attention_norm.weight")), P);
             layer_ffn(il, P);
+            ts_sum(t_.as<float>(), (size_t) P * E);
             pend = t_.as<float>();
         }
         norm_q8(pend, Vv("output_norm.weight"), P);
@@ -2963,6 +3073,7 @@ const float * Qwen35::prefill_embd(const float * embd, int nx, int ny, bool mtp_
 }
 
 const float * Qwen35::decode(int token, const float * embd, const int * pos4in) {
+    if (ts_fan()) return ts_run([=](Qwen35 & r) { return r.decode(token, embd, pos4in); });
     if (c_.qwen4) return q4_decode(token, embd, pos4in);
     const QwenConfig & c = c_;
     const int E = c.n_embd;
@@ -2977,8 +3088,10 @@ const float * Qwen35::decode(int token, const float * embd, const int * pos4in) 
         if (split_ && il == split_) { hop_x(pend, 1); pend = nullptr; }
         norm_q8(pend, Vv(L(il, "attn_norm.weight")));
         if (c.is_recr[il]) layer_gdn(il); else layer_attn(il, pos4, 1, n_past_);
+        ts_sum(t_.as<float>(), E);
         norm_q8(t_.as<float>(), Vv(L(il, "post_attention_norm.weight")));
         layer_ffn(il);
+        ts_sum(t_.as<float>(), E);
         pend = t_.as<float>();
     }
     norm_q8(pend, Vv("output_norm.weight"));
@@ -2991,6 +3104,7 @@ const float * Qwen35::decode(int token, const float * embd, const int * pos4in) 
 }
 
 const float * Qwen35::decode_batch(const int * slots, const int32_t * toks, int B) {
+    if (ts_fan()) return ts_run([=](Qwen35 & r) { return r.decode_batch(slots, toks, B); });
     if (c_.qwen4) throw std::runtime_error("qwen4: decode_batch not drafted (hc residual, PLE per slot)");
     if (split_) throw std::runtime_error("split: decode_batch on two cards: not yet");
     const QwenConfig & c = c_;
@@ -3009,8 +3123,10 @@ const float * Qwen35::decode_batch(const int * slots, const int32_t * toks, int 
     for (int il = 0; il < c.n_layer; ++il) {
         norm_q8(pend, Vv(L(il, "attn_norm.weight")), B);
         if (c.is_recr[il]) layer_gdn_b(il, slots, B); else layer_attn_b(il, slots, B);
+        ts_sum(t_.as<float>(), (size_t) B * E);
         norm_q8(t_.as<float>(), Vv(L(il, "post_attention_norm.weight")), B);
         layer_ffn(il, B);
+        ts_sum(t_.as<float>(), (size_t) B * E);
         pend = t_.as<float>();
     }
     norm_q8(pend, Vv("output_norm.weight"), B);
@@ -3081,6 +3197,7 @@ void Qwen35::layer_attn_b(int il, const int * slots, int B) {
 }
 
 void Qwen35::forward_n(const int32_t * toks, int n) {
+    if (ts_fan()) { ts_run([=](Qwen35 & r) { r.forward_n(toks, n); }); return; }
     if (c_.qwen4) { q4_forward_n(toks, n); return; }
     const QwenConfig & c = c_;
     const int E = c.n_embd;
@@ -3096,8 +3213,10 @@ void Qwen35::forward_n(const int32_t * toks, int n) {
         if (split_ && il == split_) { hop_x(pend, n); pend = nullptr; }
         norm_q8(pend, Vv(L(il, "attn_norm.weight")), n);
         if (c.is_recr[il]) layer_gdn_n(il, n); else layer_attn(il, pos4, n, n_past_);
+        ts_sum(t_.as<float>(), (size_t) n * E);
         norm_q8(t_.as<float>(), Vv(L(il, "post_attention_norm.weight")), n);
         layer_ffn(il, n);
+        ts_sum(t_.as<float>(), (size_t) n * E);
         pend = t_.as<float>();
     }
     norm_q8(pend, Vv("output_norm.weight"), n);
@@ -3109,6 +3228,7 @@ void Qwen35::forward_n(const int32_t * toks, int n) {
 }
 
 void Qwen35::bench_depth(int n) {
+    if (ts_fan()) { ts_run([=](Qwen35 & r) { r.bench_depth(n); }); return; }
     if (n >= o_.n_ctx) throw std::runtime_error("qwen35: depth >= ctx");
     zero_state(kv_k_);
     zero_state(kv_v_);
@@ -3123,10 +3243,13 @@ std::vector<StateRegion> Qwen35::state_regions() {
         if (c_.is_recr[il]) { r.push_back({ssm_[il].p, ssm_[il].n}); r.push_back({conv_[il].p, conv_[il].n}); }
     r.push_back({hpend_.p, hpend_.n});
     if (pconv_.p) r.push_back({pconv_.p, pconv_.n});   // prepare_checkpoint() canonicalizes the active half
+    if (ts_)
+        for (StateRegion x : ts_->peer->state_regions()) { x.s = ts_->peer->st_; r.push_back(x); }
     return r;
 }
 
 void Qwen35::commit(int a) {
+    if (ts_fan()) { ts_run([=](Qwen35 & r) { r.commit(a); }); return; }
     const QwenConfig & c = c_;
     if (a < 1 || a > last_n_) throw std::runtime_error("qwen35: commit count");
     const int64_t half = (int64_t) c.conv_dim() * (c.ssm_conv - 1);
@@ -3144,6 +3267,7 @@ void Qwen35::commit(int a) {
 }
 
 const float * Qwen35::mtp(const float * h, const int32_t * toks, int n, int pos0, bool want_logits, const float * embd) {
+    if (ts_fan()) return ts_run([=](Qwen35 & r) { return r.mtp(h, toks, n, pos0, want_logits, embd); });
     const QwenConfig & c = c_;
     const int E = c.n_embd, il = c.n_layer;
     if (c.qwen4) return q4_mtp(h, toks, n, pos0, want_logits, embd);
@@ -3154,17 +3278,20 @@ const float * Qwen35::mtp(const float * h, const int32_t * toks, int n, int pos0
     const std::string nx = "blk." + std::to_string(il) + ".nextn.";
     // concat [rms(e) * enorm, rms(h) * hnorm] (llama.cpp graph_mtp order)
     k_rmsnorm<256><<<n, 256, 0, st_>>>(mtpe_.as<float>(), Vv(nx + "enorm.weight"), cat_.as<float>(), E, c.eps, E, 2 * E);
+    h = ts_h(h, (size_t) n * E);
     k_rmsnorm<256><<<n, 256, 0, st_>>>(h, Vv(nx + "hnorm.weight"), cat_.as<float>() + E, E, c.eps, E, 2 * E);
     mv(nx + "eh_proj.weight", cat_.as<float>(), 2 * E, xres_[cur_].as<float>(), n);
     int pos4[4] = {pos0 + pos_off_, pos0 + pos_off_, pos0 + pos_off_, pos0 + pos_off_};
     norm_q8(nullptr, Vv(L(il, "attn_norm.weight")), n);
     layer_attn(il, pos4, n, pos0);
+    ts_sum(t_.as<float>(), (size_t) n * E);
     norm_q8(t_.as<float>(), Vv(L(il, "post_attention_norm.weight")), n);
     layer_ffn(il, n);
+    ts_sum(t_.as<float>(), (size_t) n * E);
     norm_q8(t_.as<float>(), Vv(nx + "shared_head_norm.weight"), n);
     const float * hl = xn_.as<float>() + (size_t) (n - 1) * E;
     G9_CK(hipMemcpyAsync(mtph_.p, hl, (size_t) E * 4, hipMemcpyDeviceToDevice, st_));
-    if (!want_logits) return nullptr;
+    if (!want_logits || ts_rank_) return nullptr;
     if (prof_lm) G9_CK(hipEventRecord(prof_lm, st_));
     const bool tied = f_.find("output.weight") == nullptr;
     const DevMat & Wo = M(tied ? "token_embd.weight" : "output.weight");
