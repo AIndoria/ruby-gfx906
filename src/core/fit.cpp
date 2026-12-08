@@ -50,15 +50,15 @@ FitPlan fit_qwen_part(const GGUFFile & f, const QwenConfig & c, bool load_mtp, b
         if (t.name == "token_embd.weight" && !tied) continue;
         if (t.name == "per_layer_token_embd.weight") continue;   // host mmap
         const int il = t.name.rfind("blk.", 0) == 0 ? std::stoi(t.name.substr(4)) : -1;
-        if (!load_mtp && il >= c.n_layer) continue;
+        if ((!load_mtp || !mtp_path.empty()) && il >= c.n_layer) continue;   // --mtp-file replaces a built-in head
         if (il >= 0 && il < c.n_layer ? (il < lo || il >= hi) : !head) continue;
         p.weights += mat_bytes(t);
     }
     // KV: the attention layers of the trunk here, plus the MTP block when loaded (from this file or --mtp-file)
     int n_attn = 0, n_recr = 0;
     for (int il = lo; il < hi; ++il) (c.is_recr[il] ? n_recr : n_attn) += 1;
-    if (load_mtp && head) for (int il = c.n_layer; il < c.n_layer_all; ++il) n_attn += !c.is_recr[il];
-    if (load_mtp && head && !c.has_mtp && !mtp_path.empty()) {
+    if (load_mtp && head && mtp_path.empty()) for (int il = c.n_layer; il < c.n_layer_all; ++il) n_attn += !c.is_recr[il];
+    if (load_mtp && head && !mtp_path.empty()) {
         GGUFFile m;
         m.open(mtp_path);
         const std::string pre = "blk." + std::to_string(c.n_layer) + ".";

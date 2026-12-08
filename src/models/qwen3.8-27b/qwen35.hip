@@ -401,8 +401,11 @@ __global__ void __launch_bounds__(512) k_gdn_head_n(int nt, const block_q8_1 * _
         const float * __restrict__ sa, const float * __restrict__ qkv, int conv_dim, const float * __restrict__ sin,
         const float * __restrict__ cw, int KC, int key_dim, float * __restrict__ S, const float * __restrict__ z,
         const float * __restrict__ nw, float * __restrict__ y, block_q8_1 * __restrict__ yq, float * __restrict__ ks,
-        float * __restrict__ vs, float * __restrict__ gs, int Hk, int H, float eps, float scale, float * __restrict__ sout = nullptr) {
+        float * __restrict__ vs, float * __restrict__ gs, int Hk, int H, float eps, float scale, float * __restrict__ sout = nullptr,
+        int64_t qst = 0, int64_t zst = 0) {
     __shared__ float sq[SV], sk[SV], sv[SV], so[SV], red[16], gb[2];
+    if (qst == 0) qst = conv_dim;   // floats between the tokens' qkv rows (forward_n's merged qkv + z rows: C + inner)
+    if (zst == 0) zst = (int64_t) H * SV;
     constexpr int LPC = 16, RPL = SV / LPC, CPP = 512 / LPC, NP = SV / CPP;
     const int t = threadIdx.x, h = blockIdx.x, hk = h % Hk, wv = t / 64, lc = t % LPC;
     float m[NP][RPL];
@@ -458,7 +461,7 @@ __global__ void __launch_bounds__(512) k_gdn_head_n(int nt, const block_q8_1 * _
         if (t < 3 * SV) {
             float win[8];
             for (int i = 0; i < KC - 1; ++i) win[i] = st[i];
-            win[KC - 1] = qkv[(int64_t) tk * conv_dim + ch];
+            win[KC - 1] = qkv[(int64_t) tk * qst + ch];
             float s = 0.0f;
             for (int i = 0; i < KC; ++i) s += win[i] * cw[ch * KC + i];
             const float o = s / (1.0f + expf(-s));
@@ -528,7 +531,7 @@ __global__ void __launch_bounds__(512) k_gdn_head_n(int nt, const block_q8_1 * _
                 for (int i = 0; i < SV / 64; ++i) ss += red[i];
                 const float sc = rsqrtf(ss / SV + eps);
                 const int i = tk * HS + h * SV + t;
-                const float zz = z[i];
+                const float zz = z[(int64_t) tk * zst + h * SV + t];
                 const float yi = (sc * v * nw[t]) * gdn_gate(zz);
                 y[i] = yi;
                 float amax = fabsf(yi);
@@ -2114,7 +2117,9 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     emb_ = &f.at("token_embd.weight");
     const bool tied = f.find("output.weight") == nullptr;
     const int n_trunk = c.n_layer;
-    const bool drafter = o.load_mtp && !c.has_mtp && !o.mtp_path.empty();
+    // --mtp-file: the MTP block from another GGUF; it replaces a built-in one (the trunk's blk.<n_layer> is then not loaded)
+    const bool ext_head = o.load_mtp && c.has_mtp && !o.mtp_path.empty();
+    const bool drafter = o.load_mtp && !o.mtp_path.empty();
     // MTP verify runs on the default layout (multi-column v4 kernels, ROW with auto rows a block): faster than the
     // all-ROW layout the fork used for MTP (UD d1 49.0 vs 45.2 tok/s), and plain decode keeps its best layout.
     // G9_MULTI=1 restores the all-ROW layout.
@@ -2160,7 +2165,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
             if (ts_rank_ == 1 && (t.name == "output.weight" || t.name == "token_embd.weight")) return true;   // the head: rank 0
             if (t.name == "token_embd.weight") return !tied;
             if (t.name == "per_layer_token_embd.weight") return true;   // qwen4exp n-gram table: host mmap (a split model's file 2)
-            if (!o.load_mtp && t.name.rfind("blk.", 0) == 0 && std::stoi(t.name.substr(4)) >= n_trunk) return true;
+            if ((!o.load_mtp || ext_head) && t.name.rfind("blk.", 0) == 0 && std::stoi(t.name.substr(4)) >= n_trunk) return true;
             return far_layer(t);
         }, true, cut, ts_rank_);
     if (split_) { DevScope d(dev_far_); wf_.load(f, is_mat, [&](const TensorInfo & t) { return !far_layer(t); }); }
@@ -2220,7 +2225,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         mf_->open(o.mtp_path);
         const std::string pre = "blk." + std::to_string(c.n_layer) + ".";
         if (!mf_->find(pre + "nextn.eh_proj.weight")) throw std::runtime_error("qwen35: " + o.mtp_path + " has no " + pre + "nextn block");
-        mw_.load(*mf_, [](const TensorInfo & t) { return t.n_dims >= 2; },
+        mw_.load(*mf_, is_mat,   // the trunk rule (qwen4: the router and the hc norm gammas are arrays)
                  [&](const TensorInfo & t) { return t.name.rfind(pre, 0) != 0; });
         kv_k_[c.n_layer].alloc(qsa_kv_rows(c, o) * c.n_head_kv * kv_rb_);
         kv_v_[c.n_layer].alloc(qsa_kv_rows(c, o) * c.n_head_kv * kv_rb_);
@@ -2228,7 +2233,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     for (int il = 0; il < c.n_layer_all; ++il) {
         DevScope ds(owner(il));
         if (!c.is_recr[il]) {
-            if (il >= c.n_layer && !o.load_mtp) continue;
+            if (il >= c.n_layer && (!o.load_mtp || drafter)) continue;   // drafter: its KV is allocated with mw_
             kv_k_[il].alloc(qsa_kv_rows(c, o) * c.n_head_kv * kv_rb_);
             kv_v_[il].alloc(qsa_kv_rows(c, o) * c.n_head_kv * kv_rb_);
         } else {
@@ -2896,11 +2901,12 @@ void Qwen35::layer_gdn_n(int il, int nt) {
     int r = 0;
     for (int i = 0; i < il; ++i) r += c.is_recr[i] ? 1 : 0;
     float * qkvs = qkvs_.as<float>() + qkvs_per_ * r, * g = gsv_.as<float>() + gsv_per_ * r;
-    static const bool nb = !getenv("G9_GDN_NB") || atoi(getenv("G9_GDN_NB")) != 0;   // 0: k_gdn_head_n (a barrier set a token)
+    // G9_GDN_NB=1: k_gdn_head_nb (the token-independent steps batched): measured slower than k_gdn_head_n on qwen4, opt-in
+    static const bool nb = getenv("G9_GDN_NB") && atoi(getenv("G9_GDN_NB")) != 0;
     // qwen4: qkv and z as one matvec over the merged attn_qkv_gate rows (decode's q4_qkvz shape and S), saved rows
     // C + inner apart, z after each row's qkv. G9_QKVZ_N=0: two matvecs into qkvs (conv_dim apart) and z_
     static const bool qzn = !getenv("G9_QKVZ_N") || atoi(getenv("G9_QKVZ_N")) != 0;
-    const DevMat * Wm = c.qwen4 && nb && qzn ? q4_qkvz_mat(il) : nullptr;
+    const DevMat * Wm = c.qwen4 && qzn ? q4_qkvz_mat(il) : nullptr;
     if (Wm && qkvs_per_ < (size_t) NMAX * Wm->L.N) Wm = nullptr;
     int64_t qst = c.conv_dim(), zst = (int64_t) H * SV;
     float * zp = z_.as<float>();
@@ -2934,9 +2940,9 @@ void Qwen35::layer_gdn_n(int il, int nt) {
     auto * kern = (ff32 ? k_gdn_head_n<128, 2> : fbf ? k_gdn_head_n<128, 1> : k_gdn_head_n<128, 0>);
     kern<<<H, 512, 0, st_>>>(nt, (const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0), E / 32, (int64_t) Wa.L.row_bytes,
         Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkvs, c.conv_dim(), conv_[il].as<float>() + (n_past_ & 1) * half,
-        Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), ssm_[il].as<float>(), z_.as<float>(),
+        Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), ssm_[il].as<float>(), zp,
         Vv(L(il, "ssm_norm.weight")), gn_.as<float>(), (block_q8_1 *) q8b_.p, g, g + NM * Hk * SV, g + NM * (Hk * SV + H * SV),
-        Hk, H, c.eps, 1.0f / sqrtf((float) SV), nullptr);
+        Hk, H, c.eps, 1.0f / sqrtf((float) SV), nullptr, qst, zst);
     }
     const DevMat & Wo = M(L(il, "ssm_out.weight"));
     mv_q8(Wo, 0, q8b_.p, Wo.L.K / QK8, t_.as<float>(), Wo.L.N, nt, st_);
@@ -2987,7 +2993,7 @@ void Qwen35::layer_gdn_pf(int il, int nt) {
         Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkv_.as<float>(), c.conv_dim(), cs + pin * half,
         Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), ssm_[il].as<float>(), z_.as<float>(),
         Vv(L(il, "ssm_norm.weight")), gn_.as<float>(), (block_q8_1 *) q8b_.p, nullptr, nullptr, nullptr,
-        Hk, H, c.eps, 1.0f / sqrtf((float) SV), cs + (pin ^ 1) * half);
+        Hk, H, c.eps, 1.0f / sqrtf((float) SV), cs + (pin ^ 1) * half, 0, 0);
     }
     if (pout == pin) G9_CK(hipMemcpyAsync(cs + pin * half, cs + (pin ^ 1) * half, half * 4, hipMemcpyDeviceToDevice, st_));
     mv(L(il, "ssm_out.weight"), gn_.as<float>(), c.ssm_inner, t_.as<float>(), nt);
