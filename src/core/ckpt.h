@@ -31,6 +31,7 @@ public:
 
 private:
     struct Item { std::vector<int32_t> prefix; void * vram = nullptr; void * host = nullptr; };
+    void * alloc_host();
     void copy_out(void * dst, hipMemcpyKind k, hipStream_t s);
     void copy_in(const void * src, hipMemcpyKind k, hipStream_t s);
     std::vector<StateRegion> regions_;

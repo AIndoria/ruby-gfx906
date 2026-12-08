@@ -36,6 +36,19 @@ void CheckpointStore::copy_in(const void * src, hipMemcpyKind k, hipStream_t s) 
     for (auto & r : regions_) { G9_CK(hipMemcpyAsync(r.dev, p, r.bytes, k, s)); p += r.bytes; }
 }
 
+void * CheckpointStore::alloc_host() {
+    if (per_ > host_budget_ - host_used_) return nullptr;
+    void * p = nullptr;
+    const hipError_t err = hipHostMalloc(&p, per_);
+    if (err == hipErrorOutOfMemory) {
+        (void) hipGetLastError();
+        return nullptr;   // the cgroup or driver may allow less than our cache budget
+    }
+    G9_CK(err);
+    host_used_ += per_;
+    return p;
+}
+
 void CheckpointStore::save(const std::vector<int32_t> & prefix, hipStream_t s) {
     // the same prefix again: refresh it
     for (auto it = items_.begin(); it != items_.end(); ++it)
@@ -46,9 +59,8 @@ void CheckpointStore::save(const std::vector<int32_t> & prefix, hipStream_t s) {
         // demote the least recently used VRAM checkpoint to host (or drop it when the host budget is spent)
         for (auto it = items_.rbegin(); it != items_.rend(); ++it) {
             if (!it->vram) continue;
-            if (host_used_ + per_ <= host_budget_) {
-                G9_CK(hipHostMalloc(&it->host, per_));
-                host_used_ += per_;
+            it->host = alloc_host();
+            if (it->host) {
                 G9_CK(hipMemcpyAsync(it->host, it->vram, per_, hipMemcpyDeviceToHost, s));
                 G9_CK(hipStreamSynchronize(s));
                 free_vram_.push_back(it->vram);
@@ -64,9 +76,7 @@ void CheckpointStore::save(const std::vector<int32_t> & prefix, hipStream_t s) {
         item.vram = free_vram_.back();
         free_vram_.pop_back();
         copy_out(item.vram, hipMemcpyDeviceToDevice, s);
-    } else if (host_used_ + per_ <= host_budget_) {
-        G9_CK(hipHostMalloc(&item.host, per_));
-        host_used_ += per_;
+    } else if ((item.host = alloc_host())) {
         copy_out(item.host, hipMemcpyDeviceToHost, s);
         G9_CK(hipStreamSynchronize(s));
     } else {
