@@ -31,17 +31,22 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
         const int64_t ps = (int64_t) nt * NL;
         float * io = q4_inj(), * inw = hinj_.as<float>() + (size_t) (hinj_p_ ^ 1) * (hinj_.n / 8);
         const float * nw = Vv(p + "norm.weight");
-        const dim3 gd((unsigned) Wd.L.n_rg, 4 * m, nt), gu(E / 64, nt);
+        // hcc_ (decode_batch): columns a block (weights read once for them); 1 everywhere else
+        const int Cw = nt > 1 ? std::min(hcc_, nt) : 1, C = Cw >= 8 ? 8 : Cw >= 4 ? 4 : Cw >= 2 ? 2 : 1, nz = (nt + C - 1) / C;
+        const dim3 gd((unsigned) Wd.L.n_rg, 4 * m, nz), gu(E / 64, nz);
         float * hl = hli_.as<float>(), * sc = hxn_.as<float>(), * xo = xn_.as<float>();
         block_q8_1 * qo = (block_q8_1 *) q8_.p;
         float * inn = inject ? inw : nullptr;
+#define Q4_HC_CASE(M_, C_) \
+            k_q4_hcdown<M_, C_><<<gd, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, R, bo, io, nw, hl, ps, NL, sc, c.eps, nt); \
+            k_q4_hcup<4 * M_, C_><<<gu, 256, 0, st_>>>(Wu.mat(0), Wu.L.rg_bytes, hl, ps, NL, R, bo, io, inn, nw, sc, xo, qo, nt);
+#define Q4_HC_M(M_) case M_: if (C >= 8) { Q4_HC_CASE(M_, 8) } else if (C >= 4) { Q4_HC_CASE(M_, 4) } else if (C >= 2) { Q4_HC_CASE(M_, 2) } \
+                             else { Q4_HC_CASE(M_, 1) } break;
         switch (m) {
-#define Q4_HC_CASE(M_) case M_: \
-            k_q4_hcdown<M_><<<gd, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, R, bo, io, nw, hl, ps, NL, sc, c.eps); \
-            k_q4_hcup<4 * M_><<<gu, 256, 0, st_>>>(Wu.mat(0), Wu.L.rg_bytes, hl, ps, NL, R, bo, io, inn, nw, sc, xo, qo); break;
-        Q4_HC_CASE(1) Q4_HC_CASE(2) Q4_HC_CASE(3) default: Q4_HC_CASE(4)
-#undef Q4_HC_CASE
+        Q4_HC_M(1) Q4_HC_M(2) Q4_HC_M(3) default: Q4_HC_M(4)
         }
+#undef Q4_HC_M
+#undef Q4_HC_CASE
         if (inject) hinj_p_ ^= 1;
         q8_src_ = xn_.as<float>();
         return;
@@ -73,7 +78,7 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
 
 float * Qwen35::q4_stage(int which, int n) {
     if (!pin_) {
-        pin_cap_ = std::max<int>(NMAX, pm_);
+        pin_cap_ = std::max<int>({(int) NMAX, (int) BMAX, pm_});
         G9_CK(hipHostMalloc((void **) &pin_, (size_t) 2 * pin_cap_ * c_.n_embd * 4, hipHostMallocDefault));
         G9_CK(hipEventCreateWithFlags(&pin_ev_, hipEventDisableTiming));
         G9_CK(hipEventRecord(pin_ev_, st_));
@@ -113,7 +118,7 @@ struct Q4HostTime {
 static Q4HostTime q4_ht;
 
 // the table rows of token i of ple_all_ (NP predecessors first): row of head h at rows[h], h < (ngram - 1) heads_per
-static void q4_ple_rows(const QwenConfig & c, const std::vector<int64_t> & all, int i, int64_t * rows) {
+static void q4_ple_rows(const QwenConfig & c, const int64_t * all, int i, int64_t * rows) {
     const int NP = c.ple_ngram - 1, per = c.ple_heads_per;
     const int64_t eos = c.ple_eos;
     int64_t ctx[8];
@@ -156,7 +161,7 @@ void Qwen35::ple_prep(const int32_t * toks, int n) {
         const int nh = (c.ple_ngram - 1) * c.ple_heads_per;
         int64_t rows[64];
         for (int i = 0; i < n; ++i) {
-            q4_ple_rows(c, ple_all_, i, rows);
+            q4_ple_rows(c, ple_all_.data(), i, rows);
             for (int h = 0; h < nh; ++h) {
                 const uintptr_t a = (uintptr_t) (base + (size_t) rows[h] * rb), a0 = a & ~(uintptr_t) (pg - 1);
                 madvise((void *) a0, (a + rb - a0 + pg - 1) & ~(uintptr_t) (pg - 1), MADV_WILLNEED);
@@ -174,8 +179,10 @@ void Qwen35::ple_gather() {
     const size_t rb = ggml_row_size(pemb_t_->type, PD);
     const auto * tr = ggml_get_type_traits(pemb_t_->type);
     int64_t rows[64];
-    for (int i = 0; i < n; ++i) {
-        q4_ple_rows(c, ple_all_, i, rows);
+    const int NP = c.ple_ngram - 1;
+    for (int i = 0; i < n; ++i) {   // decode_batch (ple_B_): column i's own window
+        if (ple_B_) q4_ple_rows(c, ple_bat_.data() + (size_t) i * (NP + 1), 0, rows);
+        else q4_ple_rows(c, ple_all_.data(), i, rows);
         for (int h = 0; h < nh; ++h) {
             float * dst = prow_.data() + (size_t) i * E + (size_t) h * PD;
             const uint8_t * src = base + (size_t) rows[h] * rb;
@@ -186,7 +193,7 @@ void Qwen35::ple_gather() {
     // TODO(perf): random 72-byte reads from an 11.5 GB mmap; upstream prefetches the rows (llama_prefetch_rows)
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     q4_ht.ms += ms; q4_ht.mx = std::max(q4_ht.mx, ms); ++q4_ht.calls; q4_ht.toks += n;
-    ple_n_ = 0;
+    ple_n_ = 0; ple_B_ = 0;
     float * pin = q4_stage(1, n);   // the embedding upload of this token / chunk (queued first) has to be done
     if (pin) {
         memcpy(pin, prow_.data(), (size_t) n * E * 4);
@@ -195,7 +202,7 @@ void Qwen35::ple_gather() {
     } else G9_CK(hipMemcpyAsync(pemb_.p, prow_.data(), (size_t) n * E * 4, hipMemcpyHostToDevice, st_));
 }
 
-void Qwen35::ple_apply(int nt) {
+void Qwen35::ple_apply(int nt, const int * slots) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, HW = c.hcw(), HN = (c.ple_conv - 1) * c.ple_ngram;
     const std::string p = L(c.ple_layer, "ple_");
@@ -204,19 +211,30 @@ void Qwen35::ple_apply(int nt) {
     mv(p + "value.weight", pemb_.as<float>(), E, pval_.as<float>(), nt);
     k_ple_gate<256><<<dim3(c.hc, nt), 256, 0, st_>>>(pkey_.as<float>(), pval_.as<float>(), hres_.as<float>(), Vv(p + "norm_key.weight"),
         Vv(p + "norm_query.weight"), Vv(p + "norm_conv.weight"), pg_.as<float>(), pn_.as<float>(), E, c.eps);
+    if (slots) {   // decode_batch: each column's conv over its own slot's history
+        const int keep = slot_;
+        for (int b = 0; b < nt; ++b) {
+            use_slot(slots[b]);
+            const size_t o = (size_t) b * HW;
+            k_ple_conv<<<(HW + 255) / 256, 256, 0, st_>>>(pn_.as<float>() + o, pg_.as<float>() + o, pconv_.as<float>() + (size_t) pcp_ * HN * HW,
+                Vv(p + "conv1d.weight"), hres_.as<float>() + o, 1, HW, c.ple_conv, c.ple_ngram);
+        }
+        use_slot(keep);
+        return;
+    }
     k_ple_conv<<<(HW + 255) / 256, 256, 0, st_>>>(pn_.as<float>(), pg_.as<float>(), pconv_.as<float>() + (size_t) pcp_ * HN * HW,
         Vv(p + "conv1d.weight"), hres_.as<float>(), nt, HW, c.ple_conv, c.ple_ngram);
 }
 
 // after a committed tokens (decode 1, a prefill chunk, commit(a) of a forward_n): the conv history takes the last rows of
 // pn_ (still the forward_n's: nothing between forward_n and commit runs the PLE layer), the host history the tokens
-void Qwen35::ple_commit(const int32_t * toks, int a) {
+void Qwen35::ple_commit(const int32_t * toks, int a, int col) {
     const QwenConfig & c = c_;
     const int HW = c.hcw(), HN = (c.ple_conv - 1) * c.ple_ngram;
     float * h = pconv_.as<float>();
     const bool home = split_ && !far_;   // the PLE layer's buffers are on the far card
     go_far();
-    k_ple_hist<<<(HW + 255) / 256, 256, 0, st_>>>(h + (size_t) pcp_ * HN * HW, pn_.as<float>(), a, HW, HN, h + (size_t) (pcp_ ^ 1) * HN * HW);
+    k_ple_hist<<<(HW + 255) / 256, 256, 0, st_>>>(h + (size_t) pcp_ * HN * HW, pn_.as<float>() + (size_t) col * HW, a, HW, HN, h + (size_t) (pcp_ ^ 1) * HN * HW);
     if (home) go_home();
     pcp_ ^= 1;
     for (int i = 0; i < a; ++i) {

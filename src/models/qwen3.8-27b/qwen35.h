@@ -199,6 +199,11 @@ private:
         std::vector<DevBuf> kv_k, kv_v, ssm, conv;
         DevBuf hpend, cl;
         int n_past = 0, pos_off = 0;
+        // qwen4: the PLE conv history (+ its half) and token history, the QSA indexer cache, the image pool positions
+        DevBuf pconv, pool_pos;
+        int pcp = 0;
+        std::vector<int32_t> ptok;
+        std::vector<DevBuf> ik, ip;
     };
     std::vector<SlotState> park_;          // n_slots entries; park_[slot_] is empty while slot_ is current
     int slot_ = 0;
@@ -231,6 +236,15 @@ private:
 
     // ---- qwen4exp (QwenConfig::qwen4): qwen4.inc (kernels), qwen4_host.inc (these). DRAFT: one slot, dense QSA (phase 1)
     const float * q4_decode(int token, const float * embd, const int * pos4);
+    // decode_batch for qwen4: the trunk on B columns (hc mixers, MoE, matvecs batched); per column on its slot's state:
+    // the PLE conv / history, the GDN head, the attention (dense or QSA) and the indexer cache (q4_gdn_b, q4_attn_b)
+    const float * q4_decode_batch(const int * slots, const int32_t * toks, int B);
+    void q4_gdn_b(int il, const int * slots, int B);
+    void q4_attn_b(int il, const int * slots, int B);
+    bool q4_attn_dense_b(int il, const int * slots, int B);
+    void q4_attn_col(int il, int col);                           // column col's attention on the current slot (decode()'s launches)
+    std::vector<int64_t> ple_bat_;                               // decode_batch: per column its n-gram window (ngram - 1 history + the token)
+    int ple_B_ = 0;                                              // > 0: ple_gather reads ple_bat_ (B columns), else ple_all_
     void q4_forward_n(const int32_t * toks, int n);
     const float * q4_prefill(const int32_t * toks, int n, bool mtp_pairs, float * all_logits);
     const float * q4_mtp(const float * h, const int32_t * toks, int n, int pos0, bool want_logits, const float * embd);
@@ -246,6 +260,7 @@ private:
     int pin_cap_ = 0;
     void hc_post(int nt);                                        // hres_ += t_ x 2 sigmoid(hinj_)
     float * q4_inj();                                            // the hinj_ half with the latest inject
+    int hcc_ = 1;                                                // hc mixer columns a block (decode_batch sets it; G9_HC_C)
     int hinj_p_ = 0;                                             // hinj_ ping-pong (fused mixer: reads one half, writes the other)
     bool q4_moe(int il, int nt);                                 // the fused decode MoE (qwen4_host.inc); false: not applicable
     float * q4_qkvz(int il);                                     // GDN decode qkv + z in one matvec; returns z (null: not applicable)
@@ -254,8 +269,8 @@ private:
     void ple_gather();                                           // host: hash + gather of ple_all_ -> pemb_ (overlaps layer 0)
     std::vector<int64_t> ple_all_;                               // ngram - 1 history tokens + the ple_n_ pending ones
     int ple_n_ = 0;
-    void ple_apply(int nt);                                      // pemb_ -> hres_ (gate, dilated causal conv)
-    void ple_commit(const int32_t * toks, int a);                // conv history + token history after a committed tokens
+    void ple_apply(int nt, const int * slots = nullptr);         // pemb_ -> hres_ (gate, dilated causal conv); slots: decode_batch columns
+    void ple_commit(const int32_t * toks, int a, int col = 0);   // conv history + token history after a committed tokens (pn_ from column col)
     const float * q4_prefill_image(const float * embd, int nx, int ny, bool mtp_pairs);
     void q4_record_pool_positions(int pbase, int nt);
     DevBuf q4_pool_pos_;   // position of each QSA pool’s first KV row; allocated on first image
