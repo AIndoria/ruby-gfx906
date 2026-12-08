@@ -94,10 +94,12 @@ static __device__ __forceinline__ void q8_1_store8(const float (&y)[8], block_q8
 }
 
 // The wave's weight superblocks are loaded first (before the norm), so their latency hides behind it.
-template <int m>
+// C > 1 (decode_batch): block z runs columns z C .. z C + C - 1 (< nt) one after another on the same weight registers
+// (grid z = ceil(nt / C)); each column's arithmetic is the C = 1 kernel's.
+template <int m, int C = 1>
 __global__ void __launch_bounds__(256) k_q4_hcdown(const uint8_t * __restrict__ Wd, size_t rg_bytes, const float * __restrict__ R,
         const float * __restrict__ bo, const float * __restrict__ inj, const float * __restrict__ w, float * __restrict__ part, int64_t ps,
-        int NL, float * __restrict__ scb, float eps) {
+        int NL, float * __restrict__ scb, float eps, int nt = 1) {
     __shared__ float sh[4];
     constexpr int NSB = Q4_E / 64, NI = (NSB + 4 * m - 1) / (4 * m);   // superblocks of one stream; a wave's count (max)
     const int wave = threadIdx.x / 64, lane = threadIdx.x % 64;
@@ -113,7 +115,9 @@ __global__ void __launch_bounds__(256) k_q4_hcdown(const uint8_t * __restrict__ 
     }
     __shared__ block_q8_1 yq[Q4_E / 32];
     __shared__ float red[4][64];
-    const int t = blockIdx.z, s = blockIdx.y / m, p = blockIdx.y % m, tid = threadIdx.x;
+    for (int ci = 0; ci < C; ++ci) {
+    const int t = blockIdx.z * C + ci, s = blockIdx.y / m, p = blockIdx.y % m, tid = threadIdx.x;
+    if (C > 1) { if (t >= nt) break; if (ci) __syncthreads(); }   // yq / red / sh: the previous column's readers are done
     const float * xr = R + ((int64_t) t * Q4_HC + s) * Q4_E, * wr = w + (int64_t) s * Q4_E;
     const float wi = bo ? 2.0f * (1.0f / (1.0f + expf(-inj[t * Q4_HC + s]))) : 0.0f;
     // thread tid: elements 8 tid .. 8 tid + 7 (x, bo and w all loaded before the reduction)
@@ -155,6 +159,7 @@ __global__ void __launch_bounds__(256) k_q4_hcdown(const uint8_t * __restrict__ 
         const int row = blockIdx.x * 64 + lane;
         if (row < NL) part[blockIdx.y * ps + (int64_t) t * NL + row] = a;
     }
+    }
 }
 
 // k_q4_hcup, grid (E / 64, nt), block 256 (wave s = stream s): lo = (the ks partials summed in order) / hc -> silu -> q8_1
@@ -163,13 +168,14 @@ __global__ void __launch_bounds__(256) k_q4_hcdown(const uint8_t * __restrict__ 
 // down kernel left), xn = sc x w, and the block input x = (sum over s in order of xn sigmoid(gate)) / hc (k_hc_mix's
 // math), fp32 and q8_1.
 // All global loads (weights, the column's R / bo / w, the ks partials) are issued before the first sum.
-template <int ks>
+// C > 1 (decode_batch): block y runs columns y C .. y C + C - 1 (< nt) on the same weight registers, as k_q4_hcdown
+template <int ks, int C = 1>
 __global__ void __launch_bounds__(256) k_q4_hcup(const uint8_t * __restrict__ Wu, size_t rg_bytes, const float * __restrict__ part,
         int64_t ps, int NL, float * __restrict__ R, const float * __restrict__ bo, const float * __restrict__ inj_old, float * __restrict__ inj_new,
-        const float * __restrict__ w, const float * __restrict__ scb, float * __restrict__ xo, block_q8_1 * __restrict__ qo) {
+        const float * __restrict__ w, const float * __restrict__ scb, float * __restrict__ xo, block_q8_1 * __restrict__ qo, int nt = 1) {
     __shared__ block_q8_1 yl[Q4_RK / 32];
     __shared__ float gs[Q4_HC][64];
-    const int t = blockIdx.y, tid = threadIdx.x;
+    const int tid = threadIdx.x;
     const int s = tid / 64, lane = tid % 64, c = blockIdx.x * 64 + lane;
     uint32_t wv[Q4_RK / 64][17];
     {
@@ -177,6 +183,9 @@ __global__ void __launch_bounds__(256) k_q4_hcup(const uint8_t * __restrict__ Wu
 #pragma unroll
         for (int j = 0; j < Q4_RK / 64; ++j) q8v4_load(base + (size_t) j * 17 * 256, lane, wv[j]);
     }
+    for (int ci = 0; ci < C; ++ci) {
+    const int t = blockIdx.y * C + ci;
+    if (C > 1) { if (t >= nt) break; if (ci) __syncthreads(); }   // yl / gs: the previous column's readers are done
     float * xr = R + ((int64_t) t * Q4_HC + s) * Q4_E + c;
     float x = *xr;
     const float bov = bo ? bo[(int64_t) t * Q4_E + c] : 0.0f, wc = w[(int64_t) s * Q4_E + c];
@@ -216,6 +225,7 @@ __global__ void __launch_bounds__(256) k_q4_hcup(const uint8_t * __restrict__ Wu
         a *= 1.0f / (float) Q4_HC;
         xo[(int64_t) t * Q4_E + c] = a;
         q8_1_store(a, qo + (int64_t) t * (Q4_E / 32), c);
+    }
     }
 }
 

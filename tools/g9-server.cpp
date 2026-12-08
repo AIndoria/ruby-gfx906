@@ -5,7 +5,8 @@
 // not). Chat template, tool calls and the reasoning split come from llama.cpp common/chat (Jinja + its output parser
 // + its streaming diffs), so they behave as in llama-server. --slots N (default 1): up to N requests decode at once,
 // each in its own slot with its own KV cache of --ctx tokens (so N x the KV memory), batched in steps of at most
-// --batch-max (default 4) columns; more wait. Throughput is best at up to 4 slots. A slot keeps its tokens; a request
+// --batch-max columns (default 4; Qwen4: the slot count, up to 8); more wait. Throughput is best at up to 4 slots
+// (Qwen4: up to 8). A slot keeps its tokens; a request
 // sharing a prefix continues from it, else the longest saved checkpoint of the slot's recurrent state (taken after
 // each prompt) is restored. --mtp D: a request running alone decodes with MTP (greedy at temperature 0, sampled MTP
 // above); one that shares the GPU with other slots decodes plainly. --mmproj F: image input (OpenAI image_url
@@ -770,7 +771,7 @@ int main(int argc, char ** argv) {
     }
     std::string host = "127.0.0.1", alias, mtp_file, api_key, mmproj;
     int port = 8080, n_ctx = 32768, mtp_d = 0, n_slots = 1, bmax = 4;
-    bool think_default = true, kv_q8 = false, ctx_given = false;
+    bool think_default = true, kv_q8 = false, ctx_given = false, bmax_given = false;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() {
@@ -796,7 +797,7 @@ int main(int argc, char ** argv) {
         else if (a == "--no-think") think_default = false;
         else if (a == "--kv") kv_q8 = next() == "q8_0";
         else if (a == "--slots") n_slots = std::max(1, std::stoi(next()));
-        else if (a == "--batch-max") bmax = std::max(1, std::stoi(next()));
+        else if (a == "--batch-max") { bmax = std::max(1, std::stoi(next())); bmax_given = true; }
         else if (a == "--mmproj") mmproj = next();
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
     }
@@ -815,6 +816,7 @@ int main(int argc, char ** argv) {
             n_ctx = fit_ctx(fit_ink(ff, mc.ink, getenv("G9_INK_UB") ? atoi(getenv("G9_INK_UB")) : InkOptions().n_ubatch, 4, kv_q8),
                             n_ctx, ctx_given, 1, argv[1]);
         }
+        if (mc.arch == Arch::QWEN35 && mc.qwen.qwen4 && !bmax_given) bmax = n_slots;   // Qwen4 batches all its slots (up to 8)
         if (mc.arch == Arch::QWEN35)
             n_ctx = fit_ctx(fit_qwen(ff, mc.qwen, mtp_d > 0, kv_q8, std::max(1, 4 / n_slots), mtp_file), n_ctx, ctx_given, n_slots, argv[1]);
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }

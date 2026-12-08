@@ -206,14 +206,15 @@ __global__ void k_gated_norm(const float * __restrict__ x, const float * __restr
 //     blocks sharing hk never race; q / k state is written by the block with h < Hk
 //  3. l2norm q, k (k_l2norm formula); 4. the step (k_gdn_step math and lane order); 5. rms norm * w * silu(z)
 //     (k_gated_norm), written fp32 and q8_1 (ggml quantize math)
-template <int SV, int BF, bool PF = true>
-__global__ void __launch_bounds__(512) k_gdn_head(const block_q8_1 * __restrict__ xq, const float * __restrict__ xf, const uint8_t * __restrict__ wa,
+// (the body of k_gdn_head's block h, also k_gdn_head_b's)
+template <int SV, int BF, bool PF>
+static __device__ __forceinline__ void gdn_head_body(int h, const block_q8_1 * __restrict__ xq, const float * __restrict__ xf, const uint8_t * __restrict__ wa,
         const uint8_t * __restrict__ wb, int nbE, int64_t rowb, const float * __restrict__ dt, const float * __restrict__ sa,
         const float * __restrict__ qkv, const float * __restrict__ sin, float * __restrict__ sout, const float * __restrict__ cw,
         int KC, int key_dim, float * __restrict__ S, const float * __restrict__ z, const float * __restrict__ nw,
         float * __restrict__ y, block_q8_1 * __restrict__ yq, int Hk, float eps, float scale) {
     __shared__ float sq[SV], sk[SV], sv[SV], so[SV], red[16], gb[2];
-    const int t = threadIdx.x, h = blockIdx.x, hk = h % Hk, wv = t / 64;
+    const int t = threadIdx.x, hk = h % Hk, wv = t / 64;
     // PF: the head's state rows that step 4 reads, loaded first (in flight during steps 1-3; nothing writes them
     // before step 4, which reads the same values)
     constexpr int PLPC = 16, PRPL = SV / PLPC, PNP = SV / (512 / PLPC);
@@ -358,6 +359,30 @@ __global__ void __launch_bounds__(512) k_gdn_head(const block_q8_1 * __restrict_
             if (i % 32 == 0) bq->ds = make_half2(d, d * sum);
         }
     }
+}
+
+template <int SV, int BF, bool PF = true>
+__global__ void __launch_bounds__(512) k_gdn_head(const block_q8_1 * __restrict__ xq, const float * __restrict__ xf, const uint8_t * __restrict__ wa,
+        const uint8_t * __restrict__ wb, int nbE, int64_t rowb, const float * __restrict__ dt, const float * __restrict__ sa,
+        const float * __restrict__ qkv, const float * __restrict__ sin, float * __restrict__ sout, const float * __restrict__ cw,
+        int KC, int key_dim, float * __restrict__ S, const float * __restrict__ z, const float * __restrict__ nw,
+        float * __restrict__ y, block_q8_1 * __restrict__ yq, int Hk, float eps, float scale) {
+    gdn_head_body<SV, BF, PF>(blockIdx.x, xq, xf, wa, wb, nbE, rowb, dt, sa, qkv, sin, sout, cw, KC, key_dim, S, z, nw, y, yq, Hk, eps, scale);
+}
+
+// k_gdn_head for B sequences at once (qwen4 decode_batch, ruby): grid (H, B); block (h, b) is k_gdn_head's block h on
+// column b: its rows of xq / xf / qkv / z / y / yq, and its sequence's conv window (sin -> sout) and state S from the table
+struct GdnBCol { const float * sin; float * sout; float * S; };
+struct GdnBTab { GdnBCol c[8]; };
+template <int SV, int BF, bool PF = true>
+__global__ void __launch_bounds__(512) k_gdn_head_b(GdnBTab tab, const block_q8_1 * __restrict__ xq, const float * __restrict__ xf,
+        const uint8_t * __restrict__ wa, const uint8_t * __restrict__ wb, int nbE, int64_t rowb, const float * __restrict__ dt,
+        const float * __restrict__ sa, const float * __restrict__ qkv, int64_t qs, const float * __restrict__ cw, int KC, int key_dim,
+        const float * __restrict__ z, int64_t zs, const float * __restrict__ nw, float * __restrict__ y, int64_t ys, block_q8_1 * __restrict__ yq,
+        int Hk, float eps, float scale) {
+    const int b = blockIdx.y;
+    gdn_head_body<SV, BF, PF>(blockIdx.x, xq + (int64_t) b * nbE, xf + (int64_t) b * 32 * nbE, wa, wb, nbE, rowb, dt, sa, qkv + b * qs,
+        tab.c[b].sin, tab.c[b].sout, cw, KC, key_dim, tab.c[b].S, z + b * zs, nw, y + b * ys, yq + b * (ys / 32), Hk, eps, scale);
 }
 
 // k_gdn_head over nt (1..NMAX) tokens for forward_n (ruby): per token the same math in the same order; the state is
@@ -1085,7 +1110,7 @@ __global__ void __launch_bounds__(512) k_gdn_commit(const GdnCommitL * __restric
 struct RopeP { float theta_scale; int n_dims; int sec[4]; };
 
 // q: per-head rms norm, imrope; k: per-head rms norm, imrope, -> f16 cache; v -> f16 cache. One block (head_dim) per head.
-__global__ void k_attn_prep(const float * __restrict__ qg, const float * __restrict__ kin, const float * __restrict__ vin,
+static __device__ __forceinline__ void attn_prep_body(const float * __restrict__ qg, const float * __restrict__ kin, const float * __restrict__ vin,
                             const float * __restrict__ qn, const float * __restrict__ kn, float * __restrict__ qout, float * __restrict__ gate,
                             uint8_t * __restrict__ kc, uint8_t * __restrict__ vc, int n_head, int n_head_kv, int hd, float eps,
                             RopeP rp, int p0, int p1, int p2, int p3, int q8, const int * __restrict__ pp = nullptr) {
@@ -1150,6 +1175,13 @@ __global__ void k_attn_prep(const float * __restrict__ qg, const float * __restr
     }
 }
 
+__global__ void k_attn_prep(const float * __restrict__ qg, const float * __restrict__ kin, const float * __restrict__ vin,
+                            const float * __restrict__ qn, const float * __restrict__ kn, float * __restrict__ qout, float * __restrict__ gate,
+                            uint8_t * __restrict__ kc, uint8_t * __restrict__ vc, int n_head, int n_head_kv, int hd, float eps,
+                            RopeP rp, int p0, int p1, int p2, int p3, int q8, const int * __restrict__ pp = nullptr) {
+    attn_prep_body(qg, kin, vin, qn, kn, qout, gate, kc, vc, n_head, n_head_kv, hd, eps, rp, p0, p1, p2, p3, q8, pp);
+}
+
 // plain decode attention: one block (hd threads) per q head; scores in global scratch [n_head][n_ctx]
 __global__ void k_attn_decode(const float * __restrict__ q, const __half * __restrict__ K, const __half * __restrict__ V,
                               const float * __restrict__ gate, float * __restrict__ out, float * __restrict__ scores,
@@ -1197,11 +1229,11 @@ __global__ void k_attn_decode(const float * __restrict__ q, const __half * __res
 // softmax per head (running max m, sum l), then thread d accumulates V[key][d] for every head. Writes acc / m / l per
 // (chunk, q head); k_attn_combine merges the chunks and applies the sigmoid gate. hd == 256.
 template <int G>   // G = gqa (q heads a kv head), a template parameter: runtime guards made the code a maze of branches
-__global__ void __launch_bounds__(256) k_attn_split(const float * __restrict__ q, const __half * __restrict__ K,
-        const __half * __restrict__ V, float * __restrict__ part, int n_kv, int n_head_kv, int CH, float scale, int n_head) {
+static __device__ __forceinline__ void attn_split_body(const float * __restrict__ q, const __half * __restrict__ K,
+        const __half * __restrict__ V, float * __restrict__ part, int n_kv, int n_head_kv, int CH, float scale, int n_head, int kvh, int ch, int nch) {
     constexpr int HD = 256;
     __shared__ float qs[G][HD], sc[G][32], cr[G], ml[G][2];
-    const int kvh = blockIdx.x, ch = blockIdx.y, t = threadIdx.x, key = t >> 3, part8 = t & 7;
+    const int t = threadIdx.x, key = t >> 3, part8 = t & 7;
     for (int i = t; i < G * HD; i += 256) qs[i / HD][i % HD] = q[kvh * G * HD + i];
     if (t < G) { ml[t][0] = -INFINITY; ml[t][1] = 0.0f; }
     float acc[G];
@@ -1268,12 +1300,17 @@ __global__ void __launch_bounds__(256) k_attn_split(const float * __restrict__ q
         }
         __syncthreads();
     }
-    const int nch = gridDim.y;
     float * pa = part + (int64_t) ch * n_head * HD;                                  // acc [chunk][q head][d]
     float * pm = part + (int64_t) nch * n_head * HD + (int64_t) ch * n_head * 2;     // m, l [chunk][q head]
 #pragma unroll
     for (int h = 0; h < G; ++h) pa[(kvh * G + h) * HD + t] = acc[h];
     if (t < G) { pm[(kvh * G + t) * 2] = ml[t][0]; pm[(kvh * G + t) * 2 + 1] = ml[t][1]; }
+}
+
+template <int G>
+__global__ void __launch_bounds__(256) k_attn_split(const float * __restrict__ q, const __half * __restrict__ K,
+        const __half * __restrict__ V, float * __restrict__ part, int n_kv, int n_head_kv, int CH, float scale, int n_head) {
+    attn_split_body<G>(q, K, V, part, n_kv, n_head_kv, CH, scale, n_head, blockIdx.x, blockIdx.y, gridDim.y);
 }
 
 // k_attn_split on the q8_0 KV cache (ruby): rows of 8 fp16 scales + 256 int8. Lane part8 of a key takes the 16-dim
@@ -1765,13 +1802,13 @@ __global__ void __launch_bounds__(256) k_attn_splitq_q8(const float * __restrict
 #define ATTN_NCH_MAX 1024
 #define ATTN_CG 16
 template <int QB, int GW>
-__global__ void __launch_bounds__(QB * GW * 64) k_attn_combine(const float * __restrict__ part, const float * __restrict__ gate,
-                               float * __restrict__ out, int nch, int n_head) {
+static __device__ __forceinline__ void attn_combine_body(const float * __restrict__ part, const float * __restrict__ gate,
+                               float * __restrict__ out, int nch, int n_head, int h, int by) {
     constexpr int HD = 256, BT = QB * GW * 64;
     __shared__ float wsh[ATTN_NCH_MAX], red[ATTN_NCH_MAX], accn[QB][ATTN_CG][64];
     __shared__ int skip[ATTN_NCH_MAX];
-    const int h = blockIdx.x, t = threadIdx.x, lane = t & 63, wv = t >> 6, qb = wv / GW, gs = wv % GW;
-    const int d = (blockIdx.y * QB + qb) * 64 + lane;
+    const int t = threadIdx.x, lane = t & 63, wv = t >> 6, qb = wv / GW, gs = wv % GW;
+    const int d = (by * QB + qb) * 64 + lane;
     const float * pm = part + (int64_t) nch * n_head * HD;
     int P = 1;
     while (P < nch) P <<= 1;
@@ -1832,6 +1869,12 @@ __global__ void __launch_bounds__(QB * GW * 64) k_attn_combine(const float * __r
         const float gg = gate[h * HD + d];
         out[h * HD + d] = (n / den) * (1.0f / (1.0f + expf(-gg)));
     }
+}
+
+template <int QB, int GW>
+__global__ void __launch_bounds__(QB * GW * 64) k_attn_combine(const float * __restrict__ part, const float * __restrict__ gate,
+                               float * __restrict__ out, int nch, int n_head) {
+    attn_combine_body<QB, GW>(part, gate, out, nch, n_head, blockIdx.x, blockIdx.y);
 }
 
 // rows = query tokens x heads. Few rows (decode, MTP 1 verify, a slot): a block a 64-dim quarter, 16 waves over the
@@ -2061,7 +2104,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) 
         if (pemb_t_ && (pemb_t_->ne[0] != c.ple_dim || !ggml_get_type_traits(pemb_t_->type)->to_float))
             throw std::runtime_error("qwen4: per_layer_token_embd row width / type");
         if (pemb_t_) fprintf(stderr, "qwen4: n-gram table %s, %.2f GB (host mmap)\n", pf_ ? pf_->path().c_str() : f.path().c_str(), pemb_t_->nbytes / 1e9);
-        if (o.n_slots > 1) throw std::runtime_error("qwen4: n_slots > 1 not drafted (PLE / indexer state per slot)");
+        if (o.n_slots > 1 && (o.kv_host || qsa_kv_host_env())) throw std::runtime_error("qwen4: host KV (--kv-host, G9_KV_HOST) with more than one slot is not supported");
     }
     const int hd = c.head_dim;
     kvq8_ = o.kv_q8 || (getenv("G9_KV") && !strcmp(getenv("G9_KV"), "q8_0"));
@@ -2179,6 +2222,12 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) 
         };
         same(kv_k_, S.kv_k); same(kv_v_, S.kv_v); same(ssm_, S.ssm); same(conv_, S.conv);
         S.hpend.alloc(hpend_.n); G9_CK(hipMemset(S.hpend.p, 0, S.hpend.n));
+        if (c.qwen4) {   // per-sequence PLE history and indexer cache (images: pool_pos is allocated on the slot's first image)
+            if (pconv_.n) { S.pconv.alloc(pconv_.n); G9_CK(hipMemset(S.pconv.p, 0, S.pconv.n)); }
+            S.pcp = 0;
+            S.ptok.assign(std::max(0, c.ple_ngram - 1), -1);
+            same(ik_, S.ik); same(ip_, S.ip);
+        }
         build_commit_table(S.ssm, S.conv, S.cl);
     }
     reset();
@@ -2206,6 +2255,8 @@ void Qwen35::use_slot(int s) {
     auto swap_in = [&](SlotState & S) {
         std::swap(kv_k_, S.kv_k); std::swap(kv_v_, S.kv_v); std::swap(ssm_, S.ssm); std::swap(conv_, S.conv);
         std::swap(hpend_, S.hpend); std::swap(cl_, S.cl); std::swap(n_past_, S.n_past); std::swap(pos_off_, S.pos_off);
+        std::swap(pconv_, S.pconv); std::swap(pcp_, S.pcp); std::swap(ptok_, S.ptok); std::swap(ik_, S.ik); std::swap(ip_, S.ip);
+        std::swap(q4_pool_pos_, S.pool_pos);
     };
     swap_in(park_[slot_]);   // park the current slot
     swap_in(park_[s]);       // bring s in
@@ -2888,7 +2939,7 @@ const float * Qwen35::decode(int token, const float * embd, const int * pos4in) 
 }
 
 const float * Qwen35::decode_batch(const int * slots, const int32_t * toks, int B) {
-    if (c_.qwen4) throw std::runtime_error("qwen4: decode_batch not drafted (hc residual, PLE per slot)");
+    if (c_.qwen4) return q4_decode_batch(slots, toks, B);
     const QwenConfig & c = c_;
     const int E = c.n_embd;
     if (B < 1 || B > BMAX) throw std::runtime_error("qwen35: decode_batch 1..BMAX slots");
@@ -3136,6 +3187,7 @@ void Qwen35::logits_to_host(float * out) const {
 
 #include "qwen4_host.inc"
 #include "qwen4_qsa.inc"
+#include "qwen4_batch.inc"
 #include "qwen4_vision.inc"
 #include "qwen4_ple_checkpoint.inc"
 
