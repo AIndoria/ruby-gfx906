@@ -799,7 +799,7 @@ template <> struct kq<GGML_TYPE_IQ1_S> {
 };
 template <> struct ktab<GGML_TYPE_IQ1_S> {
     static constexpr int N = G906_IQ_LDS ? 2048 : 0;
-    static __device__ __forceinline__ void fill(int t, int n) { for (int i = t; i < N; i += n) g906_iq1s_tab[i] = iq1s_grid_gpu[i]; }
+    static __device__ __forceinline__ void fill(int t, int n) { for (int i = t; i < N; i += n) g906_iq1s_tab[i] = iq1s_grid_gpu[i]; } static __device__ __forceinline__ void fillv(int t, int n) { g906_copy16(g906_iq1s_tab, iq1s_grid_gpu, 4 * N, t, n); }
 };
 
 // Q2_K: 84-byte super-block (scales[16]: low nibble scale, high nibble min of 16 weights; qs[64]; d, dmin). Weight
