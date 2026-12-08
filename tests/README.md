@@ -1,8 +1,8 @@
 # Release gate
 
-`tests/release.sh IMAGE [--prev IMAGE] [--quick]` decides whether an image can ship. Run it through gpuq on one GPU:
+`tests/release.sh IMAGE [--prev IMAGE] [--quick]` decides whether an image can ship. Run it through gpuq (on both GPUs: the split layer needs two):
 
-    gpuq add -n gate --gpu 1 -- tests/release.sh ghcr.io/g0ldd1/ruby-gfx906:1.1.9-rc --prev ghcr.io/g0ldd1/ruby-gfx906:1.1.8
+    gpuq add -n gate --gpus 0,1 -- tests/release.sh ghcr.io/g0ldd1/ruby-gfx906:1.1.9-rc --prev ghcr.io/g0ldd1/ruby-gfx906:1.1.8
 
 It writes `tests/out/<image>-<time>/SUMMARY.txt` (one PASS / FAIL / WAIVED line a check) and `results.jsonl`, and exits
 non-zero if anything failed. No tag without a green SUMMARY in the release notes.
@@ -13,7 +13,16 @@ non-zero if anything failed. No tag without a green SUMMARY in the release notes
 | B | what is in the image: binaries, every `tune/*.tune` of the tree, entrypoint, labels |
 | C | per model (`tests/models.conf`): golden replies at temperature 0, streamed = non-streamed, no special tokens or tool markup, finish reason, usage, thinking on, `/`, `/health`, `/v1/models`, `/metrics`, error format, keep-alive, a client hanging up mid-stream |
 | F | the server log: the tune table loaded when the tree has one, no errors or warnings |
-| D–I | tool calls, vision, numerics, speed, long context: not written yet (the gate fails until they are) |
+| D | per model, image and `--prev` one after the other: `tools.py` (287 tool-call requests: schemas, values, agent loops; no more failures than the last release), `agent.py` (answer, streamed call, answer after the tool result), `sdk.mjs` (the OpenAI JS SDK pi uses) |
+| E | per model with a projector (`tests/gate.conf`): one image, two images, image after and before a long text; replies equal to the last release |
+| G | greedy text equal to the last release, `--check-n`, short KLD under the bound in `gate.conf` |
+| H | pp512 and decode at MTP 0 and 1 on a cool GPU, best of two each; 5 % or more below the last release fails |
+| I | Qwen4: a ~200K-token streamed prompt with host KV (keep-alives, no silence over 25 s), a 4-slot soak (concurrent replies equal to solo ones) |
+
+| S | layer split (`G9_SPLIT=1,0`) with both cards capped at 16 GB (`G9_VRAM_LIMIT_GB=16`): C's golden replies for Qwen3.8 and Qwen4 (Qwen4 Q4_K_XL needs both cards at 16 GB) |
+
+`--quick` runs A, B, C and F (about 25 min). The full gate needs `--prev` and runs everything (a few hours). D and I
+need node and the OpenAI JS SDK (`G9_TEST_NODE`, `G9_TEST_OPENAI`).
 
 Rules:
 

@@ -51,6 +51,7 @@ const float * Qwen35::q4_decode_batch(const int * slots, const int32_t * toks, i
     }
     const int keep = slot_;
     for (int b = 0; b < B; ++b) embed_row(f_, *emb_, toks[b], hrow_.data() + (size_t) b * E);
+    go_far();   // layer split: the first layers' card (no-op on one card)
     q4_embed(hrow_.data(), B);
     struct Cols { int & m; int v; Cols(int & m_, int nv) : m(m_), v(m_) { m = nv; } ~Cols() { m = v; } } cols(mv_cols_, BMAX);
     static const int hcc = getenv("G9_HC_C") ? std::max(1, atoi(getenv("G9_HC_C"))) : 2;   // hc mixer columns a block
@@ -85,6 +86,11 @@ const float * Qwen35::q4_decode_batch(const int * slots, const int32_t * toks, i
     const float * pend = nullptr;
     for (int il = 0; il < c.n_layer; ++il) {
         if (il == c.ple_layer) { if (pend) hc_post(B); pend = nullptr; ple_apply(B, slots); }
+        if (split_ && il == split_) {   // the combine first, then the hc residual crosses (as q4_body)
+            if (pend) hc_post(B);
+            pend = nullptr;
+            hop(hres_, (size_t) B * HW * 4);
+        }
         hc_pre(L(il, "hc_attn_"), hres_.as<float>(), B, true, pend);
         if (c.is_recr[il]) q4_gdn_b(il, slots, B);
         else q4_attn_b(il, slots, B);

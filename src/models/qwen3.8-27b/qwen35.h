@@ -159,6 +159,7 @@ private:
     int pos_off_ = 0;                      // RoPE position - KV row (images)
     const int * img_pos_ = nullptr;        // device, 4 ints a token: per-token M-RoPE positions of the current chunk (prefill_embd)
     DevBuf posb_;                          // img_pos_ storage
+    void set_img_pos(const void * host, size_t bytes);   // upload a chunk's positions (both cards on a layer split)
 
     // per layer state
     std::vector<DevBuf> kv_k_, kv_v_;      // f16 [n_ctx][n_head_kv][head_dim], attention layers
@@ -197,10 +198,10 @@ private:
     std::set<int> moe_checked_;            // the layers G9_MOE_CHECK has checked
     struct SlotState {                     // a parked slot's sequence state (the current slot's lives in the members)
         std::vector<DevBuf> kv_k, kv_v, ssm, conv;
-        DevBuf hpend, cl;
+        DevBuf hpend, cl, alt_cl;          // alt_cl: layer split, the far card's commit table
         int n_past = 0, pos_off = 0;
         // qwen4: the PLE conv history (+ its half) and token history, the QSA indexer cache, the image pool positions
-        DevBuf pconv, pool_pos;
+        DevBuf pconv, pool_pos, pool_pos_alt;
         int pcp = 0;
         std::vector<int32_t> ptok;
         std::vector<DevBuf> ik, ip;
@@ -229,7 +230,9 @@ private:
     void swap_side();
     void go_far() { if (split_ && !far_) swap_side(); }
     void go_home() { if (split_ && far_) swap_side(); }
-    hipStream_t far_st() const { return far_ ? st_ : alt_st_; }   // the far card's stream, whichever side is active
+    hipStream_t far_st() const { return far_ ? st_ : alt_st_; }
+    hipStream_t lst(int il) const { return !split_ || (owner(il) == dev_far_) == far_ ? st_ : alt_st_; }   // layer il's card's stream
+    void sync_both() { G9_CK(hipStreamSynchronize(st_)); if (split_) G9_CK(hipStreamSynchronize(alt_st_)); }   // the far card's stream, whichever side is active
     void hop(DevBuf & b, size_t bytes);    // on the far side: b's first bytes to home's b, home becomes current
     void hop_x(const float * pend, int nt); // qwen35: add the pending FFN output, hop xres_
     void zero_state(std::vector<DevBuf> & v);   // per-layer buffers on their cards (stream-ordered on one card)
@@ -273,6 +276,7 @@ private:
     void ple_commit(const int32_t * toks, int a, int col = 0);   // conv history + token history after a committed tokens (pn_ from column col)
     const float * q4_prefill_image(const float * embd, int nx, int ny, bool mtp_pairs);
     void q4_record_pool_positions(int pbase, int nt);
+    DevBuf q4_pool_pos_alt_;   // layer split: the other card's copy (swap_side swaps them)
     DevBuf q4_pool_pos_;   // position of each QSA pool’s first KV row; allocated on first image
     void qsa_index(int il, int nt, int pbase);                   // indexer cache: raw + pooled keys (phase 2 groundwork)
     std::unique_ptr<GGUFFile> pf_;                               // the file holding per_layer_token_embd (null: the model file)

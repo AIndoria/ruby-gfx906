@@ -435,11 +435,12 @@ void Qwen35::qsa_init(const QwenOptions & o, size_t NB) {
         if (!kv_k_[il].n) continue;
         auto hal = [&](size_t n) {
             void * p = nullptr;
-            G9_CK(hipHostMalloc(&p, n, hipHostMallocDefault));
+            G9_CK(hipHostMalloc(&p, n, split_ ? hipHostMallocPortable | hipHostMallocMapped : hipHostMallocDefault));   // split: both cards read it
             host += n;
             return (uint8_t *) p;
         };
         hk_[il] = hal((size_t) o.n_ctx * rowb); hv_[il] = hal((size_t) o.n_ctx * rowb); hik_[il] = hal((size_t) o.n_ctx * DI * 2);
+        DevScope ds(owner(il));   // layer split: the layer's tables on its card
         void * d = nullptr;
         G9_CK(hipHostGetDevicePointer(&d, hk_[il], 0)); hkd_[il] = (uint8_t *) d;
         G9_CK(hipHostGetDevicePointer(&d, hv_[il], 0)); hvd_[il] = (uint8_t *) d;
@@ -468,12 +469,17 @@ void Qwen35::kvh_reset() {
     hc_ = 0;
     for (size_t il = 0; il < kmap_.size(); ++il) {
         if (!kmap_[il].p) continue;
-        G9_CK(hipMemsetAsync(kmap_[il].p, 0xff, kmap_[il].n, st_));
-        G9_CK(hipMemsetAsync(krev_[il].p, 0xff, krev_[il].n, st_));
-        G9_CK(hipMemsetAsync(kstamp_[il].p, 0xff, kstamp_[il].n, st_));
+        hipStream_t s = lst((int) il);
+        G9_CK(hipMemsetAsync(kmap_[il].p, 0xff, kmap_[il].n, s));
+        G9_CK(hipMemsetAsync(krev_[il].p, 0xff, krev_[il].n, s));
+        G9_CK(hipMemsetAsync(kstamp_[il].p, 0xff, kstamp_[il].n, s));
     }
-    G9_CK(hipMemsetAsync(kneed_.p, 0xff, kneed_.n, st_));
-    G9_CK(hipMemsetAsync(kst_.p, 0, kst_.n, st_));
+    for (int side = 0; side < (split_ ? 2 : 1); ++side) {   // the scratch: each card's copy
+        if (side) swap_side();
+        G9_CK(hipMemsetAsync(kneed_.p, 0xff, kneed_.n, st_));
+        G9_CK(hipMemsetAsync(kst_.p, 0, kst_.n, st_));
+        if (side) swap_side();
+    }
     kstep_ = 0;
 }
 
@@ -485,9 +491,10 @@ void Qwen35::kvh_flush() {
         const size_t r = (size_t) (hc_ % qsa_W_);
         for (size_t il = 0; il < kv_k_.size(); ++il) {
             if (!hk_[il]) continue;
-            G9_CK(hipMemcpyAsync(hk_[il] + (size_t) hc_ * rowb, (uint8_t *) kv_k_[il].p + r * rowb, (size_t) qsa_H_ * rowb, hipMemcpyDeviceToHost, st_));
-            G9_CK(hipMemcpyAsync(hv_[il] + (size_t) hc_ * rowb, (uint8_t *) kv_v_[il].p + r * rowb, (size_t) qsa_H_ * rowb, hipMemcpyDeviceToHost, st_));
-            G9_CK(hipMemcpyAsync(hik_[il] + (size_t) hc_ * ib, (uint8_t *) ik_[il].p + r * ib, (size_t) qsa_H_ * ib, hipMemcpyDeviceToHost, st_));
+            hipStream_t s = lst((int) il);
+            G9_CK(hipMemcpyAsync(hk_[il] + (size_t) hc_ * rowb, (uint8_t *) kv_k_[il].p + r * rowb, (size_t) qsa_H_ * rowb, hipMemcpyDeviceToHost, s));
+            G9_CK(hipMemcpyAsync(hv_[il] + (size_t) hc_ * rowb, (uint8_t *) kv_v_[il].p + r * rowb, (size_t) qsa_H_ * rowb, hipMemcpyDeviceToHost, s));
+            G9_CK(hipMemcpyAsync(hik_[il] + (size_t) hc_ * ib, (uint8_t *) ik_[il].p + r * ib, (size_t) qsa_H_ * ib, hipMemcpyDeviceToHost, s));
         }
         hc_ += qsa_H_;
     }
@@ -502,25 +509,27 @@ void Qwen35::kvh_rewind(int n) {
     const size_t rowb = (size_t) c_.n_head_kv * kv_rb_, ib = (size_t) c_.idx_dim * 2;
     for (size_t il = 0; il < kv_k_.size(); ++il) {
         if (!hk_[il]) continue;
+        hipStream_t s = lst((int) il);
+        DevScope ds(split_ ? owner((int) il) : -1);   // the kernel launches on the layer's card
         for (int r0 = hn; r0 < hc_; r0 += qsa_H_) {   // H divides W: a segment never wraps
             const size_t r = (size_t) (r0 % qsa_W_);
-            G9_CK(hipMemcpyAsync((uint8_t *) kv_k_[il].p + r * rowb, hk_[il] + (size_t) r0 * rowb, (size_t) qsa_H_ * rowb, hipMemcpyHostToDevice, st_));
-            G9_CK(hipMemcpyAsync((uint8_t *) kv_v_[il].p + r * rowb, hv_[il] + (size_t) r0 * rowb, (size_t) qsa_H_ * rowb, hipMemcpyHostToDevice, st_));
-            G9_CK(hipMemcpyAsync((uint8_t *) ik_[il].p + r * ib, hik_[il] + (size_t) r0 * ib, (size_t) qsa_H_ * ib, hipMemcpyHostToDevice, st_));
+            G9_CK(hipMemcpyAsync((uint8_t *) kv_k_[il].p + r * rowb, hk_[il] + (size_t) r0 * rowb, (size_t) qsa_H_ * rowb, hipMemcpyHostToDevice, s));
+            G9_CK(hipMemcpyAsync((uint8_t *) kv_v_[il].p + r * rowb, hv_[il] + (size_t) r0 * rowb, (size_t) qsa_H_ * rowb, hipMemcpyHostToDevice, s));
+            G9_CK(hipMemcpyAsync((uint8_t *) ik_[il].p + r * ib, hik_[il] + (size_t) r0 * ib, (size_t) qsa_H_ * ib, hipMemcpyHostToDevice, s));
         }
-        k_kvh_drop<<<(qsa_S_ + 255) / 256, 256, 0, st_>>>(kmap_[il].as<int>(), krev_[il].as<int>(), qsa_S_, hn / c_.idx_pool);
+        k_kvh_drop<<<(qsa_S_ + 255) / 256, 256, 0, s>>>(kmap_[il].as<int>(), krev_[il].as<int>(), qsa_S_, hn / c_.idx_pool);
     }
     hc_ = hn;
-    G9_CK(hipStreamSynchronize(st_));
+    sync_both();
 }
 
 // bench_depth under QSA: n zero rows (K / V, raw and pooled indexer keys; host KV: host RAM too)
 void Qwen35::qsa_bench_depth(int n) {
-    for (auto & b : ik_) if (b.p) G9_CK(hipMemsetAsync(b.p, 0, b.n, st_));
-    for (auto & b : ip_) if (b.p) G9_CK(hipMemsetAsync(b.p, 0, b.n, st_));
+    for (size_t il = 0; il < ik_.size(); ++il) if (ik_[il].p) G9_CK(hipMemsetAsync(ik_[il].p, 0, ik_[il].n, lst((int) il)));
+    for (size_t il = 0; il < ip_.size(); ++il) if (ip_[il].p) G9_CK(hipMemsetAsync(ip_[il].p, 0, ip_[il].n, lst((int) il)));
     if (!kvh_) return;
     const size_t rowb = (size_t) c_.n_head_kv * kv_rb_, ib = (size_t) c_.idx_dim * 2;
-    G9_CK(hipStreamSynchronize(st_));
+    sync_both();
     for (size_t il = 0; il < kv_k_.size(); ++il) {
         if (!hk_[il]) continue;
         memset(hk_[il], 0, (size_t) n * rowb); memset(hv_[il], 0, (size_t) n * rowb); memset(hik_[il], 0, (size_t) n * ib);

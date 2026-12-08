@@ -57,6 +57,5 @@ while read -r name dir file env; do
 done < <(models_conf)
 
 [ $QUICK = 1 ] && finish
-layer D "tool calls, vision, numerics, speed, long context: not in the suite yet (plans/release-test-suite.md)"
-res D-I.pending FAIL "layers D-I are not written yet: run the old chain (scratch/test1NN.sh) and say so in the notes"
+. "$T/full.sh"   # layers D-I
 finish

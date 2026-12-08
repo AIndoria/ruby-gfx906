@@ -1,0 +1,160 @@
+# tests/full.sh: layers D-I of tests/release.sh (sourced). Every comparison is with --prev on this machine, this
+# session: the same request, the same model, the two images one after the other.
+#   D. tool calls: tools.py (287 requests: schemas, values, multi-turn loops), agent.py, the OpenAI SDK checks
+#   E. vision: four fixed image requests (vision.py), replies equal to the previous release's
+#   G. numerics: greedy text equal to the previous release's, --check-n, short KLD under gate.conf's bound
+#   H. speed (cool GPU): pp512, decode at MTP 0 and 1; -5 % or worse than the previous release is a FAIL
+#   I. long context and load: a ~200K-token streamed prompt with keep-alives (host KV), a slots soak (solo == concurrent)
+GATE=$T/gate.conf; [ -f "$T/gate.local" ] && GATE=$T/gate.local
+KLDD=${G9_KLD:-$HOME/LLMs/gfx906-engine/kld}
+NODE=${G9_TEST_NODE:-$(command -v node || echo $HOME/.local/opt/node/bin/node)}
+export G9_TEST_OPENAI=${G9_TEST_OPENAI:-$HOME/.local/opt/node/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/openai/index.mjs}
+[ -x build/bin/g9-kld ] || bash scripts/build.sh g9-kld > "$OUT/G-build.log" 2>&1 || res G.build FAIL "g9-kld did not build (G-build.log)"
+gate() { awk -v n="$1" -v c="$2" '$1 == n { print $c }' "$GATE"; }
+if [ -z "$PREV" ]; then res full.prev FAIL "layers D-I compare with the last release: pass --prev IMAGE"; finish; fi
+docker image inspect "$PREV" > /dev/null 2>&1 || { res full.prev FAIL "no image $PREV"; finish; }
+[ -x "$NODE" ] && [ -f "$G9_TEST_OPENAI" ] || res D.sdk.setup FAIL "node ($NODE) or the OpenAI SDK (G9_TEST_OPENAI=$G9_TEST_OPENAI) missing"
+gen() {   # gen WHICH(cur|prev) MODELPATH ARGS...: g9-gen from the image, the model's folder at /models
+  local im=$IMG; [ "$1" = prev ] && im=$PREV; local m=$2; shift 2
+  timeout 1800 docker run --rm --label ruby.test=1 --device=/dev/kfd --device=/dev/dri --group-add video --group-add "$(getent group render | cut -d: -f3)" \
+    --security-opt seccomp=unconfined -v "$(dirname "$m"):/models:ro" "$im" g9-gen "/models/$(basename "$m")" "$@" < /dev/null
+}
+cool() {   # wait (up to 10 min) for the GPU edge under 45 C: speed numbers come from a cool card
+  local c h i; c=$(gpu_card); h=$(ls "$c"/hwmon/hwmon*/temp1_input 2>/dev/null | head -1); [ -n "$h" ] || return 0
+  for i in $(seq 120); do [ "$(cat "$h")" -lt 45000 ] && return 0; sleep 5; done
+}
+cmpjson() {   # cmpjson CHECK A.json B.json: PASS if every reply is equal
+  python3 -I - "$@" <<'PY'
+import json, sys
+c, a, b = sys.argv[1], sys.argv[2], sys.argv[3]
+try: A = json.load(open(a)); B = json.load(open(b))
+except Exception as e: print("FAIL %s cannot read %s" % (c, e)); sys.exit()
+bad = [k for k in B if A.get(k) != B[k]]
+print(("PASS %s all %d replies equal to the previous release" % (c, len(B))) if not bad else
+      ("FAIL %s differ from the previous release: %s; first: %r vs prev %r" % (c, bad, (A.get(bad[0]) or "")[:80], B[bad[0]][:80])))
+PY
+}
+SRV_IMG_SAVE=$IMG
+while read -r name dir file env; do
+  case "$name" in ""|\#*) continue ;; esac
+  [ -z "$ONLY" ] || [[ ",$ONLY," == *",$name,"* ]] || continue
+  M=$(models_dir)/$dir/$file; [ -f "$M" ] || { res D.$name.model FAIL "model file missing: $M"; continue; }
+  mp=$(gate $name 2); kb=$(gate $name 3); kmax=$(gate $name 4)
+
+  layer D "tool calls: $name"
+  for w in cur prev; do
+    IMG=$SRV_IMG_SAVE; [ $w = prev ] && IMG=$PREV
+    if ! srv_start "$name-D-$w" "$(dirname "$M")" "$(basename "$M")" $env; then res D.$name.start-$w FAIL "server did not come up"; srv_stop "$name-D-$w"; continue; fi
+    timeout 5400 python3 -I "$T/tools.py" $PORT "$OUT/D-$name-tools-$w.json" > "$OUT/D-$name-tools-$w.txt" 2>&1
+    timeout 1800 python3 -I "$T/agent.py" $PORT "$OUT" "D-$name-agent-$w" > "$OUT/D-$name-agent-$w.txt" 2>&1
+    [ -x "$NODE" ] && timeout 1800 "$NODE" "$T/sdk.mjs" $PORT > "$OUT/D-$name-sdk-$w.txt" 2>&1
+    srv_stop "$name-D-$w"; gpu_clean "after $name D $w" || break 2
+  done
+  IMG=$SRV_IMG_SAVE
+  fc=$(grep -oE '[0-9]+ FAILED' "$OUT/D-$name-tools-cur.txt" | grep -oE '^[0-9]+'); fp=$(grep -oE '[0-9]+ FAILED' "$OUT/D-$name-tools-prev.txt" | grep -oE '^[0-9]+')
+  if [ -z "$fc" ] || [ -z "$fp" ]; then res D.$name.tools FAIL "no result (cur '${fc}', prev '${fp}'; D-$name-tools-*.txt)"
+  elif [ "$fc" -le "$fp" ]; then res D.$name.tools PASS "$(grep SUM "$OUT/D-$name-tools-cur.txt" | cut -c1-90) (prev: $fp failed)"
+  else res D.$name.tools FAIL "$fc failed, the previous release $fp ($(grep SUM "$OUT/D-$name-tools-cur.txt" | cut -c6-90))"; fi
+  for k in agent sdk; do
+    [ -s "$OUT/D-$name-$k-cur.txt" ] || { res D.$name.$k FAIL "no output (D-$name-$k-cur.txt)"; continue; }
+    while read -r st c detail; do   # a check failing here and on the previous release is not a regression: PASS, noted
+      [ "$st" = FAIL ] && grep -q "^FAIL $c " "$OUT/D-$name-$k-prev.txt" 2>/dev/null && { st=PASS; detail="fails on the previous release too: $detail"; }
+      res "${c/D./D.$name.}" "$st" "$detail"
+    done < <(grep -E '^(PASS|FAIL) ' "$OUT/D-$name-$k-cur.txt")
+  done
+
+  if [ "$mp" != - ] && [ -n "$mp" ]; then
+    layer E "vision: $name"
+    for w in cur prev; do
+      IMG=$SRV_IMG_SAVE; [ $w = prev ] && IMG=$PREV
+      if ! SRV_VOL="-v $(models_dir):/all:ro" srv_start "$name-E-$w" "$(dirname "$M")" "$(basename "$M")" $env MMPROJ="/all/$mp"; then res E.$name.start-$w FAIL "server did not come up"; srv_stop "$name-E-$w"; continue; fi
+      timeout 1800 python3 -I "$T/vision.py" $PORT "$OUT/E-$name-$w.json" "$T/img" > "$OUT/E-$name-$w.txt" 2>&1
+      srv_stop "$name-E-$w"; gpu_clean "after $name E $w" || break 2
+    done
+    IMG=$SRV_IMG_SAVE
+    while read -r st c detail; do res "${c/E./E.$name.}" "$st" "$detail"; done < <(grep -E '^(PASS|FAIL) ' "$OUT/E-$name-cur.txt")
+    read -r st c detail < <(cmpjson E.$name.same-as-prev "$OUT/E-$name-cur.json" "$OUT/E-$name-prev.json"); res "$c" "$st" "$detail"
+  fi
+
+  layer G "numerics: $name"
+  P="The history of the Roman Empire, from the founding of the city to the fall of Constantinople, is long"
+  for w in cur prev; do gen $w "$M" -p "$P" --temp 0 -n 128 --mtp 0 > "$OUT/G-$name-text-$w.txt" 2> "$OUT/G-$name-text-$w.err"; done
+  if [ ! -s "$OUT/G-$name-text-cur.txt" ]; then res G.$name.greedy FAIL "no text (G-$name-text-cur.err)"
+  elif cmp -s "$OUT/G-$name-text-cur.txt" "$OUT/G-$name-text-prev.txt"; then res G.$name.greedy PASS "128 greedy tokens equal to the previous release"
+  else res G.$name.greedy FAIL "greedy text differs from the previous release (G-$name-text-*.txt)"; fi
+  gen cur "$M" -p "$P" --check-n > "$OUT/G-$name-checkn.txt" 2>&1
+  r=$(grep -oE 'check-n:.*' "$OUT/G-$name-checkn.txt" | head -1)
+  [[ "$r" == *PASS* ]] && res G.$name.check-n PASS "$r" || res G.$name.check-n FAIL "${r:-no result} (G-$name-checkn.txt)"
+  if [ "$kb" != - ] && [ -n "$kb" ]; then
+    case "$kb" in /*) ;; *) kb=$KLDD/$kb ;; esac
+    if [ ! -f "$kb" ] || [ ! -x build/bin/g9-kld ]; then res G.$name.kld FAIL "no KLD base $kb or no build/bin/g9-kld"
+    else
+      timeout 3600 bash scripts/run.sh build/bin/g9-kld "$M" "$kb" --chunks 8 > "$OUT/G-$name-kld.txt" 2>&1 < /dev/null
+      k=$(grep -oE 'Mean KLD[^0-9]*[0-9.]+' "$OUT/G-$name-kld.txt" | grep -oE '[0-9.]+$' | head -1)
+      if [ -z "$k" ]; then res G.$name.kld FAIL "no Mean KLD (G-$name-kld.txt)"
+      elif [ $BLESS = 1 ]; then res G.$name.kld PASS "mean KLD $k (bless: put $(python3 -c "print(round($k*1.05+0.0002,6))") in gate.conf)"
+      elif [ "$kmax" = - ] || [ -z "$kmax" ]; then res G.$name.kld FAIL "mean KLD $k, but gate.conf has no bound for $name (run with --bless)"
+      elif python3 -c "import sys; sys.exit(0 if $k <= $kmax else 1)"; then res G.$name.kld PASS "mean KLD $k (bound $kmax)"
+      else res G.$name.kld FAIL "mean KLD $k over the bound $kmax"; fi
+    fi
+  fi
+
+  layer H "speed (cool GPU): $name"
+  for run in pp:"--pp 512" d0:"-p \"$P\" --temp 0 -n 256 --mtp 0" d1:"-p \"$P\" --temp 0 -n 256 --mtp 1"; do
+    t=${run%%:*}; a=${run#*:}
+    for w in cur prev cur prev; do cool; eval gen $w "\"$M\"" $a >> "$OUT/H-$name-$t-$w.txt" 2>&1; done
+    sc=$(grep -oE '\(([0-9.]+) tok/s\)' "$OUT/H-$name-$t-cur.txt" | tail -n +1 | grep -oE '[0-9.]+' ); sp=$(grep -oE '\(([0-9.]+) tok/s\)' "$OUT/H-$name-$t-prev.txt" | grep -oE '[0-9.]+')
+    [ $t = pp ] || { sc=$(grep -oE 'decode [0-9]+ tokens [0-9.]+ s \([0-9.]+ tok/s\)' "$OUT/H-$name-$t-cur.txt" | grep -oE '[0-9.]+ tok/s' | grep -oE '[0-9.]+');
+                     sp=$(grep -oE 'decode [0-9]+ tokens [0-9.]+ s \([0-9.]+ tok/s\)' "$OUT/H-$name-$t-prev.txt" | grep -oE '[0-9.]+ tok/s' | grep -oE '[0-9.]+'); }
+    read -r st d < <(python3 -I - "$sc" "$sp" <<'PY'
+import sys
+c = [float(x) for x in sys.argv[1].split()]; p = [float(x) for x in sys.argv[2].split()]
+if not c or not p: print("FAIL no numbers (cur %s, prev %s)" % (c, p)); sys.exit()
+mc, mp = max(c), max(p); r = mc / mp - 1
+st = "FAIL" if r < -0.05 else "PASS"
+print("%s %.1f tok/s vs %.1f the previous release (%+.1f %%%s)" % (st, mc, mp, 100 * r, ", over -3 %: look at it" if -0.05 <= r < -0.03 else ""))
+PY
+)
+    res H.$name.$t "$st" "$d"
+  done
+  gpu_clean "after $name G/H" || break
+done < <(models_conf)
+IMG=$SRV_IMG_SAVE
+
+layer I "long context and load (Qwen4)"
+read -r _ dir file env < <(models_conf | awk '$1 == "qwen4"')
+M=$(models_dir)/$dir/$file
+if [ ! -f "$M" ]; then res I.model FAIL "no qwen4 model in models.conf"
+else
+  if srv_start qwen4-I-long "$(dirname "$M")" "$(basename "$M")" $env CTX=262144 G9_KV_HOST=1; then
+    if [ -x "$NODE" ]; then
+      timeout 3600 "$NODE" "$T/longka.mjs" $PORT "$T/longprompt.txt" 37 > "$OUT/I-long.txt" 2>&1
+      read -r st c d < <(grep -E '^(PASS|FAIL) ' "$OUT/I-long.txt"); res "${c:-I.long-keepalive}" "${st:-FAIL}" "${d:-no result (I-long.txt)}"
+    else res I.long-keepalive FAIL "no node"; fi
+  else res I.long.start FAIL "server did not come up with CTX=262144 G9_KV_HOST=1"; fi
+  srv_stop qwen4-I-long; gpu_clean "after I long" || finish
+  if srv_start qwen4-I-soak "$(dirname "$M")" "$(basename "$M")" $env CTX=16384 SLOTS=4; then
+    timeout 3600 python3 -I "$T/soak.py" $PORT "$OUT/I-soak.json" 48 4 "$T/longprompt.txt" > "$OUT/I-soak.txt" 2>&1
+    l=$(grep -E '^soak:' "$OUT/I-soak.txt")
+    [[ "$l" == *" 0 failures, 0 text mismatches"* ]] && res I.soak PASS "$l" || res I.soak FAIL "${l:-no result} (I-soak.txt)"
+  else res I.soak.start FAIL "server did not come up with SLOTS=4"; fi
+  srv_stop qwen4-I-soak; gpu_clean "after I soak" || finish
+fi
+
+layer S "layer split: two cards capped at 16 GB each, golden replies as in C (Qwen3.8, Qwen4)"
+if [ "$(echo "${ROCR_VISIBLE_DEVICES:-}" | tr , "\n" | grep -c .)" -lt 2 ]; then
+  res S.gpus FAIL "the split layer needs two GPUs: run the gate with gpuq --gpus 0,1"
+else
+  for name in qwen38 qwen4; do
+    [ -z "$ONLY" ] || [[ ",$ONLY," == *",$name,"* ]] || continue
+    read -r _ dir file env < <(models_conf | awk -v n=$name "\$1 == n")
+    M=$(models_dir)/$dir/$file; [ -f "$M" ] || { res S.$name.model FAIL "model file missing: $M"; continue; }
+    if ! srv_start "$name-S" "$(dirname "$M")" "$(basename "$M")" $env G9_SPLIT=1,0 G9_VRAM_LIMIT_GB=16; then
+      res S.$name.start FAIL "split server did not come up ($name-S-server.log)"; srv_stop "$name-S"; continue; fi
+    python3 -I "$T/contract.py" $PORT "$name" "$T/golden/$name.json" "$OUT" | while read -r st c detail; do res "${c/C./S.}" "$st" "$detail"; done
+    srv_stop "$name-S"
+    l=$(grep -E "layer split: layers" "$OUT/$name-S-server.log" | head -1)
+    [ -n "$l" ] && res S.$name.on PASS "$l" || res S.$name.on FAIL "the server did not split ($name-S-server.log)"
+    gpu_clean "after $name S" || break
+  done
+fi
