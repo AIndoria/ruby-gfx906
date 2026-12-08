@@ -7,6 +7,8 @@
 #include <unistd.h>
 #include <stdexcept>
 #include <sstream>
+#include <cstring>
+#include <cstdio>
 
 namespace g9 {
 
@@ -17,6 +19,44 @@ GGUFFile::~GGUFFile() {
     if (fd_ >= 0) close(fd_);
     if (g_) gguf_free(g_);
     if (meta_) ggml_free(meta_);
+    for (auto & e : extra_) {
+        if (e.map) munmap((void *) e.map, e.size);
+        if (e.fd >= 0) close(e.fd);
+        if (e.g) gguf_free(e.g);
+        if (e.meta) ggml_free(e.meta);
+    }
+}
+
+static const uint8_t * map_file(const std::string & path, int & fd, size_t & size) {
+    fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) throw std::runtime_error("gguf: cannot open " + path);
+    struct stat st;
+    fstat(fd, &st);
+    size = (size_t) st.st_size;
+    void * m = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
+    if (m == MAP_FAILED) throw std::runtime_error("gguf: mmap failed " + path);
+    return (const uint8_t *) m;
+}
+
+void GGUFFile::add_tensors(gguf_context * g, ggml_context * meta, size_t size, int file, const std::string & path) {
+    const size_t data_off = gguf_get_data_offset(g);
+    const int64_t n = gguf_get_n_tensors(g);
+    tensors_.reserve(tensors_.size() + n);
+    for (int64_t i = 0; i < n; ++i) {
+        TensorInfo t;
+        t.name = gguf_get_tensor_name(g, i);
+        ggml_tensor * gt = ggml_get_tensor(meta, t.name.c_str());
+        t.type = gt->type;
+        t.n_dims = ggml_n_dims(gt);
+        for (int d = 0; d < 4; ++d) t.ne[d] = gt->ne[d];
+        t.offset = data_off + gguf_get_tensor_offset(g, i);
+        t.nbytes = ggml_nbytes(gt);
+        t.file = file;
+        if (t.offset + t.nbytes > size) throw std::runtime_error("gguf: tensor past end of file: " + t.name + " in " + path);
+        if (idx_.count(t.name)) throw std::runtime_error("gguf: tensor " + t.name + " twice (" + path + ")");
+        idx_[t.name] = tensors_.size();
+        tensors_.push_back(std::move(t));
+    }
 }
 
 void GGUFFile::open(const std::string & path) {
@@ -25,29 +65,33 @@ void GGUFFile::open(const std::string & path) {
     g_ = gguf_init_from_file(path.c_str(), ip);
     if (!g_) throw std::runtime_error("gguf: cannot read " + path);
     arch_ = get_str("general.architecture");
-    fd_ = ::open(path.c_str(), O_RDONLY);
-    if (fd_ < 0) throw std::runtime_error("gguf: cannot open " + path);
-    struct stat st;
-    fstat(fd_, &st);
-    size_ = (size_t) st.st_size;
-    void * m = mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd_, 0);
-    if (m == MAP_FAILED) throw std::runtime_error("gguf: mmap failed " + path);
-    map_ = (const uint8_t *) m;
-    const size_t data_off = gguf_get_data_offset(g_);
-    const int64_t n = gguf_get_n_tensors(g_);
-    tensors_.reserve(n);
-    for (int64_t i = 0; i < n; ++i) {
-        TensorInfo t;
-        t.name = gguf_get_tensor_name(g_, i);
-        ggml_tensor * gt = ggml_get_tensor(meta_, t.name.c_str());
-        t.type = gt->type;
-        t.n_dims = ggml_n_dims(gt);
-        for (int d = 0; d < 4; ++d) t.ne[d] = gt->ne[d];
-        t.offset = data_off + gguf_get_tensor_offset(g_, i);
-        t.nbytes = ggml_nbytes(gt);
-        if (t.offset + t.nbytes > size_) throw std::runtime_error("gguf: tensor past end of file: " + t.name);
-        idx_[t.name] = tensors_.size();
-        tensors_.push_back(std::move(t));
+    map_ = map_file(path, fd_, size_);
+    add_tensors(g_, meta_, size_, 0, path);
+    const int64_t ns = get_int("split.count", 1), no = get_int("split.no", 0);
+    if (ns <= 1) return;
+    // <stem>-00001-of-0000N.gguf (llama.cpp llama_split_path): the others are <stem>-0000k-of-0000N.gguf
+    char tail[32];
+    snprintf(tail, sizeof tail, "-of-%05d.gguf", (int) ns);
+    const size_t tl = strlen(tail);
+    if (path.size() < tl + 6 || path.compare(path.size() - tl, tl, tail) != 0 || path[path.size() - tl - 6] != '-')
+        throw std::runtime_error("gguf: " + path + " is part of a " + std::to_string(ns) + "-file model but not named <stem>-0000k" + tail);
+    const size_t at = path.size() - tl - 5;   // the 5 digits of this file's number
+    if (no != 0) {
+        std::string first = path;
+        first.replace(at, 5, "00001");
+        throw std::runtime_error("gguf: " + path + " is file " + std::to_string(no + 1) + " of " + std::to_string(ns) + ": open " + first);
+    }
+    for (int k = 2; k <= ns; ++k) {
+        std::string p = path;
+        p.replace(at, 5, std::to_string(100000 + k).substr(1));
+        Extra e;
+        gguf_init_params ip2 = {/*no_alloc*/ true, &e.meta};
+        e.g = gguf_init_from_file(p.c_str(), ip2);
+        if (!e.g) throw std::runtime_error("gguf: cannot read " + p + " (file " + std::to_string(k) + " of " + std::to_string(ns) + ")");
+        e.map = map_file(p, e.fd, e.size);
+        extra_.push_back(e);
+        extra_size_ += e.size;
+        add_tensors(e.g, e.meta, e.size, k - 1, p);
     }
 }
 
