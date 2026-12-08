@@ -2364,7 +2364,6 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         } else build_commit_table(S.ssm, S.conv, S.cl);
     }
     if (comm_) ts_hin_.alloc((size_t) std::max<int>(NMAX, pm_) * h_width() * 4);
-    reset();
     if (ts_) {
         const TsRankArg arg{comm_, 1, ts_->comm.dev[1]};
         ts_->peer.reset(new Qwen35(f, c0, o, &arg));
@@ -2376,6 +2375,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         G9_CK(hipSetDevice(ts_dev_));
         ts_->worker = std::make_unique<TsWorker>(p.ts_dev_);
     }
+    reset();   // tensor split: after the peer and its worker exist (reset fans out to both halves)
 }
 
 int Qwen35::build_commit_table(const std::vector<DevBuf> & ssm, const std::vector<DevBuf> & conv, DevBuf & cl, int lo, int hi) {
