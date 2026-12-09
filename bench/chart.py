@@ -174,7 +174,8 @@ def chart(metric, models, t):
 
 
 # The headline chart: the newest same-session Ruby vs llama.cpp pair for each (model, metric, context) below
-HEADLINE = [("Decode", [("Qwen4-35B-A3B-UD-Q4_K_XL", "decode_mtp1", 0, "Decode with MTP"),
+HEADLINE = [("Decode", [("Qwen4-35B-A3B-UD-Q4_K_XL", "server_edit", 0, "Editing, MTP"),
+                        ("Qwen4-35B-A3B-UD-Q4_K_XL", "server_chat", 0, "Chat, MTP"),
                         ("UD-IQ3_XXS", "decode", 0, "Decode"), ("UD-IQ3_XXS", "decode_mtp", 0, "Decode with MTP"),
                         ("Inkling-UD-Q4_K_XL", "decode", 0, "Decode")]),
             ("Prefill", [("Qwen4-35B-A3B-UD-Q4_K_XL", "prefill", 512, "512-token prompt"),
