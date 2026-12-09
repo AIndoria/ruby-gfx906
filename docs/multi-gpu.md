@@ -28,13 +28,22 @@ docker run ... -e G9_SPLIT=1,0:22 ...       # or say where: layers 0-21 on card 
 - No peer-to-peer copies between the cards: state goes through host memory, so it works on boards where one card has a
   small (16 GB) BAR.
 
-Measured on Qwen4-35B-A3B UD-Q4_K_XL, two MI50 32 GB, 2026-12-09, cool cards, current power cap:
+Measured on two MI50 32 GB, 2026-12-09, same session, cool cards, current power cap. Qwen4-35B-A3B UD-Q4_K_XL:
 
 | | One card | Layer split |
 |---|---|---|
 | Prefill, 4,096 tokens | 1,574 tok/s | 2,320 tok/s |
 | Decode, one chat, MTP 1 | 151.6 tok/s | 144.2 tok/s |
 | Server, 8 requests at once (total) | 276 tok/s | 423 tok/s |
+
+Qwen3.8-27B UD-IQ3_XXS:
+
+| | One card | Layer split | Tensor split |
+|---|---|---|---|
+| Prefill, 4,096 tokens | 347 tok/s | 504 tok/s | 446 tok/s |
+| Decode, one chat, MTP 1 | 55.7 tok/s | 57.2 tok/s | 74.7 tok/s |
+| Decode, one chat, no MTP | 39.7 tok/s | 39.0 tok/s | 57.1 tok/s |
+| Server, 4 requests at once (total) | 91.7 tok/s | 101.6 tok/s | 105.7 tok/s |
 
 A single chat does not get faster: each token still passes every layer one after the other. The split pays off for
 long prompts, for several chats at once and for models or contexts that do not fit one card.
@@ -46,7 +55,7 @@ docker run ... -e G9_TSPLIT=0,1 ...         # Qwen3.8-27B: half of every layer o
 ```
 
 Each card reads half of every weight matrix, so a single chat decodes faster on the dense Qwen3.8-27B (UD-IQ3_XXS,
-MTP 1: 58 tok/s on one card, about 72 with the tensor split; measured at the same cap). The two halves are added
+MTP 1: 55.7 tok/s on one card, 74.7 with the tensor split, 1.34x; same session, 2026-12-09). The two halves are added
 after every layer, so the replies are not byte-identical to one card; the release checks hold it to the same KLD bound
 as one card, MTP equal to plain decode, and concurrent replies equal to solo ones.
 
