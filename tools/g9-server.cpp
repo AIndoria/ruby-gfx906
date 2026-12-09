@@ -895,7 +895,7 @@ int main(int argc, char ** argv) {
         res.set_content(s, "text/plain; version=0.0.4");
     });
     svr.Get("/v1/models", [&](const httplib::Request &, httplib::Response & res) {
-        json j = {{"object", "list"}, {"data", json::array({json{{"id", alias}, {"object", "model"}, {"created", (int64_t) time(nullptr)}, {"owned_by", "ruby"}}})}};
+        json j = {{"object", "list"}, {"data", json::array({json{{"id", alias}, {"object", "model"}, {"created", (int64_t) time(nullptr)}, {"owned_by", "ruby"}, {"n_ctx", n_ctx}}})}};
         res.set_content(j.dump(), "application/json");
     });
     svr.Post("/v1/chat/completions", [&](const httplib::Request & rq, httplib::Response & res) {
