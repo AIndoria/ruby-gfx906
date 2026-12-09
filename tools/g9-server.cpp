@@ -504,7 +504,8 @@ private:
         S.t1 = clk::now();
         out.t_prompt = std::chrono::duration<double>(S.t1 - t0).count();
         // ---- the first token
-        S.mode = mtp_d_ > 0 && j.r.sp.temp <= 0.f ? 1 : mtp_d_ > 0 && !getenv("G9_NO_SMTP") ? 2 : 0;
+        // penalties: plain sampling (the MTP paths pick from the logits without the sampler chain)
+        S.mode = j.r.sp.penalties() ? 0 : mtp_d_ > 0 && j.r.sp.temp <= 0.f ? 1 : mtp_d_ > 0 && !getenv("G9_NO_SMTP") ? 2 : 0;
         S.smp = std::make_unique<Sampler>(j.r.sp, m.n_vocab());
         if (j.r.grammar) S.smp->set_tool_grammar(*tx, *j.r.grammar);
         S.mtp_live = S.mode != 0;
@@ -937,6 +938,8 @@ int main(int argc, char ** argv) {
                         "                 [--kv q8_0] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]\n"
                         "                 [--draft-vocab N] [--mtp-gap G] [--video-fps F] [--video-max-frames N] [--video-dir D]\n"
                         "                 [--embed EMB.gguf] [--rerank RERANK.gguf] [--embed-ctx N]\n"
+                        "                 [--temp T] [--top-p P] [--top-k K] [--min-p P] [--presence-penalty P]\n"
+                        "                 [--frequency-penalty P] [--repeat-penalty P] [--repeat-last-n N]   (request defaults)\n"
                         "       g9-server --embed EMB.gguf [--rerank RERANK.gguf] [--host H] [--port P] ...   (embeddings / reranking only)\n");
         return 1;
     }
@@ -946,6 +949,7 @@ int main(int argc, char ** argv) {
     int vocab_arg = -1;
     float gap_arg = -1;
     bool think_default = true, kv_q8 = false, ctx_given = false, bmax_given = false;
+    SamplerParams sp_def;   // --temp ... --repeat-last-n: what a request gets for the fields it leaves out
     g9rag::Rag rag;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -973,6 +977,14 @@ int main(int argc, char ** argv) {
         else if (a == "--no-warmup") setenv("G9_WARMUP", "0", 1);   // no load-time warm-up (Engine / InkEngine warmup)
         else if (a == "--alias") alias = next();
         else if (a == "--no-think") think_default = false;
+        else if (a == "--temp") sp_def.temp = std::stof(next());
+        else if (a == "--top-p") sp_def.top_p = std::stof(next());
+        else if (a == "--top-k") sp_def.top_k = std::stoi(next());
+        else if (a == "--min-p") sp_def.min_p = std::stof(next());
+        else if (a == "--presence-penalty") sp_def.pres_pen = std::stof(next());
+        else if (a == "--frequency-penalty") sp_def.freq_pen = std::stof(next());
+        else if (a == "--repeat-penalty") sp_def.rep_pen = std::stof(next());
+        else if (a == "--repeat-last-n") sp_def.pen_last_n = std::stoi(next());
         else if (a == "--kv") kv_q8 = next() == "q8_0";
         else if (a == "--slots") n_slots = std::max(1, std::stoi(next()));
         else if (a == "--batch-max") { bmax = std::max(1, std::stoi(next())); bmax_given = true; }
@@ -1150,11 +1162,18 @@ int main(int argc, char ** argv) {
     });
 
     // ---- an OpenAI chat body -> Prep (throws on a bad request: the caller answers 400)
-    auto sampler_from = [](const json & body, GenReq & g) {
-        g.sp.temp = body.value("temperature", 0.6f);
-        g.sp.top_p = body.value("top_p", 0.95f);
-        g.sp.top_k = body.value("top_k", 20);
-        g.sp.min_p = body.value("min_p", 0.0f);
+    auto sampler_from = [&sp_def](const json & body, GenReq & g) {
+        g.sp.temp = body.value("temperature", sp_def.temp);
+        g.sp.top_p = body.value("top_p", sp_def.top_p);
+        g.sp.top_k = body.value("top_k", sp_def.top_k);
+        g.sp.min_p = body.value("min_p", sp_def.min_p);
+        g.sp.pres_pen = body.value("presence_penalty", sp_def.pres_pen);
+        g.sp.freq_pen = body.value("frequency_penalty", sp_def.freq_pen);
+        g.sp.rep_pen = body.value("repeat_penalty", body.value("repetition_penalty", sp_def.rep_pen));
+        g.sp.pen_last_n = body.value("repeat_last_n", sp_def.pen_last_n);
+        if (!(g.sp.rep_pen > 0.f)) throw std::invalid_argument("repeat_penalty must be above 0");
+        if (!(std::fabs(g.sp.pres_pen) <= 2.f) || !(std::fabs(g.sp.freq_pen) <= 2.f))
+            throw std::invalid_argument("presence_penalty and frequency_penalty must be between -2 and 2");
         if (body.contains("seed") && body["seed"].is_number_integer()) g.sp.seed = (uint32_t) body["seed"].get<int64_t>();
         g.max_tokens = body.value("max_completion_tokens", body.value("max_tokens", 8192));
         if (g.max_tokens < 1) throw std::invalid_argument("max_tokens must be at least 1");
@@ -1213,16 +1232,25 @@ int main(int argc, char ** argv) {
         in.add_generation_prompt = true;
         in.use_jinja = true;
         in.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
-        bool think = think_default;
-        if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].contains("enable_thinking")) think = body["chat_template_kwargs"]["enable_thinking"].get<bool>();
-        if (body.contains("enable_thinking")) think = body["enable_thinking"].get<bool>();
+        bool think = think_default, think_set = false;   // think_set: the request said (not the server default)
+        if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].contains("enable_thinking")) { think = body["chat_template_kwargs"]["enable_thinking"].get<bool>(); think_set = true; }
+        if (body.contains("enable_thinking")) { think = body["enable_thinking"].get<bool>(); think_set = true; }
         in.enable_thinking = think;
+        json re;
+        if (body.contains("reasoning_effort")) re = body["reasoning_effort"];
+        if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].contains("reasoning_effort")) re = body["chat_template_kwargs"]["reasoning_effort"];
         if (ink_chat) {   // the Inkling template reads reasoning_effort (none .. max or 0 .. 0.99), not enable_thinking
-            json re;
-            if (body.contains("reasoning_effort")) re = body["reasoning_effort"];
-            if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].contains("reasoning_effort")) re = body["chat_template_kwargs"]["reasoning_effort"];
             if (re.is_null() && !think) re = 0;
             if (!re.is_null()) in.chat_template_kwargs["reasoning_effort"] = re.dump();
+        } else if (!re.is_null()) {
+            // other templates: the nearest value this one takes (a template raises on any other); an effort turns
+            // thinking on, none / off turns it off, and a request that says the opposite is a 400
+            if (!re.is_string()) throw std::invalid_argument("reasoning_effort must be a string");
+            const EffortPick e = tx.effort_for(re.get<std::string>());
+            if (think_set && think == e.off)
+                throw std::invalid_argument("enable_thinking " + std::string(think ? "true" : "false") + " conflicts with reasoning_effort " + re.get<std::string>());
+            in.enable_thinking = !e.off;
+            if (!e.value.empty()) in.chat_template_kwargs["reasoning_effort"] = json(e.value).dump();
         }
         const bool ink_tools = ink_chat && !in.tools.empty() && in.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
         // tool_choice required (or one named function): the reply must be a call

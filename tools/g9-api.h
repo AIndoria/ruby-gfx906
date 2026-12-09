@@ -60,7 +60,8 @@ inline void ollama_common(const json & b, json & o) {
     if (b.contains("options")) {
         const json & op = b.at("options");
         if (!op.is_object()) throw bad_request("options must be an object");
-        for (const char * k : {"temperature", "top_p", "top_k", "min_p", "seed"})
+        for (const char * k : {"temperature", "top_p", "top_k", "min_p", "seed", "repeat_penalty", "presence_penalty",
+                               "frequency_penalty", "repeat_last_n"})
             if (op.contains(k) && !op.at(k).is_null()) {
                 if (!op.at(k).is_number()) throw bad_request(std::string("options.") + k + " must be a number");
                 o[k] = op.at(k);

@@ -76,6 +76,54 @@ common_chat_params Text::chat_params(const std::vector<ChatMsg> & msgs, bool add
     return common_chat_templates_apply(tmpl_, in);
 }
 
+static const std::pair<const char *, int> k_effort_ladder[] = {
+    {"none", 0}, {"off", 0}, {"minimal", 1}, {"low", 2}, {"medium", 3}, {"high", 4}, {"xhigh", 5}, {"max", 5}};
+
+static int effort_level(const std::string & v) {
+    for (auto & e : k_effort_ladder) if (v == e.first) return e.second;
+    return -1;
+}
+
+const std::vector<std::string> & Text::effort_values() const {
+    std::call_once(effort_once_, [this] {
+        if (inkling_chat() || common_chat_templates_source(tmpl_).find("reasoning_effort") == std::string::npos) return;
+        for (auto & e : k_effort_ladder) {
+            common_chat_templates_inputs in;
+            common_chat_msg m;
+            m.role = "user";
+            m.content = "hi";
+            in.messages.push_back(m);
+            in.add_generation_prompt = true;
+            in.use_jinja = true;
+            in.enable_thinking = e.second > 0;
+            in.chat_template_kwargs["reasoning_effort"] = std::string("\"") + e.first + "\"";
+            try { common_chat_templates_apply(tmpl_, in); efforts_.push_back(e.first); } catch (const std::exception &) {}
+        }
+    });
+    return efforts_;
+}
+
+EffortPick Text::effort_for(const std::string & want) const {
+    std::string w = want;
+    for (auto & c : w) c = (char) tolower((unsigned char) c);
+    const int lv = effort_level(w);
+    if (lv < 0) throw std::invalid_argument("reasoning_effort must be one of none, minimal, low, medium, high, xhigh, max");
+    const auto & ok = effort_values();
+    EffortPick p;
+    if (lv == 0) {   // thinking off; pass the template's own word for it when it has one (Qwen4: off)
+        p.off = true;
+        for (auto & v : ok) if (effort_level(v) == 0) { p.value = v; break; }
+        return p;
+    }
+    int best = -1;
+    for (auto & v : ok) {   // the nearest level the template takes; a tie goes to the higher one
+        const int l = effort_level(v);
+        if (l <= 0) continue;
+        if (best < 0 || std::abs(l - lv) < std::abs(best - lv) || (std::abs(l - lv) == std::abs(best - lv) && l > best)) { best = l; p.value = v; }
+    }
+    return p;
+}
+
 bool Text::inkling_chat() const {
     const std::string s = common_chat_templates_source(tmpl_);
     return s.find("<|content_thinking|>") != std::string::npos && s.find("reasoning_effort") != std::string::npos;
@@ -215,6 +263,11 @@ std::vector<int32_t> Text::prompt_tokens(const common_chat_params & p) const {
 
 Sampler::Sampler(const SamplerParams & p, int n_vocab) : n_vocab_(n_vocab) {
     chain_ = llama_sampler_chain_init(llama_sampler_chain_default_params());
+    if (p.penalties()) {   // first, so greedy / top-k see the penalised logits; accept() feeds it the reply's tokens
+        pen_ = true;
+        llama_sampler_chain_add(chain_, llama_sampler_init_penalties(n_vocab, p.pen_last_n < 0 ? 1 << 16 : p.pen_last_n, p.rep_pen,
+                                                                     p.freq_pen, p.pres_pen));
+    }
     if (p.temp <= 0.f) {
         llama_sampler_chain_add(chain_, llama_sampler_init_greedy());
     } else {
@@ -226,7 +279,7 @@ Sampler::Sampler(const SamplerParams & p, int n_vocab) : n_vocab_(n_vocab) {
     }
     cand_.resize(sizeof(llama_token_data) * n_vocab);
     k_need_ = p.temp <= 0.f ? 1 : p.top_k > 0 && p.top_k <= 64 ? p.top_k : 0;
-    if (getenv("G9_NO_TOPK")) k_need_ = 0;
+    if (getenv("G9_NO_TOPK") || pen_) k_need_ = 0;   // a penalty can drop a top-k token, so the chain needs them all
 }
 
 Sampler::~Sampler() { if (chain_) llama_sampler_free(chain_); if (gmr_) llama_sampler_free(gmr_); }
@@ -322,6 +375,7 @@ bool Sampler::release_if_cut(int32_t wanted) {
 }
 
 void Sampler::accept(int32_t tok) {
+    if (pen_) llama_sampler_accept(chain_, tok);
     if (gmr_) {
         tail_ += tx_->piece(tok, true);
         if (tail_.size() > 64) tail_.erase(0, tail_.size() - 64);
