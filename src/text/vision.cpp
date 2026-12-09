@@ -17,7 +17,7 @@ Vision::Vision(const std::string & mmproj, const Text & tx, int n_threads) : Vis
 
 Vision::Vision(const std::string & mmproj, llama_model * model, int n_threads) {
     mtmd_context_params mp = mtmd_context_params_default();
-    encoder_backend_ = configure_vision_backend(mp);
+    encoder_backend_ = configure_vision_backend(mp, mmproj);
     mp.n_threads = n_threads > 0 ? n_threads : (int) std::max(1u, std::thread::hardware_concurrency());
     mp.print_timings = false;
     mp.warmup = false;
