@@ -77,6 +77,18 @@ brings a community ROCm 7.14 build that still has it, so the host only needs the
 
 Ruby is developed on Linux. Windows and WSL are untested.
 
+## Why does going back to an earlier chat read the whole prompt again?
+
+Ruby reuses the part of a prompt that the slot already holds: a follow-up turn in the same chat, or a regenerated
+reply, starts where the shared part ends. A slot holds one conversation at a time. If you switch to a different chat
+and later come back, the earlier chat's prompt is read again from the start (the saved state of a Qwen model keeps
+its recurrent layers, not its attention cache, so it cannot be resumed once another chat has used the slot).
+
+To keep several chats warm, give the server more slots: `-e SLOTS=4` (or `--slots 4`). A request goes to the slot
+whose conversation matches it the longest, so up to four chats resume without reading their prompts again. The cost:
+each slot needs its own KV cache (less context fits), and Qwen4 does not run MTP with more than one slot (single-chat
+decode about 124 instead of about 145 tok/s on an MI50, Q4_K_XL). Resuming any earlier chat from one slot is planned for 2.0.1.
+
 ## How were the numbers measured?
 
 Every result is a row in [bench/results.csv](../bench/results.csv): the date, the commit, the file, the power cap,
