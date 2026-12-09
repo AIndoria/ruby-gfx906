@@ -1461,29 +1461,13 @@ template <ggml_type T> struct RowOk { static constexpr bool ok =
     T == GGML_TYPE_IQ3_XXS || T == GGML_TYPE_IQ2_XXS || T == GGML_TYPE_IQ2_XS || T == GGML_TYPE_Q2_K || T == G9_R4X || T == G9_R4S || T == G9_R42 || T == G9_R42H ||
     T == GGML_TYPE_IQ1_S; };
 
-static int row_w512() { static const int v = getenv("G9_ROW_W512") ? atoi(getenv("G9_ROW_W512")) : 1; return v; }
-bool row_w512_cols(int K, int nc) { return nc <= 4 && row_w512() && (K / 256 * 8 + 511) / 512 <= 2; }
-
 // fork launch1 (NC columns, R rows a block); false when the row is too long for the activations in registers
 template <ggml_type T, int NC, bool GATE, int R>
 static bool row_launch1(const uint8_t * vx, const uint8_t * vgate, const block_q8_1 * y, float * dst, int K, int N,
                         size_t row_bytes, int64_t ys, int64_t os, hipStream_t s) {
     const int nch = K / 256 * 8;
     const int cpt = (nch + 255) / 256;
-    if (cpt * NC > 8 || (NC > 1 && row_w512() >= 2 && cpt > 2)) {
-        // ruby: rows past 512 chunks (K > 16384: ffn_down 17408) at 3-4 columns (MTP verify) ran as 2 + 1 / 2 + 2
-        // launches, each reading the matrix. 512 threads a block, 2 chunks a thread: one launch. G9_ROW_W512=0 off,
-        // 2: 2 columns too (A/B)
-        if constexpr (!GATE && NC > 1 && NC <= 4 && R <= 4) {
-            if (row_w512() && (nch + 511) / 512 <= 2) {
-                const int tpb = ((nch + 1) / 2 + 7) / 8 * 8;
-                fk::mmvq1_kernel<T, NC, false, false, R, 2, 512><<<dim3((N + R - 1) / R), dim3(fk::row_rs<NC>() ? (tpb + 63) / 64 * 64 : tpb), 0, s>>>(
-                    vx, nullptr, nullptr, y, dst, nch, N, (int) row_bytes, (int) ys, (int) os);
-                return true;
-            }
-        }
-        if (cpt * NC > 8) return false;
-    }
+    if (cpt * NC > 8) return false;
     const int tpb = ((nch + cpt - 1) / cpt + 7) / 8 * 8;
     static const int pb = getenv("G9_ROW_PERSIST") ? atoi(getenv("G9_ROW_PERSIST")) : 0;
     const dim3 grid(pb > 0 ? std::min((N + R - 1) / R, 60 * pb) : (N + R - 1) / R),
