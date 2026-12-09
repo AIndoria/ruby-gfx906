@@ -127,11 +127,14 @@ def check_embed(url, ref):
     out(all(abs(n - 1) < 1e-3 for n in norms), "embed.normalised", "norms %.5f .. %.5f" % (min(norms), max(norms)))
     out(r.get("object") == "list" and r.get("usage", {}).get("prompt_tokens", 0) > 0 and all(d.get("object") == "embedding" for d in r["data"]),
         "embed.format", "usage %s" % r.get("usage"))
-    one, _ = embed(url, ref["texts"][3])   # a single string = the same vector as in the batch
-    out(cos(one[0], vs[3]) > 0.99999, "embed.batch-invariant", "cos(single, batched) %.7f" % cos(one[0], vs[3]))
+    # a single string vs the same string in a batch: different GEMM shapes, so equal only within the noise bound
+    one, _ = embed(url, ref["texts"][3])
+    c1, c2 = cos(one[0], vs[3]), cos(one[0], ref["vectors"][3])
+    out(c1 >= bound and c2 >= bound, "embed.batch-invariant",
+        "cos(single, batched) %.7f, cos(single, llama.cpp) %.7f, bound %.6f" % (c1, c2, bound))
     d = 64
     v64, _ = embed(url, ref["texts"][3], dimensions=d)
-    want = vs[3][:d]
+    want = one[0][:d]
     out(len(v64[0]) == d and cos(v64[0], want) > 0.99999 and abs(math.sqrt(sum(x * x for x in v64[0])) - 1) < 1e-3, "embed.dimensions",
         "len %d" % len(v64[0]))
     st, rb = post(url, "/v1/embeddings", {"input": ref["texts"][3], "encoding_format": "base64"})
@@ -139,7 +142,7 @@ def check_embed(url, ref):
     if ok:
         raw = base64.b64decode(rb["data"][0]["embedding"])
         vb = struct.unpack("<%df" % (len(raw) // 4), raw)
-        ok = len(vb) == len(vs[3]) and cos(vb, vs[3]) > 0.99999
+        ok = len(vb) == len(one[0]) and cos(vb, one[0]) > 0.99999
     out(ok, "embed.base64", "HTTP %d" % st)
     st, rbad = post(url, "/v1/embeddings", {"input": ""})
     out(st == 400 and "error" in (rbad or {}), "embed.empty-input-400", "HTTP %d" % st)

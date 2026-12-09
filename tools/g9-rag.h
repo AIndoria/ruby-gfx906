@@ -148,7 +148,10 @@ struct Rag {
             if (!body.contains("input")) throw std::invalid_argument("\"input\" must be provided");
             const rjson & in = body.at("input");
             auto toks = [&](const rjson & p) {
-                if (p.is_string()) return etx->tokenize(p.get<std::string>(), true, true);
+                if (p.is_string()) {
+                    if (p.get_ref<const std::string &>().empty()) throw std::invalid_argument("input content cannot be empty");
+                    return etx->tokenize(p.get<std::string>(), true, true);
+                }
                 if (p.is_array()) {
                     std::vector<int32_t> t;
                     for (const auto & x : p) { if (!x.is_number_integer()) throw std::invalid_argument("token arrays hold integers"); t.push_back(x.get<int32_t>()); }
