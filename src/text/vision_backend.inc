@@ -15,11 +15,12 @@ namespace g9 {
 static constexpr size_t VISION_GPU_WORK = (size_t) 1024 << 20;
 static constexpr size_t VISION_GPU_KEEP = (size_t) 1024 << 20;
 
-// The encoder's device. G9_VISION_GPU=1: Ruby's HIP device; 0: the CPU; unset: the HIP device when the free VRAM
-// (the model is loaded by now) holds the projector and its buffers, else the CPU, with a note.
+// The encoder's device. Unset or 0: the CPU (the default: its replies match the CPU-encoded ones of 1.1.x; the GPU
+// encoder's differ in wording on the release gate's images, not yet checked numerically). 1: Ruby's HIP device.
+// auto: the HIP device when the free VRAM (the model is loaded by now) holds the projector and its buffers, else the CPU.
 static const char * configure_vision_backend(mtmd_context_params & params, const std::string & mmproj) {
     const char * flag = std::getenv("G9_VISION_GPU");
-    const bool autosel = !flag || !*flag, forced = !autosel && std::strcmp(flag, "1") == 0;
+    const bool autosel = flag && std::strcmp(flag, "auto") == 0, forced = flag && std::strcmp(flag, "1") == 0;
     params.use_gpu = false;
     if (!forced && !autosel) return "CPU";
 

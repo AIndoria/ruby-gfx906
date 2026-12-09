@@ -36,14 +36,14 @@ cmake -S . -B build -DGGML_HIP=ON
 cmake --build build --target g9-server
 ```
 
-With `--mmproj`, the vision encoder and projector run on Ruby's HIP
-device when there is room: after the model is loaded, Ruby checks that
-the free VRAM holds the projector file plus about 2 GB (the encoder's
-work buffers at the largest image, and room for the engine's own later
-allocations). If not, for example with a `--ctx` close to the most that
-fits, the encoder runs on the CPU and the log says so. Set
-`G9_VISION_GPU=1` to always use the GPU, or `0` to always use the CPU
-(with Docker, `-e G9_VISION_GPU=0`). `GGML_HIP` controls which backend
+With `--mmproj`, the vision encoder and projector run on the CPU by default.
+`G9_VISION_GPU=1` runs them on Ruby's HIP device (2-9x faster per image, see
+the A/B below). In the 2.0 release gate its replies were worded differently
+from the CPU encoder's on 3 of 4 test images (the CPU encoder's match 1.1.x
+exactly), and it has not been checked numerically yet, so it is opt-in.
+`G9_VISION_GPU=auto` uses the GPU when, after the model is loaded, the free
+VRAM holds the projector file plus about 2 GB, else the CPU with a note in the log
+(with Docker, `-e G9_VISION_GPU=1`). `GGML_HIP` controls which backend
 is built, and defaults to `OFF` in a fresh build; without it the encoder
 runs on the CPU. Image loading and preprocessing still run on the CPU.
 Ruby logs the encoder backend and the time spent encoding uncached

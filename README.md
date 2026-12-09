@@ -53,7 +53,7 @@ tokens with the KV cache in host RAM. Details: [Qwen4-35B-A3B](models/qwen4-35b-
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/v2-vision-dark.svg">
-  <img alt="New in Ruby 2.0: images and video for Qwen4-35B-A3B and Qwen3.8-27B, image_url and video_url, the vision encoder on the GPU." src="assets/v2-vision-light.svg" width="100%">
+  <img alt="New in Ruby 2.0: images and video for Qwen4-35B-A3B and Qwen3.8-27B, image_url and video_url, an opt-in GPU vision encoder." src="assets/v2-vision-light.svg" width="100%">
 </picture>
 
 ## Speed
@@ -128,8 +128,8 @@ and notes, is in [bench/](bench/README.md).
   long prompts and several chats at once get faster, and Qwen4-35B-A3B UD-Q4_K_XL fits on two 16 GB cards. For
   Qwen3.8-27B, an opt-in tensor split speeds up a single chat. See [Two GPUs](#two-gpus).
 - **Several chats at once on Qwen4.** Up to 8 slots (`SLOTS=8`), each with its own KV cache in host RAM.
-- **Video.** `video_url` in a chat for Qwen4-35B-A3B and Qwen3.8-27B; the vision encoder runs on the GPU when VRAM has
-  room. See [Images and video](#images-and-video).
+- **Video.** `video_url` in a chat for Qwen4-35B-A3B and Qwen3.8-27B; the vision encoder can run on the GPU
+  (`G9_VISION_GPU=1`, opt-in). See [Images and video](#images-and-video).
 - **More APIs.** Ollama (`/api/chat`, `/api/generate`, `/api/tags`, ...), Anthropic Messages (`/v1/messages`),
   structured output (`response_format`), `logprobs`, a required or named `tool_choice`, `/tokenize`, embeddings and
   reranking (`/v1/embeddings`, `/v1/rerank`). Every endpoint: [docs/api.md](docs/api.md).
@@ -182,7 +182,7 @@ than one card); a fix is planned for 2.0.1. Numbers and settings: [docs/multi-gp
 
 Qwen4-35B-A3B and Qwen3.8-27B read pictures (`image_url`) and video (`video_url`) when started with their vision
 projector (`MMPROJ` / `--mmproj`). Video is sampled by frame rate and a frame budget, with each frame's time kept;
-the vision encoder runs on the GPU when there is VRAM to spare. See [docs/qwen4-vision.md](docs/qwen4-vision.md) and
+the vision encoder runs on the CPU by default, on the GPU with `G9_VISION_GPU=1` (2-9x faster per image). See [docs/qwen4-vision.md](docs/qwen4-vision.md) and
 [docs/video.md](docs/video.md). Inkling 2 Mini is text only.
 
 ## Model management

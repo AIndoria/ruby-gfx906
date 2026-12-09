@@ -68,12 +68,12 @@ def hero(t):
 
 def vision(t):
     h = 222
-    o = head(t, h, "Ruby 2.0 sees images and video: Qwen4 and Qwen3.8, image_url and video_url, the vision encoder on the GPU",
+    o = head(t, h, "Ruby 2.0 sees images and video: Qwen4 and Qwen3.8, image_url and video_url, an opt-in GPU vision encoder",
              "NEW IN RUBY 2.0")
     o.append(f'<text x="28" y="70" font-size="28" font-weight="700" fill="{t["ink"]}">Images and video</text>')
     lines = ["Send image_url or video_url in a chat: Qwen4-35B-A3B and Qwen3.8-27B",
              "Video frames sampled by fps and a frame budget, with timing kept in order",
-             "The vision encoder runs on the GPU when VRAM has room",
+             "The vision encoder can run on the GPU (G9_VISION_GPU=1)",
              "Works through the OpenAI, Ollama and Anthropic APIs"]
     for i, s in enumerate(lines):
         y = 106 + i * 26
