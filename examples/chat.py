@@ -145,6 +145,14 @@ def answer(args, messages, think, ask):
     print(c(PINK, "(stopped after %d tool rounds)" % args.max_steps))
 
 # ---- start-up
+def default_model(args):
+    """The first chat model on /v1/models: embedding and reranker models carry meta.kind; a router (ruby serve)
+    also lists unloaded models, so a loaded one ("ruby": {"state": "ready"}) comes first."""
+    data = json.load(request(args.url, "/v1/models", key=args.api_key)).get("data") or []
+    chat = [m for m in data if not (m.get("meta") or {}).get("kind")]
+    if not chat: raise ServerError("%s has no chat model (only embedding or reranking models)" % args.url)
+    return sorted(chat, key=lambda m: (m.get("ruby") or {}).get("state", "ready") != "ready")[0]["id"]
+
 def banner(args, think):
     here = os.path.dirname(os.path.abspath(__file__))
     art = os.path.join(here, "ruby-gem.ans")
@@ -168,7 +176,7 @@ SYSTEM = ("You are a helpful assistant in a terminal chat, running locally on th
 def main():
     ap = argparse.ArgumentParser(description="Chat with a Ruby server, tools included.")
     ap.add_argument("--url", default=os.environ.get("RUBY_URL", "http://localhost:8080"))
-    ap.add_argument("--model", help="default: the first model on /v1/models")
+    ap.add_argument("--model", help="default: the first chat model on /v1/models (a loaded one first)")
     ap.add_argument("--api-key", default=os.environ.get("API_KEY"), help="default: $API_KEY")
     ap.add_argument("--think", action="store_true", help="start with thinking on")
     ap.add_argument("--max-steps", type=int, default=20, help="tool rounds a question may take")
@@ -176,7 +184,7 @@ def main():
     args = ap.parse_args()
     think = args.think
     try:
-        if not args.model: args.model = json.load(request(args.url, "/v1/models", key=args.api_key))["data"][0]["id"]
+        if not args.model: args.model = default_model(args)
         messages = [{"role": "system", "content": SYSTEM % os.getcwd()}]
         if args.prompt:
             messages.append({"role": "user", "content": args.prompt})
