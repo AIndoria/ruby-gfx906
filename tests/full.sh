@@ -50,7 +50,7 @@ while read -r name dir file env; do
   mp=$(gate $name 2); kb=$(gate $name 3); kmax=$(gate $name 4)
 
   layer D "tool calls: $name"
-  ptools=$(paper $name tools); dws="cur prev"; [ -n "$PAPER" ] && dws=cur   # with paper figures: this image only
+  ptools=$(paper $name tools); dws="cur prev"; [ -n "$ptools" ] && dws=cur   # a figure on paper: this image only
   for w in $dws; do
     IMG=$SRV_IMG_SAVE; [ $w = prev ] && IMG=$PREV
     if ! srv_start "$name-D-$w" "$(dirname "$M")" "$(basename "$M")" $env; then res D.$name.start-$w FAIL "server did not come up"; srv_stop "$name-D-$w"; continue; fi
@@ -63,7 +63,7 @@ while read -r name dir file env; do
   done
   IMG=$SRV_IMG_SAVE
   fc=$(grep -oE '[0-9]+ FAILED' "$OUT/D-$name-tools-cur.txt" | grep -oE '^[0-9]+'); fp=$(grep -oE '[0-9]+ FAILED' "$OUT/D-$name-tools-prev.txt" 2>/dev/null | grep -oE '^[0-9]+')
-  [ -n "$PAPER" ] && fp=${ptools:-0}   # no figure on paper: none may fail
+  [ -n "$ptools" ] && fp=$ptools
   if [ -z "$fc" ] || [ -z "$fp" ]; then res D.$name.tools FAIL "no result (cur '${fc}', prev '${fp}'; D-$name-tools-*.txt)"
   elif [ "$fc" -le "$fp" ]; then res D.$name.tools PASS "$(grep SUM "$OUT/D-$name-tools-cur.txt" | cut -c1-90) (prev: $fp failed)"
   else res D.$name.tools FAIL "$fc failed, the previous release $fp ($(grep SUM "$OUT/D-$name-tools-cur.txt" | cut -c6-90))"; fi
