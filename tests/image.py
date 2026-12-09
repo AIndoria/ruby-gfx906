@@ -26,9 +26,15 @@ say(not missing and len(want) > 0, "tune-tables", f"{len(want) - len(missing)} o
 for b in ("g9-server", "g9-gen", "g9-info"):   # with no arguments each prints its usage line: the binary starts and its libraries load
     rc, o = sh(f"{b} 2>&1 | head -3")
     say("usage" in o.lower(), f"{b}-starts", o.strip().splitlines()[0][:100] if o.strip() else "no output")
+for b in ("ffmpeg", "ffprobe"):   # video input (docs/video.md) decodes through them
+    rc, o = sh(f"{b} -version 2>&1 | head -1")
+    say(rc == 0 and o.startswith(b + " version"), f"{b}-present", o.strip()[:80] if o.strip() else "missing")
+rc, o = sh("ruby --help 2>&1 | head -3")   # model management (docs/models.md)
+say(rc == 0 and "pull" in o, "ruby-cli", o.strip().splitlines()[0][:100] if o.strip() else "no output")
 rc, o = sh("ruby-entrypoint 2>&1; echo rc=$?")
 say("set MODEL" in o, "entrypoint-no-model", "explains MODEL" if "set MODEL" in o else o[:100])
 for cmd in ("ruby-harness", "chat"):   # Ruby-Harness and its alias: installed, starts, explains a missing server
     rc, o = sh(f"{cmd} --version 2>&1; PORT=1 {cmd} -p hi 2>&1")
-    say(o.startswith("ruby-harness 2.") and "cannot reach http://127.0.0.1:1" in o, cmd, "starts, explains a missing server" if "cannot reach" in o else o[:100])r = subprocess.run(["docker", "image", "inspect", img, "--format", "{{index .Config.Labels \"org.opencontainers.image.source\"}}"], capture_output=True, text=True)
+    say(o.startswith("ruby-harness 2.") and "cannot reach http://127.0.0.1:1" in o, cmd, "starts, explains a missing server" if "cannot reach" in o else o[:100])
+r = subprocess.run(["docker", "image", "inspect", img, "--format", "{{index .Config.Labels \"org.opencontainers.image.source\"}}"], capture_output=True, text=True)
 say("github.com" in r.stdout, "label-source", r.stdout.strip())

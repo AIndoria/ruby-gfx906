@@ -47,7 +47,9 @@ while read -r st c detail; do res "$c" "$st" "$detail"; done < <(grep -E "^(PASS
 
 # ---- B. image contents
 layer B "image contents"
-python3 -I "$T/image.py" "$IMG" "$ROOT" "$OUT" | while read -r st name detail; do res "$name" "$st" "$detail"; done
+python3 -I "$T/image.py" "$IMG" "$ROOT" "$OUT" > "$OUT/B-image.txt" 2>&1 || res B.image-py FAIL "image.py stopped (B-image.txt)"
+grep -qE "^(PASS|FAIL) " "$OUT/B-image.txt" || res B.image-py FAIL "no results (B-image.txt)"
+while read -r st name detail; do res "$name" "$st" "$detail"; done < <(grep -E "^(PASS|FAIL) " "$OUT/B-image.txt")
 
 fi
 # ---- C + F. server contract and load log, per model
