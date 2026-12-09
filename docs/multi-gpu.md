@@ -1,0 +1,59 @@
+# Two GPUs
+
+Ruby can run one model across two cards in two ways. Both are switched on with an environment variable; with Docker,
+pass it with `-e` (the container sees every card by default).
+
+| | Layer split (`G9_SPLIT`) | Tensor split (`G9_TSPLIT`), opt-in |
+|---|---|---|
+| How | Card A holds the first layers, card B the rest and the output head | Every layer is cut in half: each card holds half of every matrix |
+| Models | Qwen3.8-27B, Qwen4-35B-A3B | Qwen3.8-27B only (not Qwen4 in 2.0, see below) |
+| Replies | The same as one card, byte for byte (checked by the release gate) | Not byte-identical to one card (KLD within the release bound) |
+| Two 16 GB cards | **Yes: the recommended mode** (Qwen4 UD-Q4_K_XL needs both) | Works, but not recommended (below) |
+| Best for | Long prompts and several requests at once | Faster single-chat decode on Qwen3.8-27B |
+| Separate MTP head file (`--mtp-file`) | Yes | No (the built-in head works) |
+
+## Layer split
+
+```
+docker run ... -e G9_SPLIT=1,0 ...          # card 1 holds the first layers, card 0 the rest; Ruby picks where to cut
+docker run ... -e G9_SPLIT=1,0:22 ...       # or say where: layers 0-21 on card 1
+```
+
+- `G9_SPLIT=far,home[:K]`: `home` holds the output head and the layers from `K` on. Without `K`, Ruby fits the cut to
+  the free memory of both cards.
+- `G9_VRAM_LIMIT_GB=16` caps every card at 16 GB (to plan for, or test, 16 GB cards on bigger ones).
+- With two or more requests at once, both cards work at the same time (two groups of requests in flight);
+  `G9_SPLIT_PIPE=0` turns that off. Prefill of long prompts also keeps both cards busy.
+- No peer-to-peer copies between the cards: state goes through host memory, so it works on boards where one card has a
+  small (16 GB) BAR.
+
+Measured on Qwen4-35B-A3B UD-Q4_K_XL, two MI50 32 GB, 2026-12-09, cool cards, current power cap:
+
+| | One card | Layer split |
+|---|---|---|
+| Prefill, 4,096 tokens | 1,574 tok/s | 2,320 tok/s |
+| Decode, one chat, MTP 1 | 151.6 tok/s | 144.2 tok/s |
+| Server, 8 requests at once (total) | 276 tok/s | 423 tok/s |
+
+A single chat does not get faster: each token still passes every layer one after the other. The split pays off for
+long prompts, for several chats at once and for models or contexts that do not fit one card.
+
+## Tensor split (opt-in)
+
+```
+docker run ... -e G9_TSPLIT=0,1 ...         # Qwen3.8-27B: half of every layer on card 0, half on card 1
+```
+
+Each card reads half of every weight matrix, so a single chat decodes faster on the dense Qwen3.8-27B (UD-IQ3_XXS,
+MTP 1: 58 tok/s on one card, about 72 with the tensor split; measured at the same cap). The two halves are added
+after every layer, so the replies are not byte-identical to one card; the release checks hold it to the same KLD bound
+as one card, MTP equal to plain decode, and concurrent replies equal to solo ones.
+
+**Not on Qwen4 in 2.0.** Ruby refuses `G9_TSPLIT` with Qwen4-35B-A3B. With two or more slots its replies differed from
+solo replies (and with eight, requests failed), and with one slot it was slower than one card (MTP 1: 146.5 vs
+151.6 tok/s), since Qwen4 reads only about 3 B parameters a token and the extra synchronisation outweighs the halved
+reads. A fix is planned for 2.0.1. Use the layer split for Qwen4.
+
+**16 GB cards:** use the layer split. It is the mode the release gate checks on two cards capped at 16 GB, its replies
+match one card, and it fits Qwen4 UD-Q4_K_XL on two 16 GB cards; the tensor split needs both halves' working buffers
+on each card and gains nothing for Qwen4.

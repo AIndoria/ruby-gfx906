@@ -40,9 +40,10 @@ but haven't been tested. Results from those cards are welcome in
 
 ## Can I use two or more GPUs?
 
-Not for one model. Ruby has no layer or tensor split: one process uses one GPU, and the whole model has to fit on
-it. To pick the card in a machine with several, the standard ROCm variable `HIP_VISIBLE_DEVICES` should work, but
-this hasn't been tested. llama.cpp can split a model across cards.
+Two, yes. The layer split (`-e G9_SPLIT=1,0`) puts the first layers on one card and the rest on the other; replies are
+the same as on one card, long prompts and several chats at once get faster, and it is the mode for two 16 GB cards.
+The tensor split (`-e G9_TSPLIT=0,1`) is an opt-in for Qwen3.8-27B that makes a single chat faster; it is not available
+for Qwen4 in 2.0. See [multi-gpu.md](multi-gpu.md). More than two cards: not yet.
 
 ## Can it offload to system RAM?
 
