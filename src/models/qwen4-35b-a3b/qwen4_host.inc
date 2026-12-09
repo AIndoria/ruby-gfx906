@@ -420,7 +420,7 @@ const float * Qwen35::q4_mtp(const float * h, const int32_t * toks, int n, int p
     const int lim = c.idx_pool > 0 ? c.idx_topk + c.idx_pool - 1 : o_.n_ctx;
     if (pos0 + n > lim && !qsa_dense_ && !qsa_on_) throw std::runtime_error("qwen4: MTP past the dense-exact range (QSA phase 2)");
     if (!embd) { for (int i = 0; i < n; ++i) embed_row(f_, *emb_, toks[i], hrow_.data() + (size_t) i * E); embd = hrow_.data(); }
-    G9_CK(hipMemcpyAsync(mtpe_.p, embd, (size_t) n * E * 4, hipMemcpyHostToDevice, st_));
+    mtp_upload(embd, n);
     const std::string nx = "blk." + std::to_string(il) + ".nextn.";
     h = ts_h(h, (size_t) n * HW);
     k_mtp_cat<256><<<dim3(c.hc, n), 256, 0, st_>>>(mtpe_.as<float>(), Vv(nx + "enorm.weight"), h, Vv(nx + "hnorm.weight"), cat_.as<float>(), E, c.eps);

@@ -596,8 +596,71 @@ private:
         S.pt.assign(d.begin(), d.begin() + a); S.pt.push_back(nxt);
     }
 
+    // the next token of each slot of sl from its logits row (rows, B x n_vocab) and the top K of the rows (ki / kv [B][K]),
+    // then emitted
+    void take(const std::vector<int> & sl, const float * rows, const std::vector<int32_t> & ki, const std::vector<float> & kv, int K) {
+        const int B = (int) sl.size(), V = m_->n_vocab();
+        std::vector<int32_t> nt(B);
+        for (int b = 0; b < B; ++b) {
+            Slot & S = S_[sl[b]];
+            const int k = S.mode == 1 ? 1 : S.smp->topk_needed();
+            if (S.mode == 1) { nt[b] = constrain(S, ki[(size_t) b * K], rows + (size_t) b * V); S.smp->accept(nt[b]); }
+            else if (k > 0) { nt[b] = constrain(S, S.smp->sample_topk(&ki[(size_t) b * K], &kv[(size_t) b * K], k), rows + (size_t) b * V); S.smp->accept(nt[b]); }
+            else nt[b] = pick(S, rows + (size_t) b * V);
+        }
+        for (int b = 0; b < B; ++b) {
+            Slot & S = S_[sl[b]];
+            S.cur.push_back(S.y);
+            S.mtp_live = false;
+            S.y = nt[b];
+            if (emit(S, nt[b], rows + (size_t) b * V) && (int) S.cur.size() + 1 >= n_ctx_) { S.job->out.finish = "length"; S.done = true; }
+        }
+    }
+
+    // layer split, 2 .. 2 bmax_ active slots: two groups in flight (Qwen35::decode_batch_begin / _end): while the home
+    // card finishes one group's step the far card starts the other's next one. Up to G9_PIPE_STEPS (16) steps a call, fewer
+    // when a request waits for a slot; both groups are drained before it returns. Per column the arithmetic is
+    // plain_step's. G9_SPLIT_PIPE=0: off (plain_step).
+    bool pipe_step(const std::vector<int> & act) {
+        Qwen35 & m = *m_;
+        static const bool on = !getenv("G9_SPLIT_PIPE") || atoi(getenv("G9_SPLIT_PIPE")) != 0;
+        static const int nmax = getenv("G9_PIPE_STEPS") ? std::max(1, atoi(getenv("G9_PIPE_STEPS"))) : 16;
+        if (!on || !m.split() || act.size() < 2 || act.size() > 2 * (size_t) bmax_) return false;
+        std::vector<int> grp[2];
+        const size_t h = (act.size() + 1) / 2;
+        grp[0].assign(act.begin(), act.begin() + h); grp[1].assign(act.begin() + h, act.end());
+        int K[2] = {1, 1};
+        bool live[2] = {false, false};
+        auto begin = [&](int g) {
+            std::vector<int32_t> tk;
+            K[g] = 1;
+            for (int s : grp[g]) { const Slot & S = S_[s]; tk.push_back(S.y); if (S.mode != 1) K[g] = std::max(K[g], S.smp->topk_needed()); }
+            m.decode_batch_begin(g, grp[g].data(), tk.data(), (int) grp[g].size(), K[g]);
+            live[g] = true;
+        };
+        begin(0); begin(1);
+        for (int step = 1; live[0] || live[1]; ++step)
+            for (int g = 0; g < 2; ++g) {
+                if (!live[g]) continue;
+                const int B = (int) grp[g].size();
+                std::vector<int32_t> ki((size_t) B * K[g]);
+                std::vector<float> kv((size_t) B * K[g]);
+                const float * rows = m.decode_batch_end(g, ki.data(), kv.data());
+                live[g] = false;
+                take(grp[g], rows, ki, kv, K[g]);
+                std::vector<int> keep;
+                for (int s : grp[g]) if (!S_[s].done) keep.push_back(s);
+                grp[g] = keep;
+                bool more = !grp[g].empty() && step < nmax;
+                if (more) { std::lock_guard<std::mutex> lk(qm_); more = q_.empty(); }
+                if (more) begin(g);
+            }
+        return true;
+    }
+
     // one plain decode step for the given slots (decode_batch in chunks of at most bmax_)
     void plain_step(const std::vector<int> & act) {
+        if (!prof_ && pipe_step(act)) return;
         Qwen35 & m = *m_;
         const int V = m.n_vocab();
         for (size_t c0 = 0; c0 < act.size(); c0 += bmax_) {
@@ -618,22 +681,8 @@ private:
             std::vector<int32_t> ki((size_t) B * K);
             std::vector<float> kv((size_t) B * K);
             m.topk_rows(rows, V, B, K, ki.data(), kv.data());
-            std::vector<int32_t> nt(B);
-            for (int b = 0; b < B; ++b) {
-                Slot & S = S_[sl[b]];
-                const int k = S.mode == 1 ? 1 : S.smp->topk_needed();
-                if (S.mode == 1) { nt[b] = constrain(S, ki[(size_t) b * K], rows + (size_t) b * V); S.smp->accept(nt[b]); }
-                else if (k > 0) { nt[b] = constrain(S, S.smp->sample_topk(&ki[(size_t) b * K], &kv[(size_t) b * K], k), rows + (size_t) b * V); S.smp->accept(nt[b]); }
-                else nt[b] = pick(S, rows + (size_t) b * V);
-            }
+            take(sl, rows, ki, kv, K);
             const auto c2t = clk::now();
-            for (int b = 0; b < B; ++b) {
-                Slot & S = S_[sl[b]];
-                S.cur.push_back(S.y);
-                S.mtp_live = false;
-                S.y = nt[b];
-                if (emit(S, nt[b], rows + (size_t) b * V) && (int) S.cur.size() + 1 >= n_ctx_) { S.job->out.finish = "length"; S.done = true; }
-            }
             if (prof_) {
                 const auto c3t = clk::now();
                 auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };

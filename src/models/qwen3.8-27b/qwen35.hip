@@ -1987,8 +1987,10 @@ __global__ void __launch_bounds__(256) k_moe_route(const float * __restrict__ lg
 }
 
 // expert input rows: dst row r = src row tok[r] (tok null: r / K, the (token, slot) pairs of decode), q8_1 rows of nw words
-__global__ void k_moe_rows(const uint32_t * __restrict__ src, const int * __restrict__ tok, int K, int nw, uint32_t * __restrict__ dst) {
+__global__ void k_moe_rows(const uint32_t * __restrict__ src, const int * __restrict__ tok, int K, int nw, uint32_t * __restrict__ dst,
+                           const int * __restrict__ cn = nullptr) {
     const int r = blockIdx.x;
+    if (cn && r >= cn[0]) return;   // launched for the most rows a chunk can have (k_moe_group's count)
     const uint32_t * s = src + (int64_t) (tok ? tok[r] : r / K) * nw;
     uint32_t * d = dst + (int64_t) r * nw;
     for (int i = threadIdx.x; i < nw; i += 256) d[i] = s[i];
@@ -1996,12 +1998,55 @@ __global__ void k_moe_rows(const uint32_t * __restrict__ src, const int * __rest
 
 // expert row z = blockIdx.y: h = silu(g) * u (k_silu_mul's formula), written as q8_1 rows of F (the down projection's input).
 // g / u rows are ls floats apart: F (separate gate / up buffers) or 2 F (merged gate_up rows: u = g + F)
-__global__ void k_swiglu_q8(const float * __restrict__ g, const float * __restrict__ u, int F, int64_t ls, block_q8_1 * __restrict__ hq) {
+__global__ void k_swiglu_q8(const float * __restrict__ g, const float * __restrict__ u, int F, int64_t ls, block_q8_1 * __restrict__ hq,
+                            const int * __restrict__ cn = nullptr) {
     const int i = blockIdx.x * 256 + threadIdx.x;
     const int64_t z = blockIdx.y;
-    if (i >= F) return;   // F % 32 == 0: whole 32-groups exit together
+    if (i >= F || (cn && z >= cn[0])) return;   // F % 32 == 0: whole 32-groups exit together
     const float gg = g[z * ls + i];
     q8_1_store((gg / (1.0f + expf(-gg))) * u[z * ls + i], hq + z * (F / 32), i);
+}
+
+// prefill MoE rows and items on the device (Inkling's k_moe_group, three matrices): the nz (token, slot) pairs (ids, K a
+// token) grouped by expert into rows, each expert's rows padded to 8 (pad rows: token 0, outputs unused); for matrix j MMQ
+// items of up to m[j] rows (e | rows << 16, r0) in expert order, then (0, 0) items (0 rows: the kernel returns) up to
+// imax[j]. cnt = rows, items of each matrix. An expert's rows are in atomic order: a row's values do not depend on its place
+// (the MMQ kernels compute each row on its own), so the results are the host build's.
+struct MoeItems { int * it[3]; int m[3], imax[3]; };
+__global__ void __launch_bounds__(1024) k_moe_group(const int * __restrict__ ids, int nz, int K, int ne, MoeItems mi,
+        int * __restrict__ rtok, int * __restrict__ srow, int * __restrict__ cnt) {
+    __shared__ int c[512], off[513], oi[3][513];
+    const int tid = threadIdx.x;
+    for (int e = tid; e < ne; e += 1024) c[e] = 0;
+    __syncthreads();
+    for (int i = tid; i < nz; i += 1024) atomicAdd(&c[ids[i]], 1);
+    __syncthreads();
+    if (tid == 0) {
+        int r = 0, g[3] = {0, 0, 0};
+        for (int e = 0; e < ne; ++e) {
+            off[e] = r;
+            const int p = (c[e] + 7) & ~7;
+            r += p;
+            for (int j = 0; j < 3; ++j) { oi[j][e] = g[j]; if (mi.m[j]) g[j] += (p + mi.m[j] - 1) / mi.m[j]; }
+        }
+        off[ne] = r; cnt[0] = r;
+        for (int j = 0; j < 3; ++j) { oi[j][ne] = g[j]; cnt[1 + j] = g[j]; }
+    }
+    __syncthreads();
+    const int nr = off[ne];
+    for (int r = tid; r < nr; r += 1024) rtok[r] = 0;
+    for (int j = 0; j < 3; ++j) {
+        if (!mi.m[j]) continue;
+        int2 * it = (int2 *) mi.it[j];
+        const int m = mi.m[j];
+        for (int e = tid; e < ne; e += 1024)
+            for (int r = off[e], k = oi[j][e]; r < off[e + 1]; r += m, ++k) it[k] = make_int2(e | min(m, off[e + 1] - r) << 16, r);
+        for (int k = oi[j][ne] + tid; k < mi.imax[j]; k += 1024) it[k] = make_int2(0, 0);
+    }
+    __syncthreads();
+    for (int e = tid; e < ne; e += 1024) c[e] = off[e];   // c: the next free row of each expert
+    __syncthreads();
+    for (int i = tid; i < nz; i += 1024) { const int r = atomicAdd(&c[ids[i]], 1); rtok[r] = i / K; srow[i] = r; }
 }
 
 // token t = blockIdx.y: out[t] = sum over its K slots, in slot order, of w[t][k] * dn[row] (row = srow[t K + k], null:
@@ -2360,7 +2405,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         mhq_.alloc(q8_bytes((int64_t) mrows_max_ * FX) + 64);
         mdn_.alloc((size_t) mrows_max_ * E * 4);
         msh_.alloc(NB * E * 4);
-        mrow_.alloc(((size_t) 7 * mrows_max_ + NB * K) * 4);   // row -> token, slot -> row, 3 item lists (<= 2 mrows_max_ ints each)
+        mrow_.alloc(((size_t) 7 * mrows_max_ + NB * K + 4) * 4);   // + 4 counts (k_moe_group)   // row -> token, slot -> row, 3 item lists (<= 2 mrows_max_ ints each)
         moe_check_ = getenv("G9_MOE_CHECK") != nullptr;
     }
     logits_.alloc(std::max<size_t>(NM, BMAX) * c.n_vocab * 4);
@@ -2578,6 +2623,13 @@ Qwen35::~Qwen35() {
         if (xfer_) (void) hipHostFree(xfer_);
     }
     if (tk_host_) (void) hipHostFree(tk_host_);
+    for (int g = 0; g < 2; ++g) {
+        if (mpin_[g]) (void) hipHostFree(mpin_[g]);
+        if (mpev_[g]) (void) hipEventDestroy(mpev_[g]);
+        if (gtk_[g]) (void) hipHostFree(gtk_[g]);
+        if (gin_[g]) (void) hipHostFree(gin_[g]);
+        if (gev_[g]) (void) hipEventDestroy(gev_[g]);
+    }
     if (pin_) (void) hipHostFree(pin_);
     if (pin_ev_) (void) hipEventDestroy(pin_ev_);
     qsa_free();
@@ -2898,9 +2950,6 @@ void Qwen35::layer_moe(int il, int nt) {
         // 2b. prefill chunk: rows grouped by expert, each expert's rows padded to 8 (pad rows: token 0, outputs unused), one
         // launch a matrix over (expert, row tile) items; MMQ items (NVFP4 / Q8_0 experts) as Inkling; per-expert mv_q8
         // launches when a type has no item kernel (or G9_MOE_LOOP=1)
-        mids_h_.resize(nz);
-        G9_CK(hipMemcpyAsync(mids_h_.data(), ids, (size_t) nz * 4, hipMemcpyDeviceToHost, st_));
-        G9_CK(hipStreamSynchronize(st_));
         const DevMat * Wm[3] = {&Wg, &Wu, &Wd};
         static const bool loop = getenv("G9_MOE_LOOP") != nullptr;
         static const bool mmq = !getenv("G9_MOE_MMQ") || atoi(getenv("G9_MOE_MMQ")) != 0;
@@ -2912,6 +2961,32 @@ void Qwen35::layer_moe(int il, int nt) {
             step[j] = nc > 0 ? nc : mv_q8_items_nt(*Wm[j]);
             items = items && step[j] > 0;
         }
+        // G9_MOE_DEV (default: on with the layer split, off on one card): with MMQ for every expert matrix the rows and items
+        // are built on the device (k_moe_group) and the kernels launched for the most rows / items a chunk can have: no ids
+        // readback and stream sync a layer, so the host keeps queueing (a layer split's two cards run different chunks at once)
+        static const int mdev_env = getenv("G9_MOE_DEV") ? (atoi(getenv("G9_MOE_DEV")) != 0) : -1;
+        const bool mdev = mdev_env >= 0 ? mdev_env != 0 : split_ != 0;
+        if (mdev && items && mm[0] && (mrg || mm[1]) && mm[2] && NE <= 512) {
+            const int ne = std::min(NE, nz), nrmax = std::min(mrows_max_, nz + 7 * ne);
+            int * d = mrow_.as<int>();
+            int * rtok = d, * srw = d + mrows_max_, * it0 = srw + nz, * cn = d + 7 * (size_t) mrows_max_ + (size_t) mnb_ * K;
+            MoeItems mi{};
+            for (int j = 0; j < 3; ++j) {
+                mi.it[j] = it0 + (size_t) j * 2 * mrows_max_;
+                mi.m[j] = (j == 1 && mrg) ? 0 : step[j];
+                mi.imax[j] = mi.m[j] ? std::min(nrmax / 8, (nrmax + step[j] - 1) / step[j] + ne) : 0;
+            }
+            k_moe_group<<<1, 1024, 0, st_>>>(ids, nz, K, NE, mi, rtok, srw, cn);
+            k_moe_rows<<<nrmax, 256, 0, st_>>>((const uint32_t *) q8_.p, rtok, K, nwe, (uint32_t *) myq_.p, cn);
+            mv_mmq_items(Wg, mi.it[0], mi.imax[0], myq_.p, E / QK8, gp, GS, st_);
+            if (!mrg) mv_mmq_items(Wu, mi.it[1], mi.imax[1], myq_.p, E / QK8, up, GS, st_);
+            k_swiglu_q8<<<dim3((F + 255) / 256, nrmax), 256, 0, st_>>>(gp, up, F, GS, (block_q8_1 *) mhq_.p, cn);
+            mv_mmq_items(Wd, mi.it[2], mi.imax[2], mhq_.p, F / QK8, mdn_.as<float>(), E, st_);
+            srow = srw;
+        } else {
+        mids_h_.resize(nz);
+        G9_CK(hipMemcpyAsync(mids_h_.data(), ids, (size_t) nz * 4, hipMemcpyDeviceToHost, st_));
+        G9_CK(hipStreamSynchronize(st_));
         const int PAD = items ? 8 : 1;
         std::vector<int> cnt(NE, 0), off(NE + 1, 0);
         for (int i = 0; i < nz; ++i) {
@@ -2955,6 +3030,7 @@ void Qwen35::layer_moe(int il, int nt) {
         k_swiglu_q8<<<dim3((F + 255) / 256, nr), 256, 0, st_>>>(gp, up, F, GS, (block_q8_1 *) mhq_.p);
         run(2, mhq_.p, F / QK8, mdn_.as<float>(), E);
         srow = srw;
+        }
     }
     // 3. the shared expert (q8_ still holds x: the routed part wrote only its own buffers), then the sum into t_
     bool shx = false;
@@ -3234,7 +3310,7 @@ const float * Qwen35::decode(int token, const float * embd, const int * pos4in) 
     const int E = c.n_embd;
     if (token >= 0) { embed_row(f_, *emb_, token, hrow_.data()); embd = hrow_.data(); }
     go_far();
-    G9_CK(hipMemcpyAsync(xres_[cur_].p, embd, E * 4, hipMemcpyHostToDevice, st_));
+    G9_CK(hipMemcpyAsync(xres_[cur_].p, up_rows(embd, 1), E * 4, hipMemcpyHostToDevice, st_));
     int pos4[4] = {n_past_ + pos_off_, n_past_ + pos_off_, n_past_ + pos_off_, n_past_ + pos_off_};
     if (pos4in) for (int i = 0; i < 4; ++i) pos4[i] = pos4in[i];
     auto body = [&]() {
@@ -3272,7 +3348,7 @@ const float * Qwen35::decode_batch(const int * slots, const int32_t * toks, int 
     }
     for (int b = 0; b < B; ++b) embed_row(f_, *emb_, toks[b], hrow_.data() + (size_t) b * E);
     go_far();   // layer split: the first layers' card (no-op on one card)
-    G9_CK(hipMemcpyAsync(xres_[cur_].p, hrow_.data(), (size_t) B * E * 4, hipMemcpyHostToDevice, st_));
+    G9_CK(hipMemcpyAsync(xres_[cur_].p, up_rows(hrow_.data(), B), (size_t) B * E * 4, hipMemcpyHostToDevice, st_));
     struct Cols { int & m; int v; Cols(int & m_, int nv) : m(m_), v(m_) { m = nv; } ~Cols() { m = v; } } cols(mv_cols_, BMAX);
     const float * pend = nullptr;
     for (int il = 0; il < c.n_layer; ++il) {
@@ -3433,7 +3509,7 @@ const float * Qwen35::mtp(const float * h, const int32_t * toks, int n, int pos0
     if (!mtp_on_) throw std::runtime_error("qwen35: no MTP head loaded");
     if (n < 1 || n > std::max(NMAX, pm_)) throw std::runtime_error("qwen35: mtp 1..NMAX (prefill: chunk) pairs");
     if (!embd) { for (int i = 0; i < n; ++i) embed_row(f_, *emb_, toks[i], hrow_.data() + (size_t) i * E); embd = hrow_.data(); }
-    G9_CK(hipMemcpyAsync(mtpe_.p, embd, (size_t) n * E * 4, hipMemcpyHostToDevice, st_));
+    mtp_upload(embd, n);
     const std::string nx = L(il, "nextn.");
     // concat [rms(e) * enorm, rms(h) * hnorm] (llama.cpp graph_mtp order)
     k_rmsnorm<256><<<n, 256, 0, st_>>>(mtpe_.as<float>(), Vv(nx + "enorm.weight"), cat_.as<float>(), E, c.eps, E, 2 * E);
@@ -3517,6 +3593,13 @@ __global__ void __launch_bounds__(1024) k_topk(const float * __restrict__ x, con
 void Qwen35::topk_to_host(int K, int32_t * ids, float * vals) { topk_rows(logits_.as<float>(), 0, 1, K, ids, vals); }
 
 void Qwen35::topk_rows(const float * src, int64_t stride, int nrows, int K, int32_t * ids, float * vals, int nv) {
+    topk_enqueue(src, stride, nrows, K, tk_host_, nv);
+    G9_CK(hipStreamSynchronize(st_));
+    memcpy(vals, tk_host_, (size_t) nrows * K * 4); memcpy(ids, tk_host_ + 512, (size_t) nrows * K * 4);
+}
+
+// the K largest of each row into host (pinned: values at 0, ids at 512, [row][K]), queued on the stream
+void Qwen35::topk_enqueue(const float * src, int64_t stride, int nrows, int K, float * host, int nv) {
     if (K < 1 || K > 64 || nrows < 1 || nrows * K > 512) throw std::runtime_error("qwen35: top-k 1..64, rows x K <= 512");
     const int n = nv > 0 && nv < c_.n_vocab ? nv : c_.n_vocab, nb = (n + 4095) / 4096, m = nb * K;
     if (m > 4096 * 4) throw std::runtime_error("qwen35: top-k pass 2 too large");
@@ -3526,11 +3609,63 @@ void Qwen35::topk_rows(const float * src, int64_t stride, int nrows, int K, int3
         float * fv = cv + m; int * fi = ci + m;   // pass 2 writes after the candidates (buffers hold 64 a block, nb >= 2)
         if (m <= 4096) k_topk<4><<<1, 1024, 0, st_>>>(cv, ci, m, K, fv, fi);
         else k_topk<16><<<1, 1024, 0, st_>>>(cv, ci, m, K, fv, fi);
-        G9_CK(hipMemcpyAsync(tk_host_ + r * K, fv, K * 4, hipMemcpyDeviceToHost, st_));
-        G9_CK(hipMemcpyAsync(tk_host_ + 512 + r * K, fi, K * 4, hipMemcpyDeviceToHost, st_));
+        G9_CK(hipMemcpyAsync(host + r * K, fv, K * 4, hipMemcpyDeviceToHost, st_));
+        G9_CK(hipMemcpyAsync(host + 512 + r * K, fi, K * 4, hipMemcpyDeviceToHost, st_));
     }
-    G9_CK(hipStreamSynchronize(st_));
-    memcpy(vals, tk_host_, (size_t) nrows * K * 4); memcpy(ids, tk_host_ + 512, (size_t) nrows * K * 4);
+}
+
+void Qwen35::mtp_upload(const float * rows, int n) {
+    const size_t bytes = (size_t) n * c_.n_embd * 4;
+    // one card or a decode step: one copy as before (pinned pairs: a split prefill chunk, so the host does not wait on it)
+    if (n <= NMAX || !split_) { G9_CK(hipMemcpyAsync(mtpe_.p, up_rows(rows, n), bytes, hipMemcpyHostToDevice, st_)); return; }
+    if (!mpin_[0])
+        for (int i = 0; i < 2; ++i) {
+            G9_CK(hipHostMalloc((void **) &mpin_[i], (size_t) std::max(NMAX, pm_) * c_.n_embd * 4, hipHostMallocDefault));
+            G9_CK(hipEventCreateWithFlags(&mpev_[i], hipEventDisableTiming));
+            G9_CK(hipEventRecord(mpev_[i], st_));
+        }
+    mpi_ ^= 1;
+    G9_CK(hipEventSynchronize(mpev_[mpi_]));   // its upload two prefill chunks ago
+    memcpy(mpin_[mpi_], rows, bytes);
+    G9_CK(hipMemcpyAsync(mtpe_.p, mpin_[mpi_], bytes, hipMemcpyHostToDevice, st_));
+    G9_CK(hipEventRecord(mpev_[mpi_], st_));
+}
+
+const float * Qwen35::up_rows(const float * rows, int n) {
+    if (gq_ < 0) return rows;
+    memcpy(gin_[gq_], rows, (size_t) n * c_.n_embd * 4);   // the group's last upload from it finished (its end waited)
+    return gin_[gq_];
+}
+
+void Qwen35::decode_batch_begin(int g, const int * slots, const int32_t * toks, int B, int K) {
+    if (ts_) throw std::runtime_error("qwen35: decode_batch_begin with tensor split");
+    if (g < 0 || g > 1 || B < 1 || B > BMAX || K < 1 || K > 64 || B * K > 512) throw std::runtime_error("qwen35: decode_batch_begin arguments");
+    if (!gev_[g]) {   // on the home card (current between calls)
+        glog_[g].alloc((size_t) BMAX * c_.n_vocab * 4);
+        G9_CK(hipHostMalloc((void **) &gtk_[g], 1024 * 4, hipHostMallocDefault));
+        G9_CK(hipHostMalloc((void **) &gin_[g], (size_t) BMAX * c_.n_embd * 4, hipHostMallocDefault));
+        G9_CK(hipEventCreateWithFlags(&gev_[g], hipEventDisableTiming));
+    }
+    std::swap(logits_, glog_[g]);   // decode / decode_batch write logits_: this group's buffer
+    gq_ = g;
+    try {
+        const float * rows;
+        if (B == 1) { use_slot(slots[0]); rows = decode(toks[0]); }
+        else rows = decode_batch(slots, toks, B);
+        topk_enqueue(rows, c_.n_vocab, B, K, gtk_[g]);
+    } catch (...) { gq_ = -1; std::swap(logits_, glog_[g]); throw; }
+    gq_ = -1;
+    G9_CK(hipEventRecord(gev_[g], st_));
+    std::swap(logits_, glog_[g]);
+    gB_[g] = B; gK_[g] = K;
+}
+
+const float * Qwen35::decode_batch_end(int g, int32_t * ids, float * vals) {
+    if (g < 0 || g > 1 || !gB_[g]) throw std::runtime_error("qwen35: decode_batch_end without a begin");
+    G9_CK(hipEventSynchronize(gev_[g]));
+    memcpy(vals, gtk_[g], (size_t) gB_[g] * gK_[g] * 4); memcpy(ids, gtk_[g] + 512, (size_t) gB_[g] * gK_[g] * 4);
+    gB_[g] = 0;
+    return glog_[g].as<float>();
 }
 
 void Qwen35::logits_to_host(float * out) const {
