@@ -104,6 +104,7 @@ const float * Qwen35::q4_decode_batch(const int * slots, const int32_t * toks, i
         use_slot(slots[b]);
         if (c.ple_layer >= 0) ple_commit(&toks[b], 1, b);
         ++n_past_;
+        kvh_flush();   // as decode(): without it the ring wraps over rows that never reached host RAM
     }
     use_slot(keep);
     return logits_.as<float>();
