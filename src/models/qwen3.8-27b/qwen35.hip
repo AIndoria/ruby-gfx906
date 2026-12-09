@@ -2960,10 +2960,11 @@ void Qwen35::layer_moe(int il, int nt) {
             step[j] = nc > 0 ? nc : mv_q8_items_nt(*Wm[j]);
             items = items && step[j] > 0;
         }
-        // G9_MOE_DEV (default 1): with MMQ for every expert matrix the rows and items are built on the device (k_moe_group)
-        // and the kernels launched for the most rows / items a chunk can have: no ids readback and stream sync a layer, so
-        // the host keeps queueing (a layer split's two cards run different chunks at once)
-        static const bool mdev = !getenv("G9_MOE_DEV") || atoi(getenv("G9_MOE_DEV")) != 0;
+        // G9_MOE_DEV (default: on with the layer split, off on one card): with MMQ for every expert matrix the rows and items
+        // are built on the device (k_moe_group) and the kernels launched for the most rows / items a chunk can have: no ids
+        // readback and stream sync a layer, so the host keeps queueing (a layer split's two cards run different chunks at once)
+        static const int mdev_env = getenv("G9_MOE_DEV") ? (atoi(getenv("G9_MOE_DEV")) != 0) : -1;
+        const bool mdev = mdev_env >= 0 ? mdev_env != 0 : split_ != 0;
         if (mdev && items && mm[0] && (mrg || mm[1]) && mm[2] && NE <= 512) {
             const int ne = std::min(NE, nz), nrmax = std::min(mrows_max_, nz + 7 * ne);
             int * d = mrow_.as<int>();
@@ -3607,7 +3608,8 @@ void Qwen35::topk_enqueue(const float * src, int64_t stride, int nrows, int K, f
 
 void Qwen35::mtp_upload(const float * rows, int n) {
     const size_t bytes = (size_t) n * c_.n_embd * 4;
-    if (n <= NMAX) { G9_CK(hipMemcpyAsync(mtpe_.p, up_rows(rows, n), bytes, hipMemcpyHostToDevice, st_)); return; }
+    // one card or a decode step: one copy as before (pinned pairs: a split prefill chunk, so the host does not wait on it)
+    if (n <= NMAX || !split_) { G9_CK(hipMemcpyAsync(mtpe_.p, up_rows(rows, n), bytes, hipMemcpyHostToDevice, st_)); return; }
     if (!mpin_[0])
         for (int i = 0; i < 2; ++i) {
             G9_CK(hipHostMalloc((void **) &mpin_[i], (size_t) std::max(NMAX, pm_) * c_.n_embd * 4, hipHostMallocDefault));
