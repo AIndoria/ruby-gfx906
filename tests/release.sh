@@ -56,6 +56,7 @@ while read -r name dir file env; do
     | while read -r st cname detail; do res "$cname" "$st" "$detail"; done
   python3 -I "$T/rag_check.py" off http://127.0.0.1:$PORT | while read -r st cname detail; do res "C.$name.$cname" "$st" "$detail"; done
   timeout 1800 python3 -I "$T/api.py" $PORT "$name" | while read -r st cname detail; do res "$cname" "$st" "$detail"; done
+  timeout 1800 python3 -I "$T/sampler.py" $PORT "$name" | while read -r st cname detail; do res "$cname" "$st" "$detail"; done
   srv_stop "$name"
   python3 -I "$T/loadlog.py" "$OUT/$name-server.log" "$M" "$ROOT/tune" "$name" | while read -r st cname detail; do res "$cname" "$st" "$detail"; done
   gpu_clean "after $name" || break

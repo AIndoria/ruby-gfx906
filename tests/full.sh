@@ -76,11 +76,16 @@ while read -r name dir file env; do
       if ! SRV_VOL="-v $(models_dir):/all:ro" srv_start "$name-E-$w" "$(dirname "$M")" "$(basename "$M")" $env MMPROJ="/all/$mp"; then res E.$name.start-$w FAIL "server did not come up"; srv_stop "$name-E-$w"; continue; fi
       timeout 1800 python3 -I "$T/vision.py" $PORT "$OUT/E-$name-$w.json" "$T/img" > "$OUT/E-$name-$w.txt" 2>&1
       timeout 900 python3 -I "$T/chatdemo.py" $PORT "$OUT" "E-$name-chat-$w" image > "$OUT/E-$name-chat-$w.txt" 2>&1
+      [ $w = cur ] && [[ $name == qwen* ]] && timeout 1800 python3 -I "$T/video.py" $PORT "$OUT/E-$name-video.json" "$T/img" > "$OUT/E-$name-video.txt" 2>&1
       srv_stop "$name-E-$w"; gpu_clean "after $name E $w" || break 2
     done
     IMG=$SRV_IMG_SAVE
     while read -r st c detail; do res "${c/E./E.$name.}" "$st" "$detail"; done < <(grep -E '^(PASS|FAIL) ' "$OUT/E-$name-cur.txt")
     while read -r st c detail; do res "${c/D.chat./E.$name.chat-}" "$st" "$detail"; done < <(grep -E '^(PASS|FAIL) ' "$OUT/E-$name-chat-cur.txt")
+    if [[ $name == qwen* ]]; then   # video (new in 2.0: no previous-release comparison; the checks are exact on their own)
+      grep -qE '^(PASS|FAIL) ' "$OUT/E-$name-video.txt" 2>/dev/null || res E.$name.video FAIL "no result (E-$name-video.txt)"
+      while read -r st c detail; do res "${c/V./E.$name.video.}" "$st" "$detail"; done < <(grep -E '^(PASS|FAIL) ' "$OUT/E-$name-video.txt" 2>/dev/null)
+    fi
     read -r st c detail < <(cmpjson E.$name.same-as-prev "$OUT/E-$name-cur.json" "$OUT/E-$name-prev.json"); res "$c" "$st" "$detail"
   fi
 
@@ -93,6 +98,12 @@ while read -r name dir file env; do
   gen cur "$M" -p "$P" --check-n > "$OUT/G-$name-checkn.txt" 2>&1
   r=$(grep -oE 'check-n:.*' "$OUT/G-$name-checkn.txt" | head -1)
   [[ "$r" == *PASS* ]] && res G.$name.check-n PASS "$r" || res G.$name.check-n FAIL "${r:-no result} (G-$name-checkn.txt)"
+  if [[ $name == qwen* ]]; then   # MTP 3 (Qwen3.8: adaptive depth) must give the plain greedy text
+    gen cur "$M" -p "$P" --temp 0 -n 128 --mtp 3 > "$OUT/G-$name-mtp3.txt" 2> "$OUT/G-$name-mtp3.err"
+    if [ ! -s "$OUT/G-$name-mtp3.txt" ]; then res G.$name.mtp3-greedy FAIL "no text (G-$name-mtp3.err)"
+    elif cmp -s "$OUT/G-$name-mtp3.txt" "$OUT/G-$name-text-cur.txt"; then res G.$name.mtp3-greedy PASS "128 tokens at --mtp 3 equal to --mtp 0"
+    else res G.$name.mtp3-greedy FAIL "--mtp 3 text differs from --mtp 0 (G-$name-mtp3.txt, G-$name-text-cur.txt)"; fi
+  fi
   if [ "$kb" != - ] && [ -n "$kb" ]; then
     case "$kb" in /*) ;; *) kb=$KLDD/$kb ;; esac
     if [ ! -f "$kb" ] || [ ! -x build/bin/g9-kld ]; then res G.$name.kld FAIL "no KLD base $kb or no build/bin/g9-kld"
@@ -108,8 +119,9 @@ while read -r name dir file env; do
   fi
 
   layer H "speed (cool GPU): $name"
-  for run in pp:"--pp 512" d0:"-p \"$P\" --temp 0 -n 256 --mtp 0" d1:"-p \"$P\" --temp 0 -n 256 --mtp 1"; do
+  for run in pp:"--pp 512" d0:"-p \"$P\" --temp 0 -n 256 --mtp 0" d1:"-p \"$P\" --temp 0 -n 256 --mtp 1" d3:"-p \"$P\" --temp 0 -n 256 --mtp 3"; do
     t=${run%%:*}; a=${run#*:}
+    [ $t = d3 ] && [ $name != qwen38 ] && continue   # MTP 3 is the Qwen3.8 default (adaptive depth)
     for w in cur prev cur prev; do cool; eval gen $w "\"$M\"" $a >> "$OUT/H-$name-$t-$w.txt" 2>&1; done
     sc=$(grep -oE '\(([0-9.]+) tok/s\)' "$OUT/H-$name-$t-cur.txt" | tail -n +1 | grep -oE '[0-9.]+' ); sp=$(grep -oE '\(([0-9.]+) tok/s\)' "$OUT/H-$name-$t-prev.txt" | grep -oE '[0-9.]+')
     [ $t = pp ] || { sc=$(grep -oE 'decode [0-9]+ tokens [0-9.]+ s \([0-9.]+ tok/s\)' "$OUT/H-$name-$t-cur.txt" | grep -oE '[0-9.]+ tok/s' | grep -oE '[0-9.]+');
@@ -147,6 +159,21 @@ else
     [[ "$l" == *" 0 failures, 0 text mismatches"* ]] && res I.soak PASS "$l" || res I.soak FAIL "${l:-no result} (I-soak.txt)"
   else res I.soak.start FAIL "server did not come up with SLOTS=4"; fi
   srv_stop qwen4-I-soak; gpu_clean "after I soak" || finish
+  if srv_start qwen4-I-soak8 "$(dirname "$M")" "$(basename "$M")" $env CTX=16384 SLOTS=8; then
+    timeout 3600 python3 -I "$T/soak.py" $PORT "$OUT/I-soak8.json" 64 8 "$T/longprompt.txt" > "$OUT/I-soak8.txt" 2>&1
+    l=$(grep -E '^soak:' "$OUT/I-soak8.txt")
+    [[ "$l" == *" 0 failures, 0 text mismatches"* ]] && res I.soak8 PASS "$l" || res I.soak8 FAIL "${l:-no result} (I-soak8.txt)"
+  else res I.soak8.start FAIL "server did not come up with SLOTS=8"; fi
+  srv_stop qwen4-I-soak8; gpu_clean "after I soak8" || finish
+  # prompt checkpoints spilling to host RAM in a container with a memory limit: a failed host allocation drops
+  # checkpoints and the server keeps going (PR 16)
+  if SRV_DOCKER="--memory=8g" srv_start qwen4-I-ckpt "$(dirname "$M")" "$(basename "$M")" $env; then
+    timeout 2400 python3 -I "$T/ckpt_spill.py" $PORT > "$OUT/I-ckpt.txt" 2>&1
+    while read -r st c detail; do res "$c" "$st" "$detail"; done < <(grep -E '^(PASS|FAIL) ' "$OUT/I-ckpt.txt")
+    s=$(docker inspect -f '{{.State.Running}} oom={{.State.OOMKilled}} exit={{.State.ExitCode}}' ruby-test-qwen4-I-ckpt 2>&1)
+    [[ "$s" == "true oom=false"* ]] && res I.ckpt.alive PASS "server still up under --memory=8g" || res I.ckpt.alive FAIL "server state after: $s"
+  else res I.ckpt.start FAIL "server did not come up under --memory=8g"; fi
+  srv_stop qwen4-I-ckpt; gpu_clean "after I ckpt" || finish
 fi
 
 layer S "layer split: two cards capped at 16 GB each, golden replies as in C (Qwen3.8, Qwen4)"
@@ -165,4 +192,15 @@ else
     [ -n "$l" ] && res S.$name.on PASS "$l" || res S.$name.on FAIL "the server did not split ($name-S-server.log)"
     gpu_clean "after $name S" || break
   done
+  # the pipelined split decode (two slot groups in flight, on by default with the split): concurrent = solo replies
+  read -r _ dir file env < <(models_conf | awk '$1 == "qwen4"')
+  M=$(models_dir)/$dir/$file
+  if [ -z "$ONLY" ] || [[ ",$ONLY," == *",qwen4,"* ]]; then
+    if srv_start qwen4-S-pipe "$(dirname "$M")" "$(basename "$M")" $env G9_SPLIT=1,0 G9_VRAM_LIMIT_GB=16 CTX=16384 SLOTS=4; then
+      timeout 3600 python3 -I "$T/soak.py" $PORT "$OUT/S-pipe-soak.json" 32 4 > "$OUT/S-pipe-soak.txt" 2>&1
+      l=$(grep -E '^soak:' "$OUT/S-pipe-soak.txt")
+      [[ "$l" == *" 0 failures, 0 text mismatches"* ]] && res S.qwen4.pipe-soak PASS "$l" || res S.qwen4.pipe-soak FAIL "${l:-no result} (S-pipe-soak.txt)"
+    else res S.qwen4.pipe.start FAIL "split server with SLOTS=4 did not come up"; fi
+    srv_stop qwen4-S-pipe; gpu_clean "after qwen4 S pipe" || true
+  fi
 fi

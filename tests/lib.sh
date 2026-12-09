@@ -45,7 +45,7 @@ srv_start() {   # srv_start NAME MODELDIR FILE [ENV=VAL ...]: a named, labelled 
   for i in "$@"; do e="$e -e $i"; done
   docker rm -f "ruby-test-$name" > /dev/null 2>&1
   docker run -d --name "ruby-test-$name" --label ruby.test=1 --device=/dev/kfd --device=/dev/dri --group-add video \
-    --group-add "$(getent group render | cut -d: -f3)" --security-opt seccomp=unconfined -p 127.0.0.1:$PORT:8080 \
+    --group-add "$(getent group render | cut -d: -f3)" --security-opt seccomp=unconfined ${SRV_DOCKER:-} -p 127.0.0.1:$PORT:8080 \
     -v "$d:/models:ro" ${SRV_VOL:-} -e MODEL="$f" -e CTX=${G9_TEST_CTX:-32768} $e "$IMG" > /dev/null || return 1
   SRV_S=0
   for i in $(seq 300); do
