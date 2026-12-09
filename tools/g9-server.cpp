@@ -485,17 +485,27 @@ private:
         GenOut & out = j.out;
         Qwen35 & m = *m_;
         m.use_slot(s);
-        const int D = mtp_d_, NM = Qwen35::NMAX, V = m.n_vocab();
-        if (m.n_past() + D + 1 >= n_ctx_) { out.finish = "length"; S.done = true; return; }
+        const int Dmax = mtp_d_, NM = Qwen35::NMAX, V = m.n_vocab();
+        if (m.n_past() + Dmax + 1 >= n_ctx_) { out.finish = "length"; S.done = true; return; }
         std::vector<int32_t> d(NM), in(NM), ys(NM);
         std::vector<float> vs(NM);
         const int np = (int) S.pt.size();
+        // G9_MTP_GAP=g (as g9-gen): adaptive depth, draft k + 1 only while draft k's top-1 logit leads its top-2 by >= g
+        static const float gap = getenv("G9_MTP_GAP") ? (float) atof(getenv("G9_MTP_GAP")) : 0.0f;
+        int32_t tk2[2]; float tv2[2];
+        auto draft = [&](const float * lg, int k) {
+            if (gap <= 0) { m.topk_rows(lg, 0, 1, 1, &d[k], &vs[0], m.mtp_nlog()); return true; }
+            m.topk_rows(lg, 0, 1, 2, tk2, tv2, m.mtp_nlog()); d[k] = tk2[0];
+            return tv2[0] - tv2[1] >= gap;
+        };
         const float * lgd = m.mtp(S.ph, S.pt.data(), np, m.n_past() - np + 1, true);
-        m.topk_rows(lgd, 0, 1, 1, &d[0], &vs[0], m.mtp_nlog());
-        for (int k = 1; k < D; ++k) {
+        bool more = draft(lgd, 0);
+        int dd = 1;
+        for (int k = 1; k < Dmax && more; ++k, ++dd) {
             lgd = m.mtp(m.mtp_h(), &d[k - 1], 1, m.n_past() + k, true);
-            m.topk_rows(lgd, 0, 1, 1, &d[k], &vs[0], m.mtp_nlog());
+            more = draft(lgd, k);
         }
+        const int D = dd;   // drafts this cycle
         in[0] = S.y;
         for (int k = 0; k < D; ++k) in[k + 1] = d[k];
         m.forward_n(in.data(), D + 1);
