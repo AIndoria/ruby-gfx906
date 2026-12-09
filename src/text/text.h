@@ -2,6 +2,7 @@
 // The vocab is loaded with vocab_only (no weights); our engine never uses llama.cpp's compute graph.
 #pragma once
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 #include <cstdint>
@@ -26,6 +27,18 @@ struct SamplerParams {
     float top_p = 0.95f;
     float min_p = 0.0f;
     uint32_t seed = 0xFFFFFFFF;   // LLAMA_DEFAULT_SEED: random
+    // penalties on the reply's own tokens (llama.cpp's penalties sampler); the defaults are off
+    float rep_pen = 1.0f;    // repeat_penalty: > 1 lowers a token the reply already holds
+    float freq_pen = 0.0f;   // frequency_penalty: minus this times how often the reply holds the token
+    float pres_pen = 0.0f;   // presence_penalty: minus this once the reply holds the token
+    int pen_last_n = 64;     // repeat_last_n: how many of the reply's last tokens count (-1: all)
+    bool penalties() const { return rep_pen != 1.0f || freq_pen != 0.0f || pres_pen != 0.0f; }
+};
+
+// a reasoning_effort for a template that reads one (Text::effort_for)
+struct EffortPick {
+    bool off = false;     // thinking off
+    std::string value;    // the value to pass to the template (empty: pass none)
 };
 
 class Text {
@@ -51,6 +64,11 @@ public:
     // <|content_text|> closed by <|end_message|> (control tokens: print them with piece(t, true)), and thinking is set by
     // the template's reasoning_effort (none .. max or 0 .. 0.99), not enable_thinking
     bool inkling_chat() const;
+    // reasoning_effort for a template that is not Inkling's: the values it takes (probed once by rendering a message with
+    // each; Qwen4: xhigh high low off, Qwen3.8: xhigh medium low; empty: the template does not read it), and a client's
+    // value (none minimal low medium high xhigh max) mapped to the nearest of them. Throws invalid_argument on any other.
+    const std::vector<std::string> & effort_values() const;
+    EffortPick effort_for(const std::string & want) const;
     // such a reply (special tokens kept) split into reasoning, content and, with tools, tool calls: the blocks
     // <|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":{...}}<|end_message|> (name from the JSON,
     // arguments = the raw args JSON). partial: the text is a streaming prefix; the result then only grows as the text
@@ -65,6 +83,8 @@ private:
     llama_model * model_ = nullptr;
     const llama_vocab * vocab_ = nullptr;
     common_chat_templates * tmpl_ = nullptr;
+    mutable std::once_flag effort_once_;
+    mutable std::vector<std::string> efforts_;
 };
 
 class Sampler {
@@ -100,6 +120,7 @@ private:
     std::vector<uint8_t> cand_;              // llama_token_data[n_vocab]
     int n_vocab_;
     int k_need_ = 0;
+    bool pen_ = false;   // penalties in the chain: accept() feeds it the reply's tokens
 };
 
 } // namespace g9
