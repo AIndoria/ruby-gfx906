@@ -65,6 +65,7 @@ int main(int argc, char ** argv) {
     int draft_vocab = -1;
     std::string mtp_file, image, mmproj;
     int depth = 0, pp = 0, batch = 0;
+    bool pipe = false;
     bool kv_q8 = false, kv_host = false, pfile = false;
     SamplerParams sp;
     for (int i = 2; i < argc; ++i) {
@@ -93,7 +94,8 @@ int main(int argc, char ** argv) {
         else if (a == "--ctx") n_ctx = std::stoi(next());
         else if (a == "--image") image = next();     // with --mmproj: the prompt is a user turn with this image before it
         else if (a == "--mmproj") mmproj = next();
-        else if (a == "--batch") batch = std::stoi(next());   // test: B prompts in B slots, decode_batch vs each alone (greedy)
+        else if (a == "--batch") batch = std::stoi(next());
+        else if (a == "--pipe") pipe = true;   // with --batch: the batched run as two groups in flight (decode_batch_begin / _end)   // test: B prompts in B slots, decode_batch vs each alone (greedy)
         else if (a == "--temp") sp.temp = std::stof(next());
         else if (a == "--top-k") sp.top_k = std::stoi(next());
         else if (a == "--top-p") sp.top_p = std::stof(next());
@@ -264,6 +266,23 @@ int main(int argc, char ** argv) {
             y[b] = ids[0];
         }
         auto a = std::chrono::steady_clock::now();
+        if (pipe && B >= 2) {   // group 0: the first (B + 1) / 2 slots, group 1 the rest; each group's next step queued at once
+            const int h = (B + 1) / 2, gb[2] = {0, h}, gn[2] = {h, B - h};
+            std::vector<int32_t> gi(B); std::vector<float> gv(B);
+            for (int g = 0; g < 2; ++g) {
+                for (int b = gb[g]; b < gb[g] + gn[g]; ++b) got[b].push_back(y[b]);
+                m.decode_batch_begin(g, &sl[gb[g]], &y[gb[g]], gn[g], 1);
+            }
+            for (int i = 0; i < n_gen; ++i)
+                for (int g = 0; g < 2; ++g) {
+                    m.decode_batch_end(g, &gi[gb[g]], &gv[gb[g]]);
+                    for (int b = gb[g]; b < gb[g] + gn[g]; ++b) { y[b] = gi[b]; gotv[b].push_back(gv[b]); }
+                    if (i + 1 < n_gen) {
+                        for (int b = gb[g]; b < gb[g] + gn[g]; ++b) got[b].push_back(y[b]);
+                        m.decode_batch_begin(g, &sl[gb[g]], &y[gb[g]], gn[g], 1);
+                    }
+                }
+        } else
         for (int i = 0; i < n_gen; ++i) {
             for (int b = 0; b < B; ++b) got[b].push_back(y[b]);
             argmax(m.decode_batch(sl.data(), y.data(), B), B);
@@ -280,8 +299,8 @@ int main(int argc, char ** argv) {
             if (k < n_gen) fprintf(stderr, "slot %d: first difference at token %d\n", b, k);
             else if (kv < n_gen) fprintf(stderr, "slot %d: tokens identical, first top-1 logit difference at step %d (%.9g vs %.9g)\n", b, kv, refv[b][kv], gotv[b][kv]);
         }
-        fprintf(stderr, "batch %d: %d tokens a slot; alone %.1f tok/s, batched %.1f tok/s total (%.1f a slot, %.2fx); %d of %d slots token- and logit-identical\n",
-                B, n_gen, B * n_gen / t_alone, B * n_gen / t_b, n_gen / t_b, t_alone / t_b, same, B);
+        fprintf(stderr, "batch %d%s: %d tokens a slot; alone %.1f tok/s, batched %.1f tok/s total (%.1f a slot, %.2fx); %d of %d slots token- and logit-identical\n",
+                B, pipe ? " (2 groups in flight)" : "", n_gen, B * n_gen / t_alone, B * n_gen / t_b, n_gen / t_b, t_alone / t_b, same, B);
         return same == B ? 0 : 2;
     }
     if (pp > 0) {
