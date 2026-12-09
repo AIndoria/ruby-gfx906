@@ -53,7 +53,7 @@ the same layout repeated in `.pi/` for a project. Project settings load only aft
 | Extending | extensions, skills, templates, themes, packages | edit the file |
 | Sessions | a JSONL tree, resume, fork, compaction | in memory; `/reset` |
 | Context files | AGENTS.md / CLAUDE.md, SYSTEM.md | a fixed system prompt naming the folder |
-| Models | providers, `/model`, router | one URL, the first model on `/v1/models` |
+| Models | providers, `/model`, router | one URL, the first chat model on `/v1/models` (a loaded one first) |
 | Thinking | levels, mapped per API | `/think` on/off (`enable_thinking`) |
 | UI | fullscreen TUI | plain streaming print, gem banner |
 | Speed shown | cost and context in the footer | nothing yet |
@@ -64,26 +64,77 @@ without becoming a second pi.
 
 ## Ruby-Harness v2: candidates ranked by value to Ruby users
 
-Line counts are estimates. All stay stdlib-only and in one file, except the optional folders users add.
+Revised after reading the `models` branch (625426e: `ruby serve` router, `ruby pull`, embed/rerank routing) and the
+`rag` branch (a811592: `g9-server --embed` / `--rerank`, `/v1/embeddings`, `/v1/rerank`, `meta.kind` on
+`/v1/models`, 501 `not_supported_error` without the flag). Line counts are estimates. Everything stays stdlib-only
+and in `chat.py`, except the optional folders users add.
 
-| # | Feature | Why it matters for Ruby | Cost | Take from pi |
+**Already fixed in v1** (commit after c62ccb7): with the router or `--embed`, `/v1/models` also lists embedding,
+reranker and unloaded models, and chat.py used to take `data[0]` blindly. It now takes the first entry without
+`meta.kind`, preferring `"ruby": {"state": "ready"}`, and says clearly when a server has no chat model. Checked
+against stub servers for all five shapes: plain, `--embed`, a router with one model loaded, a router with nothing
+loaded, and embed-only.
+
+| # | Feature | Why it matters for Ruby | Effort | Without server support |
 |---|---|---|---|---|
-| 1 | **Live speed line** after every reply: `312 tok · 94.1 tok/s · prompt 2.1K (1.8K cached) 0.31 s · MTP 1.7/cycle` | The server's last stream chunk already carries `usage` and `timings` (`predicted_per_second`, `cache_n`, `draft_accepted_per_cycle`). It is the one thing that shows what Ruby is for. Optionally a live tok/s while streaming. | ~15 lines | the footer |
-| 2 | **`edit_file` with a diff**: exact `old` → `new`, refused unless `old` occurs once; the y/N prompt shows a coloured unified diff (`difflib`) | Turns the demo into something that changes code safely, and shows the model's tool precision on Ruby. | ~30 | `edit`'s unique-match rule |
-| 3 | **Project context**: read `AGENTS.md` (then `CLAUDE.md`) from the folder and its parents into the system prompt; `--system FILE` to replace the prompt | One file makes the model know the project; no config format needed. | ~12 | context files |
-| 4 | **A tools folder**: every `*.py` in `~/.config/ruby-chat/tools/` (and `.ruby-chat/tools/` after a one-time trust y/N) is imported; a module exposes functions with a docstring and type hints, and chat.py builds the schema (`inspect`). `safe = True` marks read-only ones. | pi-style "drop in a file" extensibility while chat.py stays a single file. It also lets Ruby ship example tools (web fetch, calculator) without bloating the core. | ~30 | extensions, project trust |
-| 5 | **Slash commands as files**: `prompts/*.md` become `/name args`, with `$1`, `$@`, `${1:-x}` and a `description:` line; `/help` lists them | The cheapest reusable workflow (`/review`, `/explain file`); matches pi's format, so files move between the two. | ~20 | prompt templates, same syntax |
-| 6 | **Sessions**: append each message to `~/.local/state/ruby-chat/<folder>/<time>.jsonl`; `--continue` and `/resume` (pick from a list); `/retry` (drop the last answer and ask again) and `/undo` (drop the last turn) as the cheap form of branching | Lets people come back to a long Qwen4 context. A full tree is pi's job; undo and retry cover the demo. | ~40 | JSONL sessions (linear, not a tree) |
-| 7 | **Images**: `@photo.png` in a message attaches it as `image_url` when the server has a projector | Qwen4 and Inkling have vision on Ruby; showing it in a demo costs little. | ~15 | `@` file attach |
-| 8 | **Sandbox mode** `--root DIR`: file tools refuse paths outside DIR; `run_command` off unless `--allow-run` | A real boundary is the container: `docker exec ruby chat` already runs inside it. A path check stops honest mistakes, not hostile code: say so. | ~10 | the security page's stance |
-| 9 | **Themes**: none; keep the fixed palette and `NO_COLOR` | Not worth a format. | 0 | skip |
-| — | **Model switching through a router** | g9-server serves one model (`/v1/models` has one entry), with no router or load/unload. `/model NAME` could only switch `--url`. Needs engine work first. | — | park |
-| — | **RAG through `--embed`** | g9-server has no embeddings endpoint. A grep `search` tool covers the demo. Revisit if the server gains `/v1/embeddings`. | — | park |
-| — | Compaction, MCP, packages, TUI, sub-agents | pi's territory; out of scope for a template. | — | skip |
+| 1 | **Live speed line** after every reply: `312 tok · 94.1 tok/s · TTFT 0.42 s · prompt 2.1K (1.8K cached) · MTP 1.7/cycle` | The last stream chunk already has `usage` and `timings`; TTFT is measured client-side. It shows what Ruby is for, and #2 reuses it. | ~15 lines, S | any OpenAI server: only the fields it sends |
+| 2 | **`/issue` and `/note`** (design below) | Daily drivers file reports that maintainers can act on: hardware, flags, model, log and speed in one block, with the redaction done for them. | client ~90 lines, M; server `/v1/diag` ~80 C++ lines plus a log ring buffer ~25, M | works without `/v1/diag`: the dump says "server diagnostics: not available", and adds sysfs, `/v1/models`, `/health` and the speed line |
+| 3 | **Model switching through the router**: `/model` lists the chat models on `/v1/models` with their state (`ready` / `unloaded`); `/model qwen38` switches and says "loading qwen38 (first request starts it)"; the banner shows the state | `ruby serve` makes several models one endpoint, and switching mid-chat is the natural demo of it. Histories carry over, with thinking stripped for a new model. | ~25, S | one chat model: `/model` shows it and explains there is no router |
+| 4 | **`edit_file` with a diff**: exact `old` → `new`, refused unless `old` occurs once; the y/N prompt shows a coloured unified diff | Code changes the user can check before saying y. | ~30, S | — |
+| 5 | **Project context**: `AGENTS.md` (then `CLAUDE.md`) from the folder and its parents into the system prompt; `--system FILE` | One file and the model knows the project. | ~12, S | — |
+| 6 | **RAG**: `/index [dir]` embeds the folder's text files in ~1K-character chunks through `/v1/embeddings`, kept in memory and cached in `.ruby-chat/index.json` by mtime; a read-only `retrieve` tool embeds the query, takes the top 20 by cosine, and reranks to the top 5 through `/v1/rerank` when a reranker is listed | Shows the `rag` work end to end on the user's own docs. `search` (grep) stays for code. | ~60, M | hidden unless `/v1/models` lists a `meta.kind` `embedding` model; a 501 hides it for the session; no reranker = cosine order only |
+| 7 | **A tools folder**: `*.py` in `~/.config/ruby-chat/tools/` (and the project's `.ruby-chat/tools/` after a trust y/N); schemas from docstrings and type hints; `safe = True` = read-only | pi-style "drop a file in" while chat.py stays one file. | ~30, S | — |
+| 8 | **Slash commands as files**: `prompts/*.md` → `/name args`, with pi's `$1`, `$@`, `${1:-x}` and `description:` | Reusable prompts; the same files work in pi. | ~20, S | — |
+| 9 | **Sessions**: JSONL per folder; `--continue`, `/resume`, `/retry`, `/undo` (linear, not a tree) | Come back to a long context. | ~40, M | — |
+| 10 | **Images**: `@photo.png` → `image_url` | Qwen4 and Inkling have vision on Ruby. | ~15, S | a 4xx from a server without a projector is shown as is |
+| 11 | **`--root DIR`** for the file tools; `run_command` off unless `--allow-run` | Stops honest mistakes; the container is the real boundary. | ~10, S | — |
+| — | Themes, compaction, MCP, packages, a TUI, sub-agents | pi's territory. | — | skip |
 
-Suggested cut: 1-5 as **v2** (~110 lines on top of 209, so chat.py stays near 320), 6-8 as v2.1. Every v2 feature
-gets a `chatdemo.py` check: speed line present, an edit applied with a y, an `AGENTS.md` fact used, a folder tool
-called, a template expanded.
+Suggested cut: **v2 = 1-5** (~175 client lines, so chat.py ends near 390, plus `/v1/diag` in g9-server), **v2.1 =
+6-8**, later 9-11. Every feature gets a `chatdemo.py` check (#2: a dump from a stub server with planted secrets, and
+none of them in the file).
 
-A small engine change would help: have `/v1/models` report the context size (`n_ctx`), so the speed line can show
-"context 14K of 32K" the way pi's footer does.
+### `/issue` and `/note`
+
+**Use.** `/note garbage after ~3K tokens` records a note with the time and the context length at that moment.
+`/issue` (or `chat --issue`, which runs it without a chat) gathers, asks for a description, shows the **whole**
+redacted dump, then asks `save? [y/N]`. On yes it writes `ruby-issue-<YYYYmmdd-HHMMSS>.md` in the working folder and
+prints it for copy-paste. It never opens a URL, never calls GitHub, and never sends the dump anywhere. Its only
+network calls are GETs to the configured Ruby server.
+
+**What goes in** (one markdown block, sections in this order):
+
+| Section | Source |
+|---|---|
+| Description | asked for (multi-line, ends with an empty line) |
+| Notes | the `/note` lines, with time and context length |
+| Ruby | `/v1/diag`: version, image tag and build commit (compile-time defines; the Dockerfile passes the tag as a build arg) |
+| Hardware | `/v1/diag`: GPU name, VRAM total and used per card, as HIP sees them. Client side, when it runs where the cards are (e.g. `docker exec`): `/sys/class/drm/card*/device` (`product_name` / device id, `mem_info_vram_total`, `hwmon/power1_cap`), `/opt/rocm/.info/version`, `uname -r` |
+| Model and server | `/v1/diag`: file name (basename only), quant, size, ctx, slots, MTP depth, KV type, split, host KV, mmproj, embed/rerank models. With the router: `/v1/models` states plus each model's `/v1/diag` |
+| Endpoints | `/v1/models` and `/health`, verbatim (redacted) |
+| Log | `/v1/diag`: the last 200 server log lines, of which errors and warnings, plus the last 30 lines whatever they are. Through the router, its own log tail per model (`/tmp/ruby-serve/NAME.log` is in the same container). |
+| Last request | the speed line (#1): tok/s, TTFT, prompt and cached tokens, MTP acceptance, finish reason |
+| Conversation | **opt-in**: `include the last exchange (1.2K characters)? [y/N]` and, separately, `include the failing tool call?`; both default to no |
+
+**Redaction** (before the preview, and applied to everything including the description; the preview is what gets
+saved):
+- `Authorization` / `Bearer …`, `x-api-key`, `api_key=` / `"api_key": …`, `sk-…`-style tokens, `HF_TOKEN` → `<redacted>`;
+- `$HOME` and `/home/<name>`, `/Users/<name>`, `C:\Users\<name>` → `~`; the login name (`getpass.getuser()`) → `<user>`;
+- `socket.gethostname()` and its FQDN → `<host>`; IPv4 and IPv6 addresses → `<ip>`, except 127.0.0.1, ::1 and 0.0.0.0, which say nothing;
+- model and file paths → basenames;
+- the preview ends with a line listing what was redacted, as counts, so the user can check.
+
+**Proposed `GET /v1/diag` for g9-server** (and the router, which merges its own state with each loaded model's):
+- Read-only; no request body; covered by the existing `--api-key` gate like every route but `/health`, with no new exemption.
+- Never the key, the key-file path, environment variables, full paths (basenames only) or request contents.
+- Returns `{version, commit, image, uptime_s, model{file, quant, size_bytes, arch}, server{ctx, slots, mtp, kv, split, kv_host, mmproj, embed, rerank}, gpus[{name, vram_total, vram_used}], last{n_prompt, n_cached, n_gen, ttft_ms, tok_s, finish}, log[...]}`.
+- The log is a ring buffer of the last 200 lines the server wrote to stderr (a tee in its log function), redacted server-side as well.
+- About 80 lines of C++ plus ~25 for the ring buffer, and a `contract.py` check that it needs the key and contains no key.
+- It also gives #1 `n_ctx`, so the speed line can show "context 14K of 32K".
+
+### Merge note for the release integration
+
+`models` and `rag` both edit `docker/entrypoint.sh` at the same spot as `harness`:
+- `models` adds a `case` for `pull|list|add|remove|serve` right after `set -e`, where `harness` adds the `chat` block. This is a textual conflict; keep both blocks (order doesn't matter: `chat` is not one of those words).
+- `rag` adds the `EMBED`/`RERANK` block after `if [ $# -gt 0 ]`. No overlap with `chat`.
+- `models` also installs `/usr/local/bin/ruby` (ruby.py) next to the `chat` symlink. No clash.
