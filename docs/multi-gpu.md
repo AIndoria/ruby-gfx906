@@ -55,5 +55,5 @@ solo replies (and with eight, requests failed), and with one slot it was slower 
 reads. A fix is planned for 2.0.1. Use the layer split for Qwen4.
 
 **16 GB cards:** use the layer split. It is the mode the release gate checks on two cards capped at 16 GB, its replies
-match one card, and it fits Qwen4 UD-Q4_K_XL on two 16 GB cards; the tensor split needs both halves' working buffers
-on each card and gains nothing for Qwen4.
+match one card, and it fits Qwen4 UD-Q4_K_XL on two 16 GB cards. The tensor split is not available for Qwen4 and
+has not been tested with 16 GB limits.
