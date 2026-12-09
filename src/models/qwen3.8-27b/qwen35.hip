@@ -2623,6 +2623,8 @@ Qwen35::~Qwen35() {
     }
     if (tk_host_) (void) hipHostFree(tk_host_);
     for (int g = 0; g < 2; ++g) {
+        if (mpin_[g]) (void) hipHostFree(mpin_[g]);
+        if (mpev_[g]) (void) hipEventDestroy(mpev_[g]);
         if (gtk_[g]) (void) hipHostFree(gtk_[g]);
         if (gin_[g]) (void) hipHostFree(gin_[g]);
         if (gev_[g]) (void) hipEventDestroy(gev_[g]);
@@ -3505,7 +3507,7 @@ const float * Qwen35::mtp(const float * h, const int32_t * toks, int n, int pos0
     if (!mtp_on_) throw std::runtime_error("qwen35: no MTP head loaded");
     if (n < 1 || n > std::max(NMAX, pm_)) throw std::runtime_error("qwen35: mtp 1..NMAX (prefill: chunk) pairs");
     if (!embd) { for (int i = 0; i < n; ++i) embed_row(f_, *emb_, toks[i], hrow_.data() + (size_t) i * E); embd = hrow_.data(); }
-    G9_CK(hipMemcpyAsync(mtpe_.p, embd, (size_t) n * E * 4, hipMemcpyHostToDevice, st_));
+    mtp_upload(embd, n);
     const std::string nx = L(il, "nextn.");
     // concat [rms(e) * enorm, rms(h) * hnorm] (llama.cpp graph_mtp order)
     k_rmsnorm<256><<<n, 256, 0, st_>>>(mtpe_.as<float>(), Vv(nx + "enorm.weight"), cat_.as<float>(), E, c.eps, E, 2 * E);
@@ -3601,6 +3603,22 @@ void Qwen35::topk_enqueue(const float * src, int64_t stride, int nrows, int K, f
         G9_CK(hipMemcpyAsync(host + r * K, fv, K * 4, hipMemcpyDeviceToHost, st_));
         G9_CK(hipMemcpyAsync(host + 512 + r * K, fi, K * 4, hipMemcpyDeviceToHost, st_));
     }
+}
+
+void Qwen35::mtp_upload(const float * rows, int n) {
+    const size_t bytes = (size_t) n * c_.n_embd * 4;
+    if (n <= NMAX) { G9_CK(hipMemcpyAsync(mtpe_.p, up_rows(rows, n), bytes, hipMemcpyHostToDevice, st_)); return; }
+    if (!mpin_[0])
+        for (int i = 0; i < 2; ++i) {
+            G9_CK(hipHostMalloc((void **) &mpin_[i], (size_t) std::max(NMAX, pm_) * c_.n_embd * 4, hipHostMallocDefault));
+            G9_CK(hipEventCreateWithFlags(&mpev_[i], hipEventDisableTiming));
+            G9_CK(hipEventRecord(mpev_[i], st_));
+        }
+    mpi_ ^= 1;
+    G9_CK(hipEventSynchronize(mpev_[mpi_]));   // its upload two prefill chunks ago
+    memcpy(mpin_[mpi_], rows, bytes);
+    G9_CK(hipMemcpyAsync(mtpe_.p, mpin_[mpi_], bytes, hipMemcpyHostToDevice, st_));
+    G9_CK(hipEventRecord(mpev_[mpi_], st_));
 }
 
 const float * Qwen35::up_rows(const float * rows, int n) {

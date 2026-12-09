@@ -185,6 +185,13 @@ private:
     int gB_[2] = {0, 0}, gK_[2] = {0, 0}, gq_ = -1;   // gq_: the group being queued (its input rows go through gin_)
     const float * up_rows(const float * rows, int n);   // rows for an upload: gin_[gq_] (pinned) while a group is queued
     void topk_enqueue(const float * src, int64_t stride, int nrows, int K, float * host, int nv = 0);
+    // the MTP head's input rows (host) into mtpe_: more than NMAX (a prefill chunk's pairs) through two pinned buffers,
+    // each reused once its last upload is done. A pageable copy of MBs holds the host until the stream gets there, and on
+    // a layer split the far card would wait for its next chunk meanwhile.
+    void mtp_upload(const float * rows, int n);
+    float * mpin_[2] = {nullptr, nullptr};
+    hipEvent_t mpev_[2] = {nullptr, nullptr};
+    int mpi_ = 0;
     DevBuf q8b_;                           // a second q8_1 buffer (fused kernels write it while q8_ is still read)
     DevBuf tkv_, tki_;                     // top-K: per-block candidates (topk_to_host)
     float * tk_host_ = nullptr;            // pinned: K values then K ids
