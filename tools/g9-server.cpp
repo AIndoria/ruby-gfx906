@@ -1,5 +1,6 @@
 // g9-server MODEL.gguf [--host H] [--port P] [--ctx N] [--mtp D] [--mtp-file F] [--alias NAME] [--no-think]
 //                 [--kv q8_0] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]
+//                 [--video-fps F] [--video-max-frames N] [--video-dir DIR]
 // Listens on 127.0.0.1 unless --host says otherwise; with an API key every route but /health needs "Authorization: Bearer KEY".
 // OpenAI-compatible HTTP server on ruby: GET /health, GET /metrics, GET /v1/models, POST /v1/chat/completions (streaming SSE and
 // not). Chat template, tool calls and the reasoning split come from llama.cpp common/chat (Jinja + its output parser
@@ -13,7 +14,10 @@
 // content parts, data: URLs): the vision encoder runs in the request's thread (a repeated image comes from
 // Vision's encoder cache, keyed by the file's SHA-256), the image rows go through
 // our prefill (Qwen35::prefill_embd); an image's rows take hash-derived negative ids in the slot's tokens, so a
-// later request with the same image reuses them like text.
+// later request with the same image reuses them like text. Video (video_url parts: a data: URL, or a file under
+// --video-dir; Qwen3-VL style projectors, ffmpeg on PATH): frames sampled at --video-fps (default 2) up to
+// --video-max-frames (default 64; per request "fps" / "max_frames" in the video_url object), fewer if the context is
+// short, encoded in pairs with timestamps (src/text/video.h). /v1/models meta.video says whether video works.
 // Inkling 2 Mini files (arch inkling2_loop) run on InkEngine: one sequence at a time (requests queue), the prompt in
 // chunks (Inkling::forward), plain sampling; prefix reuse and checkpoints (conv states + SWA rings, ~0.2 GB each)
 // as a Qwen slot. --mtp, --slots > 1 and --mmproj are refused.
@@ -52,6 +56,7 @@
 using namespace g9;
 using json = nlohmann::ordered_json;
 using clk = std::chrono::steady_clock;
+#include "g9-server-video.h"
 
 // an image in a prompt: its rows are T[at .. at + nx * ny) (negative ids), embd holds them (n_embd floats each)
 struct ImgSpan {
@@ -773,7 +778,8 @@ int main(int argc, char ** argv) {
                         "                 [--kv q8_0] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]\n");
         return 1;
     }
-    std::string host = "127.0.0.1", alias, mtp_file, api_key, mmproj;
+    std::string host = "127.0.0.1", alias, mtp_file, api_key, mmproj, video_dir;
+    VideoOpts video_def;
     int port = 8080, n_ctx = 32768, mtp_d = 0, n_slots = 1, bmax = 4;
     bool think_default = true, kv_q8 = false, ctx_given = false, bmax_given = false;
     for (int i = 2; i < argc; ++i) {
@@ -803,6 +809,9 @@ int main(int argc, char ** argv) {
         else if (a == "--slots") n_slots = std::max(1, std::stoi(next()));
         else if (a == "--batch-max") { bmax = std::max(1, std::stoi(next())); bmax_given = true; }
         else if (a == "--mmproj") mmproj = next();
+        else if (a == "--video-fps") video_def.fps = std::stof(next());
+        else if (a == "--video-max-frames") video_def.max_frames = std::max(1, std::stoi(next()));
+        else if (a == "--video-dir") video_dir = next();
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
     }
     if (alias.empty()) { alias = argv[1]; alias = alias.substr(alias.find_last_of('/') + 1); }
@@ -889,6 +898,7 @@ int main(int argc, char ** argv) {
     });
     svr.Get("/v1/models", [&](const httplib::Request &, httplib::Response & res) {
         json j = {{"object", "list"}, {"data", json::array({json{{"id", alias}, {"object", "model"}, {"created", (int64_t) time(nullptr)}, {"owned_by", "ruby"}}})}};
+        if (vis) j["data"][0]["meta"] = video_meta(*vis, video_def);   // --mmproj only: what media it reads
         res.set_content(j.dump(), "application/json");
     });
     svr.Post("/v1/chat/completions", [&](const httplib::Request & rq, httplib::Response & res) {
@@ -907,11 +917,17 @@ int main(int argc, char ** argv) {
         bool ink_tools = false;   // Inkling: read tool-call blocks (tools given, tool_choice not none)
         try {
             common_chat_templates_inputs in;
-            std::vector<std::string> images;   // file bytes, in prompt order
+            std::vector<VisionMedia> images;   // image / video file bytes, in prompt order
             json msgs = body.at("messages");
             for (auto & msg : msgs) {
                 if (!msg.contains("content") || !msg["content"].is_array()) continue;
                 for (auto & part : msg["content"]) {
+                    if (part.is_object() && part.value("type", "") == "video_url") {
+                        if (!vis) throw std::runtime_error("video input needs the server started with --mmproj");
+                        images.push_back(video_part(part, video_def, video_dir, b64_decode));
+                        part = json{{"type", "media_marker"}, {"text", vis->marker()}};
+                        continue;
+                    }
                     if (!part.is_object() || part.value("type", "") != "image_url") continue;
                     if (!vis) throw std::runtime_error("image input needs the server started with --mmproj");
                     const json & iu = part["image_url"];
@@ -919,7 +935,7 @@ int main(int argc, char ** argv) {
                     const size_t comma = url.find(',');
                     if (url.rfind("data:", 0) != 0 || comma == std::string::npos || url.substr(0, comma).find(";base64") == std::string::npos)
                         throw std::runtime_error("image_url: only base64 data: URLs are supported");
-                    images.push_back(b64_decode(url.substr(comma + 1)));
+                    images.push_back(VisionMedia{b64_decode(url.substr(comma + 1))});
                     part = json{{"type", "media_marker"}, {"text", vis->marker()}};
                 }
             }
@@ -960,7 +976,9 @@ int main(int argc, char ** argv) {
                 double encode_ms = 0;
                 {
                     std::lock_guard<std::mutex> lk(vis_mu);
+                    vis->video_budget = std::max(1, n_ctx - 1024);   // the videos' frames leave room for text and the reply
                     segs = vis->segments(*cp, images, eng.n_embd());
+                    for (auto & v : vis->videos) video_log(v);
                     hits = vis->cache_hits;
                     encode_ms = vis->encode_ms;
                 }

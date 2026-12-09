@@ -3,6 +3,7 @@
 #include "chat.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
+#include "hash/hash.h"
 #include <chrono>
 #include <memory>
 #include <stdexcept>
@@ -23,6 +24,7 @@ Vision::Vision(const std::string & mmproj, llama_model * model, int n_threads) {
     ctx_ = mtmd_init_from_file(mmproj.c_str(), model, mp);
     if (!ctx_) throw std::runtime_error("Vision: could not load " + mmproj);
     if (!mtmd_support_vision(ctx_)) throw std::runtime_error("Vision: " + mmproj + " has no vision encoder");
+    video_ = video_supported(ctx_);
 }
 
 Vision::~Vision() { if (ctx_) mtmd_free(ctx_); }
@@ -30,15 +32,43 @@ Vision::~Vision() { if (ctx_) mtmd_free(ctx_); }
 const char * Vision::marker() const { return mtmd_get_marker(ctx_); }
 
 mtmd_input_chunks * Vision::chunks(const common_chat_params & p, const std::vector<std::string> & images) {
-    // bitmaps, in order
+    std::vector<VisionMedia> m(images.size());
+    for (size_t i = 0; i < images.size(); ++i) m[i].bytes = images[i];
+    return chunks(p, m);
+}
+
+mtmd_input_chunks * Vision::chunks(const common_chat_params & p, const std::vector<VisionMedia> & media) {
+    // bitmaps, in order; each media's items: a bitmap index, or -1 and a text (a video's timestamps)
     struct BmFree { void operator()(mtmd_bitmap * b) const { mtmd_bitmap_free(b); } };
     std::vector<std::unique_ptr<mtmd_bitmap, BmFree>> bms;
-    for (auto & im : images) {
-        mtmd_helper_bitmap_wrapper w = mtmd_helper_bitmap_init_from_buf(ctx_, (const unsigned char *) im.data(), im.size(), false,
-                                                                        mtmd_helper_init_opt_default());
-        if (!w.bitmap) throw std::runtime_error("could not decode an image (supported: jpg, png, bmp, gif)");
-        if (mtmd_bitmap_is_audio(w.bitmap)) { mtmd_bitmap_free(w.bitmap); throw std::runtime_error("audio input is not supported"); }
-        bms.emplace_back(w.bitmap);
+    std::vector<std::vector<std::pair<int, std::string>>> items(media.size());
+    videos.clear();
+    int left = video_budget;
+    for (size_t i = 0; i < media.size(); ++i) {
+        const VisionMedia & md = media[i];
+        if (!md.video) {
+            mtmd_helper_bitmap_wrapper w = mtmd_helper_bitmap_init_from_buf(ctx_, (const unsigned char *) md.bytes.data(), md.bytes.size(), false,
+                                                                            mtmd_helper_init_opt_default());
+            if (!w.bitmap) throw std::runtime_error("could not decode an image (supported: jpg, png, bmp, gif)");
+            if (mtmd_bitmap_is_audio(w.bitmap)) { mtmd_bitmap_free(w.bitmap); throw std::runtime_error("audio input is not supported"); }
+            items[i].push_back({(int) bms.size(), std::string()});
+            bms.emplace_back(w.bitmap);
+            continue;
+        }
+        if (!video_) throw std::runtime_error("video input is not available with this model's projector or without ffmpeg");
+        VideoOpts vo = md.vo;
+        if (video_budget > 0) {
+            if (left <= 0) throw std::runtime_error("no room left in the context for another video");
+            vo.max_tokens = vo.max_tokens > 0 ? std::min(vo.max_tokens, left) : left;
+        }
+        VideoInfo vi;
+        std::vector<VideoPart> parts = decode_video(ctx_, md.bytes, hash_sha256_hex(md.bytes.data(), md.bytes.size()), vo, vi);
+        for (auto & pt : parts) {
+            if (pt.bm) { items[i].push_back({(int) bms.size(), std::string()}); bms.emplace_back(pt.bm); pt.bm = nullptr; }
+            else items[i].push_back({-1, pt.text});
+        }
+        left -= vi.est_tokens;
+        videos.push_back(vi);
     }
     // parts: each prompt part split at the marker; template text parses special tokens, user content does not
     const std::string mk = marker();
@@ -52,12 +82,16 @@ mtmd_input_chunks * Vision::chunks(const common_chat_params & p, const std::vect
             const std::string t = part.text.substr(a, m == std::string::npos ? std::string::npos : m - a);
             if (!t.empty()) { texts.push_back(t); plan.push_back({(int) texts.size() - 1, !part.is_input}); }
             if (m == std::string::npos) break;
-            if (nb >= bms.size()) throw std::runtime_error("more image markers than images");
-            plan.push_back({-1 - (int) nb++, false});
+            if (nb >= media.size()) throw std::runtime_error("more image markers than images");
+            for (auto & it : items[nb]) {
+                if (it.first >= 0) plan.push_back({-1 - it.first, false});
+                else { texts.push_back(it.second); plan.push_back({(int) texts.size() - 1, false}); }
+            }
+            ++nb;
             a = m + mk.size();
         }
     }
-    if (nb != bms.size()) throw std::runtime_error("more images than image markers");
+    if (nb != media.size()) throw std::runtime_error("more images than image markers");
     std::vector<mtmd_input_text> it(plan.size());
     std::vector<mtmd_input_part> parts(plan.size());
     std::vector<const mtmd_input_part *> pp(plan.size());
@@ -79,8 +113,14 @@ mtmd_input_chunks * Vision::chunks(const common_chat_params & p, const std::vect
 }
 
 std::vector<VisionSeg> Vision::segments(const common_chat_params & p, const std::vector<std::string> & images, int n_embd) {
+    std::vector<VisionMedia> m(images.size());
+    for (size_t i = 0; i < images.size(); ++i) m[i].bytes = images[i];
+    return segments(p, m, n_embd);
+}
+
+std::vector<VisionSeg> Vision::segments(const common_chat_params & p, const std::vector<VisionMedia> & media, int n_embd) {
     struct ChFree { void operator()(mtmd_input_chunks * c) const { mtmd_input_chunks_free(c); } };
-    std::unique_ptr<mtmd_input_chunks, ChFree> ch(chunks(p, images));
+    std::unique_ptr<mtmd_input_chunks, ChFree> ch(chunks(p, media));
     std::vector<VisionSeg> out;
     encode_ms = 0;
     cache_hits = 0;
