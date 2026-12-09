@@ -174,11 +174,16 @@ def chart(metric, models, t):
 
 
 # The headline chart: the newest same-session Ruby vs llama.cpp pair for each (model, metric, context) below
-HEADLINE = [("Decode", [("UD-IQ3_XXS", "decode", 0, "Decode"), ("UD-IQ3_XXS", "decode_mtp", 0, "Decode with MTP"),
+HEADLINE = [("Decode", [("Qwen4-35B-A3B-UD-Q4_K_XL", "decode_mtp1", 0, "Decode with MTP"),
+                        ("UD-IQ3_XXS", "decode", 0, "Decode"), ("UD-IQ3_XXS", "decode_mtp", 0, "Decode with MTP"),
                         ("Inkling-UD-Q4_K_XL", "decode", 0, "Decode")]),
-            ("Prefill", [("UD-IQ3_XXS", "pp512", 0, "512-token prompt"), ("UD-IQ3_XXS", "pp8192", 0, "8K-token prompt"),
+            ("Prefill", [("Qwen4-35B-A3B-UD-Q4_K_XL", "prefill", 512, "512-token prompt"),
+                         ("UD-IQ3_XXS", "pp512", 0, "512-token prompt"), ("UD-IQ3_XXS", "pp8192", 0, "8K-token prompt"),
                          ("Inkling-UD-Q4_K_XL", "prefill", 1556, "1.5K-token prompt")])]
-HEAD_NAMES = {"UD-IQ3_XXS": "Qwen3.8-27B", "Inkling-UD-Q4_K_XL": "Inkling 2 Mini"}
+HEAD_NAMES = {"Qwen4-35B-A3B-UD-Q4_K_XL": "Qwen4-35B-A3B", "UD-IQ3_XXS": "Qwen3.8-27B", "Inkling-UD-Q4_K_XL": "Inkling 2 Mini"}
+
+# Shown under the headline bars until each model has its same-session numbers (then it moves into HEADLINE)
+COMING_SOON = ["Qwen3.8-Flash-Next · two MI50s", "Bonsai 8B · 1-bit", "Ternary Bonsai 9B", "Ternary Bonsai 27B"]
 
 
 def headline_pairs(rows):
@@ -200,7 +205,7 @@ def headline_pairs(rows):
 
 def headline(pairs, t):
     W, PWH, HEAD, GH = 960, 480, 84, 70
-    H = HEAD + max(len(g) for _, g in pairs) * GH + 34
+    H = HEAD + max(len(g) for _, g in pairs) * GH + 34 + (44 if COMING_SOON else 0)
     o = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" font-family="{FONT}">',
          '<title>Ruby vs llama.cpp, tok/s</title>',
          '<desc>Ruby versus llama.cpp measured in the same session on the same GGUF file (llama.cpp-gfx906 for Qwen, '
@@ -233,6 +238,17 @@ def headline(pairs, t):
                 o.append(f'<rect x="{x0}" y="{by}" width="{w:.1f}" height="16" rx="3" fill="{col}"/>'
                          f'<text x="{x0 + w + 6:.1f}" y="{by + 12.5}" font-size="12" font-weight="{wt}" fill="{ink}">'
                          f'{val:.1f}</text>')
+    if COMING_SOON:
+        y = H - 30
+        o.append(f'<line x1="24" y1="{y - 22}" x2="{W - 24}" y2="{y - 22}" stroke="{t["grid"]}"/>'
+                 f'<text x="24" y="{y + 4}" font-size="12" font-weight="600" letter-spacing="1.2" fill="{t["muted"]}">COMING SOON</text>')
+        x = 132
+        for name in COMING_SOON:
+            w = 20 + 6.9 * len(name)
+            o.append(f'<rect x="{x:.0f}" y="{y - 13}" width="{w:.0f}" height="24" rx="12" fill="none" stroke="{t["ruby"]}" '
+                     f'stroke-dasharray="4 3"/><text x="{x + w / 2:.0f}" y="{y + 4}" font-size="12" font-weight="600" '
+                     f'text-anchor="middle" fill="{t["ruby"]}">{esc(name)}</text>')
+            x += w + 10
     o.append("</svg>")
     return "\n".join(o)
 
