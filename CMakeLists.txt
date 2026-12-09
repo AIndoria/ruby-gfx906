@@ -65,8 +65,12 @@ find_package(rocblas REQUIRED)   # prefill GEMM (gemm.hip)
 target_link_libraries(g9core PUBLIC ggml-base ggml llama hip::host roc::rocblas OpenMP::OpenMP_CXX)
 
 # text side (tokenizer, templates, sampler) needs llama-common
-add_library(g9text STATIC src/text/text.cpp src/text/vision.cpp)
+add_library(g9text STATIC src/text/text.cpp src/text/vision.cpp src/text/video.cpp)
 target_link_libraries(g9text PUBLIC g9core llama-common mtmd)
+target_link_libraries(g9text PRIVATE vendor::hash)   # video ids: SHA-256 of the file
+if (MTMD_VIDEO)   # mtmd's ffmpeg decoder is built: video input (src/text/video.cpp)
+    target_compile_definitions(g9text PRIVATE G9_VIDEO)
+endif()
 target_include_directories(g9text PUBLIC ${LCPP}/tools/mtmd)
 
 function(g9_tool name)
@@ -88,6 +92,7 @@ if (TARGET g9-lab)
     target_link_libraries(g9-lab PRIVATE ${CMAKE_DL_LIBS})
 endif()
 g9_tool(g9-vkld g9text)   # image input quality gate vs llama.cpp (CPU reference)
+g9_tool(g9-video-test g9text)   # video layout + encoder rows vs llama.cpp mtmd (CPU)
 g9_tool(g9-server g9text cpp-httplib)
 if (TARGET g9-server)
     target_include_directories(g9-server PRIVATE ${LCPP}/vendor ${LCPP}/vendor/cpp-httplib)

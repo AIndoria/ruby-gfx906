@@ -36,14 +36,31 @@ cmake -S . -B build -DGGML_HIP=ON
 cmake --build build --target g9-server
 ```
 
-Add `G9_VISION_GPU=1` to the server launch with `--mmproj` to put the
-vision encoder and projector on Ruby's HIP device. With Docker, pass
-`-e G9_VISION_GPU=1`. Set it to `0` or leave it unset to run the encoder
-on the CPU with the same binary. `GGML_HIP` controls which backend is
-built, and defaults to `OFF` in a fresh build. `G9_VISION_GPU` selects
-the encoder's device at startup. Image loading and preprocessing still
-run on the CPU. Ruby logs the encoder backend and the time spent encoding
-uncached images separately from the full image preparation time.
+With `--mmproj`, the vision encoder and projector run on Ruby's HIP
+device when there is room: after the model is loaded, Ruby checks that
+the free VRAM holds the projector file plus about 2 GB (the encoder's
+work buffers at the largest image, and room for the engine's own later
+allocations). If not, for example with a `--ctx` close to the most that
+fits, the encoder runs on the CPU and the log says so. Set
+`G9_VISION_GPU=1` to always use the GPU, or `0` to always use the CPU
+(with Docker, `-e G9_VISION_GPU=0`). `GGML_HIP` controls which backend
+is built, and defaults to `OFF` in a fresh build; without it the encoder
+runs on the CPU. Image loading and preprocessing still run on the CPU.
+Ruby logs the encoder backend and the time spent encoding uncached
+images separately from the full image preparation time.
+
+On one MI50, the GPU encoder used at most 925 MiB more VRAM (a
+2048×2048 image, the largest Qwen3-VL input), and cut the time to first
+token on an image 4 to 15 times:
+
+| Model | Image | CPU encoder | GPU encoder |
+|---|---|---:|---:|
+| Qwen4-35B-A3B Q4_K_XL | 512×512 | 7.3 s | 0.53 s |
+| | 1024×1024 | 22.5 s | 1.6 s |
+| | 1920×1080 | 58.7 s | 3.8 s |
+| Qwen3.8-27B IQ3_XXS | 512×512 | 5.5 s | 1.3 s |
+| | 1024×1024 | 22.2 s | 4.1 s |
+| | 1920×1080 | 51.1 s | 8.6 s |
 
 ### gfx906 head-dimension-72 Flash Attention
 
