@@ -10,3 +10,6 @@
 !harness
 harness/dist
 **/__pycache__
+!scripts/ruby.py
+!scripts/ruby_router.py
+!models/manifest.json
