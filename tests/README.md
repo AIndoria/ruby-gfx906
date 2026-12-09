@@ -45,3 +45,16 @@ Rules:
 | 1.1.5 | same as 1.1.6 | FAIL: same 14 checks |
 
 Run 2026-12-08 with `tests/out-proof.sh` (quick gate, all three models).
+
+## Both GPUs at once
+
+The gate can run as three jobs to finish in about half the time: one a GPU, each with its own models, port, output
+folder and container label, then the split layer on both cards.
+
+    O=tests/out/2.0-rc-$(date +%m%d-%H%M)
+    a=$(gpuq add -n gate-q4 --gpu 0 -e G9_GATE_LABEL=g0 -e G9_TEST_PORT=18190 -e G9_GATE_NO_S=1 --           tests/release.sh IMG --prev PREV --models qwen4 --out $O/gpu0)
+    b=$(gpuq add -n gate-rest --gpu 1 -e G9_GATE_LABEL=g1 -e G9_TEST_PORT=18191 -e G9_GATE_NO_S=1 -e G9_GATE_COMMON=0 --           tests/release.sh IMG --prev PREV --models qwen38,inkling --out $O/gpu1)
+    gpuq add -n gate-split --gpus 0,1 --after $a -e G9_GATE_LABEL=s -e G9_GATE_ONLY_S=1 --           tests/release.sh IMG --prev PREV --out $O/split
+
+The release passes when all three SUMMARY.txt files end in GATE PASS (the third job starts only if the first passed:
+check the second's SUMMARY too).

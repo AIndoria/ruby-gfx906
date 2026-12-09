@@ -4,7 +4,8 @@
 #   gpuq add -n gate --gpu 1 -- tests/release.sh ghcr.io/g0ldd1/ruby-gfx906:1.1.9-rc --prev ghcr.io/g0ldd1/ruby-gfx906:1.1.8
 # Writes OUT/SUMMARY.txt (one PASS / FAIL / WAIVED line a check) and OUT/results.jsonl; exits 1 on any FAIL.
 # Rules (tests/README.md): exact checks, a check that cannot run is a FAIL, a clean GPU before and after every server,
-# known failures only through tests/waivers.txt. --quick: layers A, B, C, F (about 25 min). --bless: write the golden
+# known failures only through tests/waivers.txt. Two GPUs at once: tests/README.md (G9_GATE_LABEL, G9_GATE_NO_S,
+# G9_GATE_ONLY_S, G9_GATE_COMMON). --quick: layers A, B, C, F (about 25 min). --bless: write the golden
 # replies from this image (review the diff before committing them).
 set -u
 cd "$(dirname "$0")/.."
@@ -21,6 +22,11 @@ echo "== $(date '+%F %T') release gate: $IMG$([ -n "$PREV" ] && echo " (previous
 echo "   source $(git log --oneline -1 | cut -c1-60)$(git diff --quiet || echo ' + working tree'), GPU ${ROCR_VISIBLE_DEVICES:-all}" | tee -a "$OUT/SUMMARY.txt"
 docker image inspect "$IMG" > /dev/null 2>&1 || { res image.present FAIL "no image $IMG"; finish; }
 gpu_clean start || finish
+# G9_GATE_ONLY_S=1: only layer S (the two-GPU part, when the rest runs as one job a GPU)
+[ -n "${G9_GATE_ONLY_S:-}" ] && { . "$T/split.sh"; finish; }
+# G9_GATE_COMMON=0: skip the model-independent layers A, B, M and R (they run in the other GPU's job)
+COMMON=${G9_GATE_COMMON:-1}
+if [ "$COMMON" = 1 ]; then
 
 # ---- A. CPU unit tests (the source tree's test programs, built here)
 layer A "unit tests"
@@ -43,6 +49,7 @@ while read -r st c detail; do res "$c" "$st" "$detail"; done < <(grep -E "^(PASS
 layer B "image contents"
 python3 -I "$T/image.py" "$IMG" "$ROOT" "$OUT" | while read -r st name detail; do res "$name" "$st" "$detail"; done
 
+fi
 # ---- C + F. server contract and load log, per model
 layer C "server contract (golden replies, endpoints, streaming, keep-alive, disconnect; Ollama, Anthropic, structured output) + F load log"
 while read -r name dir file env; do
@@ -62,6 +69,7 @@ while read -r name dir file env; do
   gpu_clean "after $name" || break
 done < <(models_conf)
 
+if [ "$COMMON" = 1 ]; then
 # ---- M. model management: ruby pull plans and downloads (from a fake hub), ruby serve (fake backends; full: real ones)
 layer M "model management (ruby pull / list / serve)"
 python3 "$T/models_test.py" --image "$IMG" --out "$OUT" $([ $QUICK = 1 ] && echo --no-gpu) 2> "$OUT/M.log"   | while read -r st name detail; do res "$name" "$st" "$detail"; done
@@ -82,6 +90,7 @@ else
   gpu_clean "after rag"
 fi
 
+fi
 [ $QUICK = 1 ] && finish
 . "$T/full.sh"   # layers D-I
 finish

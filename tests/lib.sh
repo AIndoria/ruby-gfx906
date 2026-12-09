@@ -1,5 +1,7 @@
 # tests/lib.sh: helpers for tests/release.sh (sourced)
 PORT=${G9_TEST_PORT:-18190}
+# G9_GATE_LABEL: this run's container label and name prefix (two gate jobs at once, one a GPU, each its own)
+TLAB=${G9_GATE_LABEL:-1}; TPRE=ruby-test${G9_GATE_LABEL:+-$G9_GATE_LABEL}
 UNIT="g9-api-test g9-stream-test g9-inkstream-test g9-inktools-test g9-grammar-test g9-q4tools-test g9-q4fuzz g9-q4bool-test"
 FAILS=0
 
@@ -16,12 +18,12 @@ waiver() {   # "check  YYYY-MM-DD(expiry)  reason" lines; prints the reason of a
 }
 layer() { echo "-- $1. $2" | tee -a "$OUT/SUMMARY.txt"; }
 finish() {
-  docker ps -aq --filter label=ruby.test=1 | xargs -r docker rm -f > /dev/null 2>&1
+  docker ps -aq --filter label=ruby.test=$TLAB | xargs -r docker rm -f > /dev/null 2>&1
   local n; n=$( [ -f "$OUT/.fails" ] && wc -l < "$OUT/.fails" || echo 0)
   echo "== $(date '+%F %T') $([ "$n" = 0 ] && echo "GATE PASS" || echo "GATE FAIL: $n failed checks")" | tee -a "$OUT/SUMMARY.txt"
   rm -f "$OUT/.fails"; [ "$n" = 0 ]; exit $?
 }
-trap 'docker ps -aq --filter label=ruby.test=1 | xargs -r docker rm -f > /dev/null 2>&1' EXIT
+trap 'docker ps -aq --filter label=ruby.test=$TLAB | xargs -r docker rm -f > /dev/null 2>&1' EXIT
 
 models_dir() { [ -f scripts/local.env ] && . scripts/local.env; echo "${G9_MODELS:-${G9_MOUNT:-$HOME/models}}"; }
 models_conf() { if [ -f "$T/models.local" ]; then cat "$T/models.local"; else cat "$T/models.conf"; fi; }
@@ -35,7 +37,7 @@ gpu_card() {   # sysfs dir of this job's GPU (the first one in ROCR_VISIBLE_DEVI
 }
 gpu_clean() {   # no test containers left, VRAM back under 1 GB (waits up to 60 s: freeing is a little late)
   local c u i; c=$(gpu_card)
-  if [ -n "$(docker ps -aq --filter label=ruby.test=1)" ]; then res "clean.$1" FAIL "test containers still there"; return 1; fi
+  if [ -n "$(docker ps -aq --filter label=ruby.test=$TLAB)" ]; then res "clean.$1" FAIL "test containers still there"; return 1; fi
   [ -n "$c" ] || { res "clean.$1" FAIL "cannot find this job's GPU in sysfs"; return 1; }
   for i in $(seq 60); do u=$(cat "$c/mem_info_vram_used"); [ "$u" -lt 1000000000 ] && return 0; sleep 1; done
   res "clean.$1" FAIL "VRAM in use: $((u / 1048576)) MB on $(basename "$(readlink -f "$c")")"; return 1
@@ -43,16 +45,16 @@ gpu_clean() {   # no test containers left, VRAM back under 1 GB (waits up to 60 
 srv_start() {   # srv_start NAME MODELDIR FILE [ENV=VAL ...]: a named, labelled server on 127.0.0.1:PORT; waits for ready
   local name=$1 d=$2 f=$3 e="" i; shift 3
   for i in "$@"; do e="$e -e $i"; done
-  docker rm -f "ruby-test-$name" > /dev/null 2>&1
-  docker run -d --name "ruby-test-$name" --label ruby.test=1 --device=/dev/kfd --device=/dev/dri --group-add video \
+  docker rm -f "$TPRE-$name" > /dev/null 2>&1
+  docker run -d --name "$TPRE-$name" --label ruby.test=$TLAB --device=/dev/kfd --device=/dev/dri --group-add video \
     --group-add "$(getent group render | cut -d: -f3)" --security-opt seccomp=unconfined ${SRV_DOCKER:-} -p 127.0.0.1:$PORT:8080 \
     -v "$d:/models:ro" ${SRV_VOL:-} -e MODEL="$f" -e CTX=${G9_TEST_CTX:-32768} $e "$IMG" > /dev/null || return 1
   SRV_S=0
   for i in $(seq 300); do
-    docker logs "ruby-test-$name" 2>&1 | grep -q "g9-server: .* on http://" && return 0
-    [ "$(docker inspect -f '{{.State.Running}}' "ruby-test-$name" 2>/dev/null)" = true ] || return 1
+    docker logs "$TPRE-$name" 2>&1 | grep -q "g9-server: .* on http://" && return 0
+    [ "$(docker inspect -f '{{.State.Running}}' "$TPRE-$name" 2>/dev/null)" = true ] || return 1
     sleep 2; SRV_S=$((SRV_S + 2))
   done
   return 1
 }
-srv_stop() { docker logs "ruby-test-$1" > "$OUT/$1-server.log" 2>&1; docker rm -f "ruby-test-$1" > /dev/null 2>&1; }
+srv_stop() { docker logs "$TPRE-$1" > "$OUT/$1-server.log" 2>&1; docker rm -f "$TPRE-$1" > /dev/null 2>&1; }

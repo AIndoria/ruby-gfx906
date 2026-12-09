@@ -20,7 +20,7 @@ docker image inspect "$PREV" > /dev/null 2>&1 || { res full.prev FAIL "no image 
 [ -f "$G9_TEST_ANTHROPIC" ] || res D.sdk.setup-anthropic FAIL "the Anthropic SDK (G9_TEST_ANTHROPIC=$G9_TEST_ANTHROPIC) missing"
 gen() {   # gen WHICH(cur|prev) MODELPATH ARGS...: g9-gen from the image, the model's folder at /models
   local im=$IMG; [ "$1" = prev ] && im=$PREV; local m=$2; shift 2
-  timeout 1800 docker run --rm --label ruby.test=1 --device=/dev/kfd --device=/dev/dri --group-add video --group-add "$(getent group render | cut -d: -f3)" \
+  timeout 1800 docker run --rm --label ruby.test=$TLAB --device=/dev/kfd --device=/dev/dri --group-add video --group-add "$(getent group render | cut -d: -f3)" \
     --security-opt seccomp=unconfined -v "$(dirname "$m"):/models:ro" "$im" g9-gen "/models/$(basename "$m")" "$@" < /dev/null
 }
 cool() {   # wait (up to 10 min) for the GPU edge under 45 C: speed numbers come from a cool card
@@ -170,37 +170,12 @@ else
   if SRV_DOCKER="--memory=8g" srv_start qwen4-I-ckpt "$(dirname "$M")" "$(basename "$M")" $env; then
     timeout 2400 python3 -I "$T/ckpt_spill.py" $PORT > "$OUT/I-ckpt.txt" 2>&1
     while read -r st c detail; do res "$c" "$st" "$detail"; done < <(grep -E '^(PASS|FAIL) ' "$OUT/I-ckpt.txt")
-    s=$(docker inspect -f '{{.State.Running}} oom={{.State.OOMKilled}} exit={{.State.ExitCode}}' ruby-test-qwen4-I-ckpt 2>&1)
+    s=$(docker inspect -f '{{.State.Running}} oom={{.State.OOMKilled}} exit={{.State.ExitCode}}' $TPRE-qwen4-I-ckpt 2>&1)
     [[ "$s" == "true oom=false"* ]] && res I.ckpt.alive PASS "server still up under --memory=8g" || res I.ckpt.alive FAIL "server state after: $s"
   else res I.ckpt.start FAIL "server did not come up under --memory=8g"; fi
   srv_stop qwen4-I-ckpt; gpu_clean "after I ckpt" || finish
 fi
 
-layer S "layer split: two cards capped at 16 GB each, golden replies as in C (Qwen3.8, Qwen4)"
-if [ "$(echo "${ROCR_VISIBLE_DEVICES:-}" | tr , "\n" | grep -c .)" -lt 2 ]; then
-  res S.gpus FAIL "the split layer needs two GPUs: run the gate with gpuq --gpus 0,1"
-else
-  for name in qwen38 qwen4; do
-    [ -z "$ONLY" ] || [[ ",$ONLY," == *",$name,"* ]] || continue
-    read -r _ dir file env < <(models_conf | awk -v n=$name "\$1 == n")
-    M=$(models_dir)/$dir/$file; [ -f "$M" ] || { res S.$name.model FAIL "model file missing: $M"; continue; }
-    if ! srv_start "$name-S" "$(dirname "$M")" "$(basename "$M")" $env G9_SPLIT=1,0 G9_VRAM_LIMIT_GB=16; then
-      res S.$name.start FAIL "split server did not come up ($name-S-server.log)"; srv_stop "$name-S"; continue; fi
-    python3 -I "$T/contract.py" $PORT "$name" "$T/golden/$name.json" "$OUT" | while read -r st c detail; do res "${c/C./S.}" "$st" "$detail"; done
-    srv_stop "$name-S"
-    l=$(grep -E "layer split: layers" "$OUT/$name-S-server.log" | head -1)
-    [ -n "$l" ] && res S.$name.on PASS "$l" || res S.$name.on FAIL "the server did not split ($name-S-server.log)"
-    gpu_clean "after $name S" || break
-  done
-  # the pipelined split decode (two slot groups in flight, on by default with the split): concurrent = solo replies
-  read -r _ dir file env < <(models_conf | awk '$1 == "qwen4"')
-  M=$(models_dir)/$dir/$file
-  if [ -z "$ONLY" ] || [[ ",$ONLY," == *",qwen4,"* ]]; then
-    if srv_start qwen4-S-pipe "$(dirname "$M")" "$(basename "$M")" $env G9_SPLIT=1,0 G9_VRAM_LIMIT_GB=16 CTX=16384 SLOTS=4; then
-      timeout 3600 python3 -I "$T/soak.py" $PORT "$OUT/S-pipe-soak.json" 32 4 > "$OUT/S-pipe-soak.txt" 2>&1
-      l=$(grep -E '^soak:' "$OUT/S-pipe-soak.txt")
-      [[ "$l" == *" 0 failures, 0 text mismatches"* ]] && res S.qwen4.pipe-soak PASS "$l" || res S.qwen4.pipe-soak FAIL "${l:-no result} (S-pipe-soak.txt)"
-    else res S.qwen4.pipe.start FAIL "split server with SLOTS=4 did not come up"; fi
-    srv_stop qwen4-S-pipe; gpu_clean "after qwen4 S pipe" || true
-  fi
-fi
+# S: tests/split.sh. G9_GATE_NO_S=1 leaves it to its own two-GPU job (release.sh with G9_GATE_ONLY_S=1).
+if [ -n "${G9_GATE_NO_S:-}" ]; then echo "-- S. layer split: runs in its own two-GPU job (G9_GATE_ONLY_S)" | tee -a "$OUT/SUMMARY.txt"
+else . "$T/split.sh"; fi
