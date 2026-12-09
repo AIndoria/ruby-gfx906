@@ -2,6 +2,7 @@
 // where the function name belongs)
 #include "text.h"
 #include "chat.h"
+#include "json-schema-to-grammar.h"
 #include <cstdio>
 #include <cmath>
 using namespace g9;
@@ -75,6 +76,32 @@ int main(int argc, char ** argv) {
         try { call = !common_chat_parse(common_chat_input("x\n</think>\n\n<tool_call>\n<function=bash>\n<parameter=command>\n<a>\n</parameter>\n</a>\n</parameter>\n</function>\n</tool_call>"), false, pp).tool_calls.empty(); }
         catch (const std::exception &) {}
         CHECK(!call, "the released reply is not read as a cut-off call");
+    }
+    {   // response_format: a grammar that is not lazy (from the JSON schema), free while thinking
+        common_chat_params jp;
+        jp.grammar = json_schema_to_grammar(common_json::parse(R"({"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]})"));
+        jp.grammar_lazy = false;
+        auto walk = [&](Sampler & q, const std::string & t) { for (int32_t k : ids(t)) { if (!q.allowed(k)) return false; q.accept(k); } return true; };
+        const int32_t think = ids("<think>").size() == 1 ? ids("<think>")[0] : -1;
+        jp.generation_prompt = cp.generation_prompt;   // the template opened the thinking
+        Sampler a(sp, tx.n_vocab());
+        CHECK(a.set_tool_grammar(tx, jp), "response_format grammar set");
+        CHECK(walk(a, "Think about {not json} and prose.</think>"), "response_format: the thinking is free");
+        CHECK(!a.allowed(ids("Sure")[0]) && a.allowed(ids("{")[0]), "response_format: prose refused after the thinking, { allowed");
+        CHECK(!a.allowed(ids("<|im_end|>")[0]), "response_format: cannot stop before the object");
+        CHECK(walk(a, "{\"n\": 42}"), "response_format: a matching object");
+        CHECK(a.allowed(ids("<|im_end|>")[0]), "response_format: may stop after the object");
+        Sampler b(sp, tx.n_vocab());
+        b.set_tool_grammar(tx, jp);
+        CHECK(!walk(b, "x</think>{\"m\": 1}"), "response_format: a key the schema does not have is refused");
+        jp.generation_prompt = "<|im_start|>assistant\n";   // no thinking in the prompt: the model may open it
+        Sampler c(sp, tx.n_vocab());
+        c.set_tool_grammar(tx, jp);
+        CHECK(think >= 0 && c.allowed(think) && walk(c, "<think>prose</think>{\"n\": 1}"), "response_format: the model may open its thinking first");
+        jp.generation_prompt = "<|im_start|>assistant\n<think>\n\n</think>\n\n";   // thinking off
+        Sampler d(sp, tx.n_vocab());
+        d.set_tool_grammar(tx, jp);
+        CHECK(!d.allowed(think) && walk(d, "{\"n\": 7}"), "response_format, thinking off: JSON right away, no <think>");
     }
     printf("%s\n", fails ? "FAILED" : "ALL PASS");
     return fails != 0;

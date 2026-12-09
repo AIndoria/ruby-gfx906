@@ -80,7 +80,8 @@ public:
     // The template's lazy tool-call grammar (as llama-server): idle until <tool_call> outside the thinking, then only
     // well-formed calls of the request's tools. A picked token is checked with allowed(); a rejected one is picked again
     // over the allowed tokens (topk_allowed on the full logits, then sample_topk). accept() advances the grammar.
-    bool set_tool_grammar(const Text & tx, const common_chat_params & p);   // false: no lazy grammar, or it did not parse
+    // A grammar that is not lazy (response_format) holds from the first token after any thinking.
+    bool set_tool_grammar(const Text & tx, const common_chat_params & p);   // false: no grammar, or it did not parse
     bool constrained() const { return gmr_ && !in_think_; }
     bool allowed(int32_t tok) const;
     int topk_allowed(const float * logits, int k, int32_t * ids, float * vals);   // returns how many (<= k)
@@ -93,6 +94,7 @@ private:
     std::string tail_;   // the last bytes of the reply
     llama_sampler * gmr_ = nullptr;
     bool in_think_ = false;
+    bool think_first_ = false;   // a grammar that is not lazy: <think> is allowed until the first constrained token
     int32_t think_start_ = -1, think_end_ = -1;
     llama_sampler * chain_ = nullptr;
     std::vector<uint8_t> cand_;              // llama_token_data[n_vocab]
