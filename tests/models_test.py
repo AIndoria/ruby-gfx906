@@ -292,9 +292,10 @@ class RouterRun:
             time.sleep(0.2)
 
     def text(self):
-        if self.name:
+        if self.name and not getattr(self, "gone", False):
             r = subprocess.run(["docker", "logs", self.name], capture_output=True, text=True)
-            open(self.log, "w").write(r.stdout + r.stderr)
+            if r.returncode == 0:
+                open(self.log, "w").write(r.stdout + r.stderr)
         return open(self.log).read() if os.path.exists(self.log) else ""
 
     def stop(self):
@@ -302,6 +303,7 @@ class RouterRun:
             self.text()
             subprocess.run(["docker", "stop", "-t", "60", self.name], capture_output=True)
             subprocess.run(["docker", "rm", "-f", self.name], capture_output=True)
+            self.gone = True
         elif self.p:
             self.p.terminate()
             try:
@@ -311,7 +313,8 @@ class RouterRun:
 
     def chat(self, model, stream=False, key=None, max_tokens=16, prompt="Say hi."):
         b = {"model": model, "messages": [{"role": "user", "content": prompt}], "max_tokens": max_tokens,
-             "temperature": 0, "stream": stream}
+             "temperature": 0, "stream": stream, "chat_template_kwargs": {"enable_thinking": False},
+             "reasoning_effort": "none"}    # thinking off (Qwen / Inkling), so a short reply is all answer
         return http("POST", self.url + "/v1/chat/completions", b, {"Authorization": "Bearer " + key} if key else None)
 
     def models(self):
@@ -536,14 +539,14 @@ def check_gpu(tmp):
     R = RouterRun(tmp, rpath, tmp, "32", dict(env), gpu=True, server_bin=sb, tag="gpu1")
     try:
         t0 = time.time()
-        st, b1 = R.chat("qwen3.8-27b", max_tokens=24, prompt="What is the capital of France? Answer in one word.")
-        st2, b2 = R.chat("inkling", max_tokens=24, prompt="What is the capital of France? Answer in one word.")
+        st, b1 = R.chat("qwen3.8-27b", max_tokens=48, prompt="What is the capital of France? Answer in one word.")
+        st2, b2 = R.chat("inkling", max_tokens=48, prompt="What is the capital of France? Answer in one word.")
         m = R.models()
         res(st == 200 and st2 == 200 and m["qwen3.8-27b"]["state"] == "ready" and m["inkling"]["state"] == "ready",
             "gpu.two-loaded", "both on card 0 in %.0f s: %r / %r" % (time.time() - t0, (content(b1) or "")[:40], (content(b2) or "")[:40]))
         res("paris" in (content(b1) or "").lower() and "paris" in (content(b2) or "").lower(), "gpu.replies",
             "both say Paris" if st == 200 else b1[:200])
-        st, sb_ = R.chat("inkling", stream=True, max_tokens=24, prompt="Count from 1 to 5.")
+        st, sb_ = R.chat("inkling", stream=True, max_tokens=48, prompt="Count from 1 to 5.")
         txt, done = stream_text(sb_)
         res(st == 200 and done and len(txt) > 3, "gpu.stream", "%d chars and [DONE]: %r" % (len(txt), txt[:40]))
         st, body = http("POST", R.url + "/ruby/unload", {"model": "inkling"})
