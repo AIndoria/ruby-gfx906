@@ -27,7 +27,7 @@ static std::string mismatch(const std::string & path, const GGUFFile & f, const 
     return "";
 }
 
-MtpHead resolve_mtp_head(const std::string & model_path, const GGUFFile & f, const QwenConfig & c, const std::string & arg) {
+static MtpHead resolve_file(const std::string & model_path, const GGUFFile & f, const QwenConfig & c, const std::string & arg) {
     MtpHead h;
     if (arg == "none") { h.note = "--mtp-file none: no separate head"; return h; }
     if (!arg.empty()) {
@@ -78,6 +78,14 @@ MtpHead resolve_mtp_head(const std::string & model_path, const GGUFFile & f, con
     return h;
 }
 
+MtpHead resolve_mtp_head(const std::string & model_path, const GGUFFile & f, const QwenConfig & c, const std::string & arg) {
+    MtpHead h = resolve_file(model_path, f, c, arg);
+    // Qwen3.8-27B (dense qwen35, 64 layers, n_embd 5120): gap 2 at depth >= 3. Measured on UD-IQ3_XXS, 5 prompts:
+    // --mtp 3 with gap 2 beat every fixed depth on every prompt (+1.0 to +4.4 %), greedy text identical
+    if (!c.moe && !c.qwen4 && c.n_layer == 64 && c.n_embd == 5120) h.def_gap = 2.0f;
+    return h;
+}
+
 std::string mtp_settings(const MtpHead & h, bool has_head, int depth_arg, float gap_arg, int vocab_arg, bool greedy_only,
                          bool greedy, MtpSettings & s) {
     const bool rec = !h.path.empty();   // recommendations come only from a head file in use
@@ -94,6 +102,7 @@ std::string mtp_settings(const MtpHead & h, bool has_head, int depth_arg, float 
     if (gap_arg >= 0) { s.gap = gap_arg; gs = "--mtp-gap"; }
     else if (getenv("G9_MTP_GAP")) { s.gap = (float) atof(getenv("G9_MTP_GAP")); gs = "G9_MTP_GAP"; }
     else if (rec && h.gap > 0) { s.gap = h.gap; gs = "the head file's"; }
+    else if (h.def_gap > 0 && s.depth >= 3) { s.gap = h.def_gap; gs = "the model's default at depth >= 3"; }
     else { s.gap = 0; gs = "off"; }
     const char * vs;
     if (vocab_arg >= 0) { s.vocab = vocab_arg; vs = "--draft-vocab"; }
