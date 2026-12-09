@@ -53,6 +53,10 @@ COPY docker/entrypoint.sh /usr/local/bin/ruby-entrypoint
 COPY examples/chat.py examples/ruby-gem.ans /usr/local/share/ruby/
 RUN chmod +x /usr/local/bin/ruby-entrypoint && ln -s ruby-entrypoint /usr/local/bin/chat
 
+# reported by GET /v1/diag (bug reports): docker build --build-arg RUBY_VERSION=2.0.0 --build-arg RUBY_COMMIT=$(git rev-parse --short HEAD)
+ARG RUBY_VERSION=dev
+ARG RUBY_COMMIT=
+ENV RUBY_VERSION=${RUBY_VERSION} RUBY_COMMIT=${RUBY_COMMIT}
 ENV HOME=/tmp
 EXPOSE 8080
 VOLUME /models
