@@ -58,3 +58,14 @@ folder and container label, then the split layer on both cards.
 
 The release passes when all three SUMMARY.txt files end in GATE PASS (the third job starts only if the first passed:
 check the second's SUMMARY too).
+
+## Against recorded figures
+
+`G9_GATE_PAPER=tests/paper-1.1.8.conf` compares tool-call failures and speed with the previous releases recorded
+
+## Against recorded figures
+
+`G9_GATE_PAPER=tests/paper-1.1.8.conf` compares tool-call failures and speed with the previous release's recorded
+figures instead of running its image again (a check with no figure in the file still runs the previous image; tool
+calls with no figure must have no failures). Greedy text and vision replies still run the previous image (a few
+minutes). The speed figures come from bench/results.csv, measured on a cool GPU at the same cap.

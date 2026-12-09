@@ -14,6 +14,10 @@ export G9_TEST_OPENAI=${G9_TEST_OPENAI:-$HOME/.local/opt/node/lib/node_modules/@
 export G9_TEST_ANTHROPIC=${G9_TEST_ANTHROPIC:-$HOME/.local/opt/node/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@anthropic-ai/sdk/index.mjs}
 [ -x build/bin/g9-kld ] || bash scripts/build.sh g9-kld > "$OUT/G-build.log" 2>&1 || res G.build FAIL "g9-kld did not build (G-build.log)"
 gate() { awk -v n="$1" -v c="$2" '$1 == n { print $c }' "$GATE"; }
+# G9_GATE_PAPER=FILE: the previous release's recorded figures ("name test value": tools = tool-call failures of 287;
+# pp, d0, d1, d3 = tok/s). A check with a figure there does not run the previous image; one without runs it as before.
+PAPER=${G9_GATE_PAPER:-}; [ -z "$PAPER" ] || [ -f "$PAPER" ] || { res full.paper FAIL "no file $PAPER"; finish; }
+paper() { [ -n "$PAPER" ] && awk -v n="$1" -v t="$2" '$1 == n && $2 == t { print $3; exit }' "$PAPER"; }
 if [ -z "$PREV" ]; then res full.prev FAIL "layers D-I compare with the last release: pass --prev IMAGE"; finish; fi
 docker image inspect "$PREV" > /dev/null 2>&1 || { res full.prev FAIL "no image $PREV"; finish; }
 [ -x "$NODE" ] && [ -f "$G9_TEST_OPENAI" ] || res D.sdk.setup FAIL "node ($NODE) or the OpenAI SDK (G9_TEST_OPENAI=$G9_TEST_OPENAI) missing"
@@ -46,7 +50,8 @@ while read -r name dir file env; do
   mp=$(gate $name 2); kb=$(gate $name 3); kmax=$(gate $name 4)
 
   layer D "tool calls: $name"
-  for w in cur prev; do
+  ptools=$(paper $name tools); dws="cur prev"; [ -n "$PAPER" ] && dws=cur   # with paper figures: this image only
+  for w in $dws; do
     IMG=$SRV_IMG_SAVE; [ $w = prev ] && IMG=$PREV
     if ! srv_start "$name-D-$w" "$(dirname "$M")" "$(basename "$M")" $env; then res D.$name.start-$w FAIL "server did not come up"; srv_stop "$name-D-$w"; continue; fi
     timeout 5400 python3 -I "$T/tools.py" $PORT "$OUT/D-$name-tools-$w.json" > "$OUT/D-$name-tools-$w.txt" 2>&1
@@ -57,7 +62,8 @@ while read -r name dir file env; do
     srv_stop "$name-D-$w"; gpu_clean "after $name D $w" || break 2
   done
   IMG=$SRV_IMG_SAVE
-  fc=$(grep -oE '[0-9]+ FAILED' "$OUT/D-$name-tools-cur.txt" | grep -oE '^[0-9]+'); fp=$(grep -oE '[0-9]+ FAILED' "$OUT/D-$name-tools-prev.txt" | grep -oE '^[0-9]+')
+  fc=$(grep -oE '[0-9]+ FAILED' "$OUT/D-$name-tools-cur.txt" | grep -oE '^[0-9]+'); fp=$(grep -oE '[0-9]+ FAILED' "$OUT/D-$name-tools-prev.txt" 2>/dev/null | grep -oE '^[0-9]+')
+  [ -n "$PAPER" ] && fp=${ptools:-0}   # no figure on paper: none may fail
   if [ -z "$fc" ] || [ -z "$fp" ]; then res D.$name.tools FAIL "no result (cur '${fc}', prev '${fp}'; D-$name-tools-*.txt)"
   elif [ "$fc" -le "$fp" ]; then res D.$name.tools PASS "$(grep SUM "$OUT/D-$name-tools-cur.txt" | cut -c1-90) (prev: $fp failed)"
   else res D.$name.tools FAIL "$fc failed, the previous release $fp ($(grep SUM "$OUT/D-$name-tools-cur.txt" | cut -c6-90))"; fi
@@ -122,7 +128,8 @@ while read -r name dir file env; do
   for run in pp:"--pp 512" d0:"-p \"$P\" --temp 0 -n 256 --mtp 0" d1:"-p \"$P\" --temp 0 -n 256 --mtp 1" d3:"-p \"$P\" --temp 0 -n 256 --mtp 3"; do
     t=${run%%:*}; a=${run#*:}
     [ $t = d3 ] && [ $name != qwen38 ] && continue   # MTP 3 is the Qwen3.8 default (adaptive depth)
-    for w in cur prev cur prev; do cool; eval gen $w "\"$M\"" $a >> "$OUT/H-$name-$t-$w.txt" 2>&1; done
+    pv=$(paper $name $t); hws="cur prev cur prev"; [ -n "$pv" ] && { hws="cur cur"; echo "(paper) decode 0 tokens 0 s ($pv tok/s)" > "$OUT/H-$name-$t-prev.txt"; }
+    for w in $hws; do cool; eval gen $w "\"$M\"" $a >> "$OUT/H-$name-$t-$w.txt" 2>&1; done
     sc=$(grep -oE '\(([0-9.]+) tok/s\)' "$OUT/H-$name-$t-cur.txt" | tail -n +1 | grep -oE '[0-9.]+' ); sp=$(grep -oE '\(([0-9.]+) tok/s\)' "$OUT/H-$name-$t-prev.txt" | grep -oE '[0-9.]+')
     [ $t = pp ] || { sc=$(grep -oE 'decode [0-9]+ tokens [0-9.]+ s \([0-9.]+ tok/s\)' "$OUT/H-$name-$t-cur.txt" | grep -oE '[0-9.]+ tok/s' | grep -oE '[0-9.]+');
                      sp=$(grep -oE 'decode [0-9]+ tokens [0-9.]+ s \([0-9.]+ tok/s\)' "$OUT/H-$name-$t-prev.txt" | grep -oE '[0-9.]+ tok/s' | grep -oE '[0-9.]+'); }
@@ -132,7 +139,7 @@ c = [float(x) for x in sys.argv[1].split()]; p = [float(x) for x in sys.argv[2].
 if not c or not p: print("FAIL no numbers (cur %s, prev %s)" % (c, p)); sys.exit()
 mc, mp = max(c), max(p); r = mc / mp - 1
 st = "FAIL" if r < -0.05 else "PASS"
-print("%s %.1f tok/s vs %.1f the previous release (%+.1f %%%s)" % (st, mc, mp, 100 * r, ", over -3 %: look at it" if -0.05 <= r < -0.03 else ""))
+print("%s %.1f tok/s vs %.1f the previous release" + (" (paper)" if len(p) == 1 else "") + " (%+.1f %%%s)" % (st, mc, mp, 100 * r, ", over -3 %: look at it" if -0.05 <= r < -0.03 else ""))
 PY
 )
     res H.$name.$t "$st" "$d"
