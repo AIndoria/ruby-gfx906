@@ -139,9 +139,10 @@ c = [float(x) for x in sys.argv[1].split()]; p = [float(x) for x in sys.argv[2].
 if not c or not p: print("FAIL no numbers (cur %s, prev %s)" % (c, p)); sys.exit()
 mc, mp = max(c), max(p); r = mc / mp - 1
 st = "FAIL" if r < -0.05 else "PASS"
-print("%s %.1f tok/s vs %.1f the previous release" + (" (paper)" if len(p) == 1 else "") + " (%+.1f %%%s)" % (st, mc, mp, 100 * r, ", over -3 %: look at it" if -0.05 <= r < -0.03 else ""))
+print(("%s %.1f tok/s vs %.1f the previous release" + (" (paper)" if len(p) == 1 else "") + " (%+.1f %%%s)") % (st, mc, mp, 100 * r, ", over -3 %: look at it" if -0.05 <= r < -0.03 else ""))
 PY
 )
+    [ -n "$st" ] || { st=FAIL; d="no verdict (the comparison printed nothing; H-$name-$t-*.txt)"; }
     res H.$name.$t "$st" "$d"
   done
   gpu_clean "after $name G/H" || break
