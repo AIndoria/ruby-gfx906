@@ -71,8 +71,8 @@ without becoming a second pi.
 
 ## Ruby-Harness v2: candidates ranked by value to Ruby users
 
-Revised after reading the `models` branch (d9ba56c: `ruby serve` router, `ruby pull`, embed/rerank routing) and the
-`rag` branch (a75df78: `g9-server --embed` / `--rerank`, `/v1/embeddings`, `/v1/rerank`, `meta.kind` on
+Revised after reading the `models` branch (`ruby serve` router, `ruby pull`, embed/rerank routing) and the
+`rag` branch (`g9-server --embed` / `--rerank`, `/v1/embeddings`, `/v1/rerank`, `meta.kind` on
 `/v1/models`, 501 `not_supported_error` without the flag). Line counts are estimates. Everything stays stdlib-only
 and in `chat.py`, except the optional folders users add.
 
