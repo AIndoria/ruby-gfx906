@@ -154,6 +154,9 @@ def check_plan(tmp):
     res(rc == 0 and "UD-IQ2_M" in out and "one card" in out, "plan.quant-override", out.splitlines()[1] if rc == 0 else out[-300:])
     rc, out = run_ruby(["pull", "qwen4", "-n", "--vram", "16,16", "--quant", "UD-IQ4_XS"] + base, mounts=[tmp])
     res(rc == 0 and "layer split" in out, "plan.quant-override-split", "UD-IQ4_XS (too big for one 16 GB card) splits" if rc == 0 else out[-300:])
+    rc, out = run_ruby(["pull", "qwen4", "-n", "--vram", "32"] + base, mounts=[tmp])
+    res(rc == 0 and "placeholder" in out and "PLACEHOLDER.gguf" not in out, "plan.mtp-head-placeholder",
+        "the head is skipped while its manifest entry is a placeholder")
     rc, out = run_ruby(["pull", "qwen4", "-n", "--vram", "32", "--ctx", "2000000"] + base, mounts=[tmp])
     res(rc != 0 and "does not fit" in out, "plan.ctx-too-big", out.strip().splitlines()[-1] if out.strip() else "")
     rc, out = run_ruby(["pull", "inkling", "-n", "--vram", "8"] + base, mounts=[tmp])
@@ -181,7 +184,7 @@ def check_pull(tmp):
     repo = os.path.join(hub, "test", "Tiny-GGUF")
     os.makedirs(os.path.join(repo, "Q4"), exist_ok=True)
     files = {"Q4/Tiny-Q4-00001-of-00002.gguf": 3_000_000, "Q4/Tiny-Q4-00002-of-00002.gguf": 1_000_000, "mmproj-F16.gguf": 200_000,
-             "Tiny-Bad.gguf": 500_000}
+             "Tiny-Bad.gguf": 500_000, "mtp-Tiny-1207-Q8_0.gguf": 300_000}
     for p, n in files.items():
         with open(os.path.join(repo, p), "wb") as f:
             f.write(os.urandom(n))
@@ -190,6 +193,7 @@ def check_pull(tmp):
     man = {"version": 1, "models": {"tiny": {
         "title": "Tiny", "aliases": ["tiny-1b"], "repo": "test/Tiny-GGUF", "revision": "abc123", "arch": "qwen4",
         "slots_max": 1, "mmproj": ent("mmproj-F16.gguf", name="mmproj-Tiny-F16.gguf"),
+        "mtp_head": ent("mtp-Tiny-1207-Q8_0.gguf", why="test head"),
         "quants": {"Q4": {"speed": "fast", "vram": vram,
                           "files": [ent("Q4/Tiny-Q4-00001-of-00002.gguf"), ent("Q4/Tiny-Q4-00002-of-00002.gguf", host=True)]},
                    "BAD": {"vram": vram, "files": [dict(ent("Tiny-Bad.gguf"), sha256="0" * 64)]},
@@ -213,12 +217,17 @@ def check_pull(tmp):
         env = {"RUBY_MANIFEST": mpath, "RUBY_HF_ENDPOINT": "http://127.0.0.1:%d" % port, "HF_TOKEN": "test-token-123"}
         base = ["--models-dir", mdir, "--vram", "32"]
         rc, out = run_ruby(["pull", "tiny", "--dry-run"] + base, env, [tmp])
-        res(rc == 0 and out.count("to download") == 3 and not os.path.exists(mdir), "pull.dry-run", "3 files to download, nothing written")
+        res(rc == 0 and out.count("to download") == 4 and "[MTP head]" in out and not os.path.exists(mdir), "pull.dry-run",
+            "4 files to download (with the MTP head), nothing written")
+        rc, out = run_ruby(["pull", "tiny", "--dry-run", "--no-mtp-head"] + base, env, [tmp])
+        res(rc == 0 and out.count("to download") == 3 and "mtp-Tiny" not in out and "--no-mtp-head" in out, "pull.no-mtp-head",
+            "3 files, the head skipped")
         rc, out = run_ruby(["pull", "tiny"] + base, env, [tmp])
         ok = rc == 0 and all(os.path.isfile(os.path.join(mdir, n)) for n in
-                             ["Tiny-Q4-00001-of-00002.gguf", "Tiny-Q4-00002-of-00002.gguf", "mmproj-Tiny-F16.gguf"])
-        same = ok and sha(os.path.join(mdir, "Tiny-Q4-00001-of-00002.gguf")) == man["models"]["tiny"]["quants"]["Q4"]["files"][0]["sha256"]
-        res(ok and same, "pull.download", "3 files, sha256 equal" if ok and same else "rc %d: %s" % (rc, out[-500:]))
+                             ["Tiny-Q4-00001-of-00002.gguf", "Tiny-Q4-00002-of-00002.gguf", "mmproj-Tiny-F16.gguf",
+                              "mtp-Tiny-1207-Q8_0.gguf"])
+        same = ok and sha(os.path.join(mdir, "Tiny-Q4-00001-of-00002.gguf")) == man["models"]["tiny"]["quants"]["Q4"]["files"][0]["sha256"]             and sha(os.path.join(mdir, "mtp-Tiny-1207-Q8_0.gguf")) == man["models"]["tiny"]["mtp_head"]["sha256"]
+        res(ok and same, "pull.download", "4 files (MTP head in the model's folder), sha256 equal" if ok and same else "rc %d: %s" % (rc, out[-500:]))
         log = [json.loads(l) for l in open(hlog)]
         ranges = [l for l in log if l["range"]]
         res(len(ranges) >= 2 and "resuming" in out, "pull.resume", "%d ranged requests after the cut connections" % len(ranges))
@@ -226,7 +235,8 @@ def check_pull(tmp):
             "pull.token-not-redirected", "token sent to the hub, not to the redirect host")
         r = jget(open(reg).read()) if os.path.exists(reg) else {}
         e = r.get("models", {}).get("tiny", {})
-        res(e.get("file") == "Tiny-Q4-00001-of-00002.gguf" and e.get("mmproj") == "mmproj-Tiny-F16.gguf" and e.get("ctx") == 4096,
+        res(e.get("file") == "Tiny-Q4-00001-of-00002.gguf" and e.get("mmproj") == "mmproj-Tiny-F16.gguf" and e.get("ctx") == 4096
+            and e.get("mtp_head") == "mtp-Tiny-1207-Q8_0.gguf" and "mtp-Tiny-1207-Q8_0.gguf" in r.get("verified", {}),
             "pull.registry", json.dumps(e)[:200])
         res("-e MODEL=Tiny-Q4-00001-of-00002.gguf" in out and "g9-server" in out and "ruby serve" in out, "pull.command", "prints the server command")
         n0 = len(log)

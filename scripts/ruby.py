@@ -245,7 +245,7 @@ def model_path(mdir, p):
 
 # ---------------------------------------------------------------------------------------------------------------- planning
 
-def plan_pull(man, key, cards, quant=None, ctx=None, vision=True, kv=None):
+def plan_pull(man, key, cards, quant=None, ctx=None, vision=True, kv=None, mtp_head=True):
     """what `ruby pull` would do: the tier, quant, files, context, KV and layout, and why. Raises ValueError when
     nothing fits."""
     m = man["models"][key]
@@ -302,26 +302,41 @@ def plan_pull(man, key, cards, quant=None, ctx=None, vision=True, kv=None):
         files.append(mm)
     slots = 1
     typ = m.get("type", "chat")
+    head, head_note = None, None                    # a separate MTP head GGUF, next to the model (g9-server loads mtp-*.gguf)
+    if typ == "chat" and m.get("mtp_head"):
+        h = m["mtp_head"]
+        if not mtp_head:
+            head_note = "skipped (--no-mtp-head): the model's built-in head is used"
+        elif h.get("placeholder"):
+            head_note = "not downloadable yet (the manifest entry is a placeholder); the model's built-in head is used"
+        else:
+            head = dict(h, repo=h.get("repo", m["repo"]), revision=h.get("revision", m["revision"]), mtp_head=True)
+            head.setdefault("name", os.path.basename(head["path"]))
+            files.append(head)
+            head_note = h.get("why", "the newer MTP head, loaded from the model's folder")
     mtp = m.get("mtp", 1) if typ == "chat" else 0
     est = need_gb(qd["vram"], c or min(AUTO_CTX, mx), kv, split)
     return {"key": key, "title": m["title"], "type": typ, "tier": tier, "machine_tier": tiers[0], "quant": q, "qd": qd,
             "why": t["why"] if q == t["quant"] else "your --quant %s" % q,
             "ctx": c, "max_ctx": mx, "kv": kv, "split": split, "cards": [x["index"] for x in biggest],
             "files": files, "mmproj": mm["name"] if mm else None, "slots": slots, "mtp": mtp,
+            "mtp_head": head["name"] if head else None, "mtp_head_note": head_note,
             "est_gb": est, "cap_gb": cap, "host_ram_gb": qd.get("host_ram_gb", m.get("host_ram_gb", 0)),
             "arch": m.get("arch", "qwen"), "slots_max": m.get("slots_max", 1), "notes": m.get("notes", "")}
 
 
 def registry_entry(plan):
-    first = [f for f in plan["files"] if f is not None and f["name"] != plan["mmproj"]][0]
+    first = [f for f in plan["files"] if f["name"] != plan["mmproj"] and not f.get("mtp_head")][0]
     e = {"title": plan["title"], "model": plan["key"], "type": plan["type"], "quant": plan["quant"], "arch": plan["arch"],
          "file": first["name"], "mmproj": plan["mmproj"], "ctx": plan["ctx"], "kv": plan["kv"],
          "slots": plan["slots"], "mtp": plan["mtp"], "split": plan["split"], "vram": plan["qd"]["vram"],
          "host_ram_gb": plan["host_ram_gb"], "source": "%s@%s" % (first["repo"], first["revision"][:12]),
          "files": [f["name"] for f in plan["files"]]}
+    if plan.get("mtp_head"):
+        e["mtp_head"] = plan["mtp_head"]
     if plan["type"] != "chat":                      # --ctx of an embedding / reranker model is its --embed-ctx
         e["embed_ctx"], e["ctx"] = plan["ctx"], None
-        for k in ("mmproj", "kv", "slots", "mtp", "split"):
+        for k in ("mmproj", "kv", "slots", "mtp", "split", "mtp_head"):
             e.pop(k, None)
     return e
 
@@ -534,6 +549,8 @@ def print_plan(p, mdir, reg):
         print("  slots: 1 (%s)" % ("Qwen3.8 decodes up to 4 requests together: SLOTS=2..4 splits the context between them"
                                    if p["slots_max"] > 1 else "this model decodes one request at a time"))
         print("  MTP: %s" % ("depth 1 (lossless speculative decoding)" if p["mtp"] else "off (no MTP head)"))
+        if p.get("mtp_head_note"):
+            print("  MTP head file: %s%s" % (p["mtp_head"] + ": " if p.get("mtp_head") else "", p["mtp_head_note"]))
     if p["host_ram_gb"]:
         ram = mem_total_gb()
         print("  system RAM: about %d GB for the per-layer embeddings%s" % (
@@ -549,7 +566,8 @@ def print_plan(p, mdir, reg):
         if st in ("partial", "missing"):
             todo += f["size"] - n
         print("  %-48s %9s  %s%s" % (f["name"], human(f["size"]), say,
-                                    "  [system RAM]" if f.get("host") else "  [vision]" if f["name"] == p["mmproj"] else ""))
+                                    "  [system RAM]" if f.get("host") else "  [vision]" if f["name"] == p["mmproj"] else
+                                    "  [MTP head]" if f.get("mtp_head") else ""))
     return todo
 
 
@@ -598,7 +616,7 @@ def cmd_pull(args):
     reg = load_registry(rpath)
     print_cards(cards)
     try:
-        p = plan_pull(man, key, cards, args.quant, args.ctx, not args.no_vision, args.kv)
+        p = plan_pull(man, key, cards, args.quant, args.ctx, not args.no_vision, args.kv, not args.no_mtp_head)
     except ValueError as e:
         die(str(e))
     name = args.name or key
@@ -612,7 +630,7 @@ def cmd_pull(args):
             print("Download: %s" % human(todo))
     e = registry_entry(p)
     if os.path.dirname(rpath) != mdir:          # a registry elsewhere: record where the files are
-        for k in ("file", "mmproj"):
+        for k in ("file", "mmproj", "mtp_head"):
             if e.get(k):
                 e[k] = os.path.join(mdir, e[k])
         e["files"] = [os.path.join(mdir, f) for f in e["files"]]
@@ -690,7 +708,7 @@ def cmd_list(args):
     other = []
     if os.path.isdir(mdir):
         for f in sorted(os.listdir(mdir)):
-            if f.endswith(".gguf") and f not in used and not f.startswith("mmproj") and "-00002-of-" not in f:
+            if f.endswith(".gguf") and f not in used and not f.startswith(("mmproj", "mtp-")) and "-00002-of-" not in f:
                 other.append(f)
     if other:
         print("\nOther GGUF files (ruby add NAME FILE to serve one):")
@@ -786,6 +804,7 @@ def main(argv=None):
     p.add_argument("--kv", choices=["f16", "q8_0"], help="KV cache type instead of the pick")
     p.add_argument("--name", help="name to serve it under (default: the model's short name)")
     p.add_argument("--no-vision", action="store_true", help="skip the vision projector")
+    p.add_argument("--no-mtp-head", action="store_true", help="skip the separate MTP head file (the built-in head is used)")
     p.add_argument("--offline", action="store_true", help="never download; use files already in the folder")
     p.add_argument("--no-verify", action="store_true", help="trust files already there by size (skip sha256)")
     p.add_argument("--force", action="store_true", help="replace files that are there but differ")

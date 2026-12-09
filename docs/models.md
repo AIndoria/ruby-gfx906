@@ -35,6 +35,9 @@ These are the headline quants of the [README](../README.md#speed) tables: the fa
 two 32 GB cards a model stays on one card (a layer split is slower), so the other card is free for a second model.
 A mix of a 32 GB and a 16 GB card gets the 1 x 32 GB pick. Qwen4 also needs about 12 GB of system RAM for its
 per-layer embeddings, and for the Qwen models the vision projector is downloaded too (`--no-vision` skips it).
+For Qwen4-35B-A3B, `ruby pull` also fetches the separate MTP head (`mtp-Qwen4-35B-A3B-1207-*.gguf`, sha256
+checked) into the same folder, where g9-server loads it; `--no-mtp-head` skips it. Until its download location is
+published, the manifest entry is a placeholder and the pull skips it.
 "Up to 32K" means Ruby's fit check lowers the context to what fits the card.
 
 Options: `--quant UD-IQ3_XXS` (another tested quant), `--ctx N`, `--kv q8_0`, `--name NAME` (the name to serve it
