@@ -302,11 +302,13 @@ def plan_pull(man, key, cards, quant=None, ctx=None, vision=True, kv=None, mtp_h
         files.append(mm)
     slots = 1
     typ = m.get("type", "chat")
+    mtp = m.get("mtp", 1) if typ == "chat" else 0
     head, head_note = None, None                    # a separate MTP head GGUF, next to the model (g9-server loads mtp-*.gguf)
     if typ == "chat" and m.get("mtp_head"):
         h = m["mtp_head"]
         if not mtp_head:
-            head_note = "skipped (--no-mtp-head): the model's built-in head is used"
+            head_note = ("not downloaded (--no-mtp-head): the model's built-in head is used (a head file already in the "
+                         "folder is still loaded; g9-server --mtp-file none turns it off)")
         elif h.get("placeholder"):
             head_note = "not downloadable yet (the manifest entry is a placeholder); the model's built-in head is used"
         else:
@@ -314,7 +316,7 @@ def plan_pull(man, key, cards, quant=None, ctx=None, vision=True, kv=None, mtp_h
             head.setdefault("name", os.path.basename(head["path"]))
             files.append(head)
             head_note = h.get("why", "the newer MTP head, loaded from the model's folder")
-    mtp = m.get("mtp", 1) if typ == "chat" else 0
+            mtp = "auto"                            # g9-server picks the head's depth / gap (mtp-file branch)
     est = need_gb(qd["vram"], c or min(AUTO_CTX, mx), kv, split)
     return {"key": key, "title": m["title"], "type": typ, "tier": tier, "machine_tier": tiers[0], "quant": q, "qd": qd,
             "why": t["why"] if q == t["quant"] else "your --quant %s" % q,
@@ -381,7 +383,7 @@ def docker_command(e, name):
     if e.get("kv") == "q8_0":
         s += " -e KV=q8_0"
     if e.get("mtp", 1) != 1:
-        s += " -e MTP=%d" % e.get("mtp", 1)
+        s += " -e MTP=%s" % e.get("mtp", 1)
     if e.get("mmproj"):
         s += " \\\n  -e MMPROJ=%s" % e["mmproj"]
     if e.get("split"):
@@ -548,7 +550,8 @@ def print_plan(p, mdir, reg):
     if p["type"] == "chat":
         print("  slots: 1 (%s)" % ("Qwen3.8 decodes up to 4 requests together: SLOTS=2..4 splits the context between them"
                                    if p["slots_max"] > 1 else "this model decodes one request at a time"))
-        print("  MTP: %s" % ("depth 1 (lossless speculative decoding)" if p["mtp"] else "off (no MTP head)"))
+        print("  MTP: %s" % ("auto (lossless speculative decoding; g9-server sets depth and gap for the head file)"
+                             if p["mtp"] == "auto" else "depth 1 (lossless speculative decoding)" if p["mtp"] else "off (no MTP head)"))
         if p.get("mtp_head_note"):
             print("  MTP head file: %s%s" % (p["mtp_head"] + ": " if p.get("mtp_head") else "", p["mtp_head_note"]))
     if p["host_ram_gb"]:
@@ -804,7 +807,7 @@ def main(argv=None):
     p.add_argument("--kv", choices=["f16", "q8_0"], help="KV cache type instead of the pick")
     p.add_argument("--name", help="name to serve it under (default: the model's short name)")
     p.add_argument("--no-vision", action="store_true", help="skip the vision projector")
-    p.add_argument("--no-mtp-head", action="store_true", help="skip the separate MTP head file (the built-in head is used)")
+    p.add_argument("--no-mtp-head", action="store_true", help="do not download the separate MTP head file (the built-in head is used)")
     p.add_argument("--offline", action="store_true", help="never download; use files already in the folder")
     p.add_argument("--no-verify", action="store_true", help="trust files already there by size (skip sha256)")
     p.add_argument("--force", action="store_true", help="replace files that are there but differ")

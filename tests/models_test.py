@@ -238,7 +238,8 @@ def check_pull(tmp):
         res(e.get("file") == "Tiny-Q4-00001-of-00002.gguf" and e.get("mmproj") == "mmproj-Tiny-F16.gguf" and e.get("ctx") == 4096
             and e.get("mtp_head") == "mtp-Tiny-1207-Q8_0.gguf" and "mtp-Tiny-1207-Q8_0.gguf" in r.get("verified", {}),
             "pull.registry", json.dumps(e)[:200])
-        res("-e MODEL=Tiny-Q4-00001-of-00002.gguf" in out and "g9-server" in out and "ruby serve" in out, "pull.command", "prints the server command")
+        res("-e MODEL=Tiny-Q4-00001-of-00002.gguf" in out and "-e MTP=auto" in out and "--mtp auto" in out and "g9-server" in out
+            and "ruby serve" in out, "pull.command", "prints the server command (MTP auto with the head file)")
         n0 = len(log)
         rc, out = run_ruby(["pull", "tiny"] + base, env, [tmp])
         n1 = len(open(hlog).readlines())
