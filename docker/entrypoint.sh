@@ -2,7 +2,8 @@
 # Ruby container entrypoint: env vars -> g9-server arguments.
 #   MODEL    GGUF file name in /models (or a full path)                    required
 #   CTX      context; unset = 32768, lowered to what fits the card
-#   MTP      MTP draft depth, 0 = off (default 1; files without an MTP head turn it off)
+#   MTP      MTP draft depth, 0 = off. Default auto: the depth a head file recommends (an mtp-*.gguf next to the
+#            model is picked up; ARGS="--mtp-file none" turns that off), else 1; files without an MTP head turn it off
 #   KV       f16 (default) or q8_0
 #   SLOTS    requests decoded at once (default 1; Qwen only)
 #   PORT     default 8080
@@ -35,7 +36,7 @@ if [ ! -e /dev/kfd ]; then
     exit 1
 fi
 
-set -- "$M" --host 0.0.0.0 --port "${PORT:-8080}" --mtp "${MTP:-1}"
+set -- "$M" --host 0.0.0.0 --port "${PORT:-8080}" --mtp "${MTP:-auto}"
 [ -n "$CTX" ] && set -- "$@" --ctx "$CTX"
 [ "$KV" = "q8_0" ] && set -- "$@" --kv q8_0
 [ -n "$SLOTS" ] && set -- "$@" --slots "$SLOTS"

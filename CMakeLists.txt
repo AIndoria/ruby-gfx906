@@ -45,7 +45,7 @@ add_subdirectory(third_party/llama.cpp EXCLUDE_FROM_ALL)
 set(LCPP ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp)
 
 # ---- our library ----
-set(G9_SOURCES src/core/gguf_file.cpp src/core/config.cpp src/core/repack.cpp src/core/fit.cpp)
+set(G9_SOURCES src/core/gguf_file.cpp src/core/config.cpp src/core/repack.cpp src/core/fit.cpp src/core/mtp_head.cpp)
 foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/kernels/mv.hip src/kernels/gemm.hip src/core/model.cpp
           src/models/qwen3.8-27b/qwen35.hip src/models/inkling-2-mini/inkling.hip)
     if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${f})

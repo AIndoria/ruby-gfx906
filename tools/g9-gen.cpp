@@ -7,6 +7,7 @@
 #include "inkling.h"
 #include "text.h"
 #include "fit.h"
+#include "mtp_head.h"
 #include "vision.h"
 #include "chat.h"
 #include <fstream>
@@ -28,8 +29,10 @@ int main(int argc, char ** argv) {
     if (argc < 2) { fprintf(stderr, "usage: g9-gen MODEL.gguf [-p PROMPT] [--chat] [--no-think] [-n N] [--temp T] ...\n"); return 1; }
     std::string prompt = "The capital of France is";
     bool chat = false, think = true, show = false;
-    int n_gen = 128, n_ctx = 4096, mtp_d = 0;
+    int n_gen = 128, n_ctx = 4096, mtp_d = -1;   // -1: not given (the head file's depth, else off); -2: --mtp auto
     bool check_n = false;
+    float mtp_gap = -1;
+    int draft_vocab = -1;
     std::string mtp_file, image, mmproj;
     int depth = 0, pp = 0, batch = 0;
     bool kv_q8 = false, kv_host = false, pfile = false;
@@ -48,12 +51,14 @@ int main(int argc, char ** argv) {
         else if (a == "--no-think") think = false;
         else if (a == "--show-prompt") show = true;
         else if (a == "-n") n_gen = std::stoi(next());
-        else if (a == "--mtp") mtp_d = std::stoi(next());     // MTP speculative decoding, draft depth 1..4 (greedy)
+        else if (a == "--mtp") { const std::string v = next(); mtp_d = v == "auto" ? -2 : std::stoi(v); }   // MTP draft depth 1..4 (greedy)
+        else if (a == "--mtp-gap") mtp_gap = std::stof(next());       // adaptive depth (as G9_MTP_GAP)
+        else if (a == "--draft-vocab") draft_vocab = std::stoi(next());   // the draft lm_head scores ids 0 .. N - 1 (as G9_MTP_VOCAB)
         else if (a == "--check-n") check_n = true;
         else if (a == "--depth") depth = std::stoi(next());
         else if (a == "--pp") pp = std::stoi(next());   // bench: prefill of pp random tokens (warm-up + 2 timed runs), then exit
         else if (a == "--kv") kv_q8 = next() == "q8_0";            // KV cache type: f16 (default) or q8_0   // bench: start at KV depth N (zero rows), tg at depth
-        else if (a == "--mtp-file") mtp_file = next();       // MTP head from another GGUF (files without nextn)            // forward_n / commit vs decode(), logits bit for bit
+        else if (a == "--mtp-file") mtp_file = next();       // MTP head from another GGUF; "none": no auto-pickup (mtp_head.h)            // forward_n / commit vs decode(), logits bit for bit
         else if (a == "--ctx") n_ctx = std::stoi(next());
         else if (a == "--image") image = next();     // with --mmproj: the prompt is a user turn with this image before it
         else if (a == "--mmproj") mmproj = next();
@@ -84,6 +89,7 @@ int main(int argc, char ** argv) {
     f.open(argv[1]);
     ModelConfig mc = load_config(f);
     if (mc.arch == Arch::INKLING) {   // Inkling 2 Mini: plain decode only (prompt token by token)
+        if (mtp_d < 0) mtp_d = 0;
         if (mtp_d || check_n || batch || depth || pp || !image.empty()) {
             fprintf(stderr, "g9-gen: Inkling runs plain decode only (no --mtp, --check-n, --batch, --depth, --pp, --image)\n");
             return 1;
@@ -126,6 +132,14 @@ int main(int argc, char ** argv) {
     }
     if (mc.arch != Arch::QWEN35) { fprintf(stderr, "g9-gen: unsupported architecture\n"); return 1; }
     if (kv_host) setenv("G9_KV_HOST", "1", 1);   // fit_qwen and the constructor read it
+    MtpSettings ms{};
+    try {   // the MTP head (built-in, --mtp-file, or a matching mtp-*.gguf next to the model) and its draft settings
+        const MtpHead hd = resolve_mtp_head(argv[1], f, mc.qwen, mtp_file);
+        const bool batchy = check_n || batch || depth || pp || !image.empty();   // runs that take --mtp literally
+        fprintf(stderr, "g9-gen: %s\n", mtp_settings(hd, mc.qwen.has_mtp || !hd.path.empty(), batchy && mtp_d < 0 ? 0 : mtp_d,
+                                                      mtp_gap, draft_vocab, true, sp.temp <= 0, ms).c_str());
+        mtp_d = ms.depth; mtp_file = mtp_d > 0 ? hd.path : "";
+    } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
     try {
         vram_limit_from_env();
         fit_qwen_ctx(f, mc.qwen, mtp_d > 0, kv_q8, 0, mtp_file, n_ctx, true, batch > 0 ? batch : 1, argv[1]);
@@ -303,9 +317,9 @@ int main(int argc, char ** argv) {
         // G9_MTP_PROF=1: GPU time a cycle by phase (events; every phase ends in its top-k's stream sync):
         // draft body, draft lm_head, draft top-k, verify body, verify lm_head, verify top-k, commit + host
         const bool prof = getenv("G9_MTP_PROF") != nullptr;
-        if (getenv("G9_MTP_VOCAB")) m.mtp_vocab = atoi(getenv("G9_MTP_VOCAB"));   // reduced draft vocab (first N ids)
-        // G9_MTP_GAP=g: adaptive depth - draft k + 1 only while draft k's top-1 logit leads its top-2 by >= g
-        const float gap = getenv("G9_MTP_GAP") ? (float) atof(getenv("G9_MTP_GAP")) : 0.0f;
+        m.mtp_vocab = ms.vocab;   // reduced draft vocab (first N ids); --draft-vocab, G9_MTP_VOCAB or the head file
+        // gap g (--mtp-gap, G9_MTP_GAP or the head file): adaptive depth - draft k + 1 only while draft k's top-1 logit leads its top-2 by >= g
+        const float gap = ms.gap;
         int32_t tk2[2]; float tv2[2]; long dsum = 0;
         auto draft = [&](const float * lg, int k) {   // top-1 into d[k]; true when deeper drafting is warranted
             if (gap <= 0) { m.topk_rows(lg, 0, 1, 1, &d[k], &vs[0], m.mtp_nlog()); return true; }
