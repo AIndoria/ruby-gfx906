@@ -45,7 +45,8 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
         // G9_HC_P=2: nt > 1 columns side by side, 2 a block (k_q4_hcdown_p / k_q4_hcup_p; each column's numbers are C = 1's)
         static const int hp = getenv("G9_HC_P") ? atoi(getenv("G9_HC_P")) : 0;
         static const bool hf = !getenv("G9_HC_F") || atoi(getenv("G9_HC_F")) != 0;   // one column: k_q4_hcf (one launch); G9_HC_F=0 off
-        if (hf && nt == 1 && m == 3 && Wd.L.n_rg * 12 >= Q4_E / 64 && Wd.L.n_rg * 12 <= 60) {
+        // one card only (layer split and tensor split keep the two launches: not tested with k_q4_hcf)
+        if (hf && nt == 1 && m == 3 && split_ == 0 && comm_ == nullptr && Wd.L.n_rg * 12 >= Q4_E / 64 && Wd.L.n_rg * 12 <= 60) {
             k_q4_hcf<3><<<dim3((unsigned) Wd.L.n_rg * 12), 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, (int) Wd.L.n_rg,
                 R, bo, io, inn, nw, hl, ps, NL, sc, c.eps, xo, qo);
         } else if (hp == 2 && nt > 1) {
