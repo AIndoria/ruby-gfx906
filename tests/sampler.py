@@ -74,6 +74,10 @@ def effort():
         st, c, r = chat({"reasoning_effort": e}, msg=Q, n=48, think=None)
         want = e != "none"
         say(st == 200 and (len(r) > 0) == want, "effort-%s" % e, "status %s, reasoning %s (want %s)" % (st, "yes" if r else "no", "yes" if want else "no"))
+    st, _, r = chat({"reasoning_effort": 0}, msg=Q, n=64, think=None)
+    say(st == 200 and not r, "effort-number-0", "status %s, reasoning %s (want no)" % (st, "yes" if r else "no"))
+    st, _, r = chat({"reasoning_effort": 0.5}, msg=Q, n=64, think=None)
+    say(st == 200 and bool(r), "effort-number-0.5", "status %s, reasoning %s (want yes)" % (st, "yes" if r else "no"))
     for v in ("turbo", 3):
         st, _, _ = chat({"reasoning_effort": v}, msg=Q, n=4, think=None)
         say(st == 400, "effort-bad-%s" % v, "status %s" % st)

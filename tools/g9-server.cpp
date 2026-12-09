@@ -1296,7 +1296,13 @@ int main(int argc, char ** argv) {
         } else if (!re.is_null()) {
             // other templates: the nearest value this one takes (a template raises on any other); an effort turns
             // thinking on, none / off turns it off, and a request that says the opposite is a 400
-            if (!re.is_string()) throw std::invalid_argument("reasoning_effort must be a string");
+            // a number (the Inkling 0 .. 0.99 scale, which clients and the router send to every model): 0 is off, above 0 on
+            if (re.is_number()) {
+                const double v = re.get<double>();
+                if (!(v >= 0 && v < 1)) throw std::invalid_argument("reasoning_effort as a number must be from 0 to 0.99");
+                re = v > 0 ? "medium" : "none";
+            }
+            if (!re.is_string()) throw std::invalid_argument("reasoning_effort must be a string or a number");
             const EffortPick e = tx.effort_for(re.get<std::string>());
             if (think_set && think == e.off)
                 throw std::invalid_argument("enable_thinking " + std::string(think ? "true" : "false") + " conflicts with reasoning_effort " + re.get<std::string>());
