@@ -2537,7 +2537,7 @@ void Qwen35::use_slot(int s) {
         std::swap(alt_cl_, S.alt_cl);
         std::swap(pconv_, S.pconv); std::swap(pcp_, S.pcp); std::swap(ptok_, S.ptok); std::swap(ik_, S.ik); std::swap(ip_, S.ip);
         std::swap(q4_pool_pos_, S.pool_pos); std::swap(q4_pool_pos_alt_, S.pool_pos_alt);
-        kvh_swap(S);
+        if (kvh_) kvh_swap(S);
     };
     if (far_) std::swap(q4_pool_pos_, q4_pool_pos_alt_);   // park and fetch in the home card's order
     swap_in(park_[slot_]);   // park the current slot

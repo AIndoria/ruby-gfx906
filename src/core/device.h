@@ -11,6 +11,11 @@
 #define G9_CK(x) do { hipError_t e_ = (x); if (e_ != hipSuccess) { \
     fprintf(stderr, "HIP error %s at %s:%d: %s\n", hipGetErrorString(e_), __FILE__, __LINE__, #x); abort(); } } while (0)
 
+// ROCm sends a host-device copy over 16 KB through the SDMA engine, which stalls a busy stream ~2 ms (the PLE rows of a
+// step with 3+ columns): copies up to 64 KB run as shader blits instead. Set before the first HIP call (ROCclr reads it
+// when the runtime starts), in every program that includes this header; a value the user set wins.
+inline const bool g9_blit_copy_default = (setenv("GPU_FORCE_BLIT_COPY_SIZE", "64", 0), true);
+
 namespace g9 {
 
 [[noreturn]] void out_of_vram(size_t bytes);   // a readable message (sizes, what to try) and exit(2)
