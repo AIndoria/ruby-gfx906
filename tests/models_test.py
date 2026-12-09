@@ -325,7 +325,7 @@ class RouterRun:
     def chat(self, model, stream=False, key=None, max_tokens=16, prompt="Say hi."):
         b = {"model": model, "messages": [{"role": "user", "content": prompt}], "max_tokens": max_tokens,
              "temperature": 0, "stream": stream, "chat_template_kwargs": {"enable_thinking": False},
-             "reasoning_effort": "none"}    # thinking off (Qwen / Inkling), so a short reply is all answer
+             "reasoning_effort": 0}    # thinking off (Qwen; Inkling's template reads reasoning_effort, 0 = least)
         return http("POST", self.url + "/v1/chat/completions", b, {"Authorization": "Bearer " + key} if key else None)
 
     def models(self):
@@ -341,7 +341,8 @@ def content(body):
         return None
 
 
-def stream_text(body):
+def stream_text(body, reasoning=None):
+    """the streamed answer text and whether [DONE] came; reasoning (a list) collects reasoning_content deltas."""
     out, done = [], False
     for line in body.splitlines():
         if line.startswith("data: "):
@@ -351,6 +352,8 @@ def stream_text(body):
             d = jget(line[6:])
             for c in d.get("choices", []):
                 out.append((c.get("delta") or {}).get("content") or "")
+                if reasoning is not None:
+                    reasoning.append((c.get("delta") or {}).get("reasoning_content") or "")
     return "".join(out), done
 
 
@@ -557,9 +560,12 @@ def check_gpu(tmp):
             "gpu.two-loaded", "both on card 0 in %.0f s: %r / %r" % (time.time() - t0, (content(b1) or "")[:40], (content(b2) or "")[:40]))
         res("paris" in (content(b1) or "").lower() and "paris" in (content(b2) or "").lower(), "gpu.replies",
             "both say Paris" if st == 200 else b1[:200])
-        st, sb_ = R.chat("inkling", stream=True, max_tokens=48, prompt="Count from 1 to 5.")
-        txt, done = stream_text(sb_)
-        res(st == 200 and done and len(txt) > 3, "gpu.stream", "%d chars and [DONE]: %r" % (len(txt), txt[:40]))
+        st, sb_ = R.chat("inkling", stream=True, max_tokens=160, prompt="Count from 1 to 5.")
+        rs = []
+        txt, done = stream_text(sb_, rs)
+        rs = "".join(rs)     # Inkling may still reason a little with reasoning_effort 0: the router streams that too
+        res(st == 200 and done and len(txt) + len(rs) > 3, "gpu.stream", "%d answer + %d reasoning chars and [DONE]: %r"
+            % (len(txt), len(rs), (txt or rs)[:40]))
         st, body = http("POST", R.url + "/ruby/unload", {"model": "inkling"})
         res(st == 200 and R.models()["inkling"]["state"] == "unloaded", "gpu.unload", body[:120])
     finally:
