@@ -41,9 +41,9 @@ The server runs one model. The `model` field of a request is not checked: any na
 | Field | Supported |
 |---|---|
 | `messages` (system, user, assistant, tool), `stream`, `stream_options` | Yes |
-| `tools`, `tool_choice` (`auto`, `none`, `required`, or `{"type": "function", "function": {"name": ...}}`), `parallel_tool_calls` | Yes. A named function: only that tool is offered and a call is required. |
+| `tools`, `tool_choice` (`auto`, `none`, `required`, or `{"type": "function", "function": {"name": ...}}`), `parallel_tool_calls` | Yes. A named function: only that tool is offered and a call is required. `required` is enforced: after any thinking the reply is a tool call at once (Qwen: the template's tool-call grammar from the first answer token; Inkling: a text block, or a second thinking block, becomes a tool block, and that block follows the tools' schemas, one call a reply). |
 | `temperature`, `top_p`, `top_k`, `min_p`, `seed` | Yes (defaults 0.6 / 0.95 / 20 / 0) |
-| `max_tokens`, `max_completion_tokens`, `stop` (string or list) | Yes |
+| `max_tokens`, `max_completion_tokens`, `stop` (string or list) | Yes. On Inkling a stop string ends the reply only in its answer, not in thinking or a tool call; on Qwen models it is matched in the reasoning too, as llama-server does. |
 | `response_format`: `text`, `json_object`, `json_schema` | Yes, enforced by the grammar. See [Structured output](#structured-output). |
 | Thinking: `chat_template_kwargs.enable_thinking`, `enable_thinking`, `reasoning_effort` (Inkling) | Yes. Reasoning comes back in `reasoning_content`. |
 | Images (`image_url` parts with base64 `data:` URLs) | With `--mmproj` |

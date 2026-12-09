@@ -3,6 +3,7 @@
 #include "text.h"
 #include "chat.h"
 #include "json-schema-to-grammar.h"
+#include "g9-api.h"
 #include <cstdio>
 #include <cmath>
 using namespace g9;
@@ -102,6 +103,24 @@ int main(int argc, char ** argv) {
         Sampler d(sp, tx.n_vocab());
         d.set_tool_grammar(tx, jp);
         CHECK(!d.allowed(think) && walk(d, "{\"n\": 7}"), "response_format, thinking off: JSON right away, no <think>");
+    }
+    {   // tool_choice required: the tool-call grammar (tool_choice auto) not lazy, free while thinking, then a call at once
+        common_chat_params rq = cp;
+        rq.grammar_lazy = false;
+        rq.grammar = g9api::grammar_calls_required(rq.grammar);
+        CHECK(!rq.grammar.empty(), "required: the grammar's tool-call-root rule made mandatory");
+        auto walk = [&](Sampler & q, const std::string & t) { for (int32_t k : ids(t)) { if (!q.allowed(k)) return false; q.accept(k); } return true; };
+        Sampler a(sp, tx.n_vocab());
+        CHECK(a.set_tool_grammar(tx, rq), "required: grammar set");
+        CHECK(walk(a, "Just say hello? No, a call is required.</think>"), "required: the thinking is free");
+        CHECK(!a.allowed(ids("Hello")[0]), "required: no text after the thinking");
+        CHECK(!a.allowed(ids("<|im_end|>")[0]), "required: no stop after the thinking");
+        CHECK(walk(a, "<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>"), "required: the call");
+        CHECK(a.allowed(ids("<|im_end|>")[0]), "required: may stop after the call");
+        rq.generation_prompt = "<|im_start|>assistant\n<think>\n\n</think>\n\n";   // thinking off
+        Sampler b(sp, tx.n_vocab());
+        b.set_tool_grammar(tx, rq);
+        CHECK(!b.allowed(ids("Hello")[0]) && b.allowed(ids("<tool_call>")[0]), "required, thinking off: <tool_call> right away");
     }
     printf("%s\n", fails ? "FAILED" : "ALL PASS");
     return fails != 0;

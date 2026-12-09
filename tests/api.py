@@ -350,17 +350,25 @@ for c, f in [("anthropic.basic", an_basic), ("anthropic.stops", an_stops), ("ant
 
 
 # ------------------------------------------------------------------ OpenAI extras
+def jload(s):   # the JSON, or None (a check fails on it rather than the whole group)
+    try:
+        return json.loads(s)
+    except (TypeError, ValueError):
+        return None
+
+
 def oa_schema():
     rf = {"type": "json_schema", "json_schema": {"name": "person", "schema": SCHEMA, "strict": True}}
-    a, fa = oai([{"role": "user", "content": SCHEMA_Q}], max_tokens=300, response_format=rf)
-    v = json.loads(a["content"])
-    say(valid(v, SCHEMA) and fa == "stop", "openai.json-schema", a["content"][:120])
-    b, _ = oai([{"role": "user", "content": SCHEMA_Q}], True, max_tokens=300, response_format=rf)
+    # budgets leave room for Inkling, which writes a thinking block even with thinking off
+    a, fa = oai([{"role": "user", "content": SCHEMA_Q}], max_tokens=1024, response_format=rf)
+    say(fa == "stop" and valid(jload(a["content"]), SCHEMA), "openai.json-schema", f"{fa} {a['content'][:120]!r}")
+    b, _ = oai([{"role": "user", "content": SCHEMA_Q}], True, max_tokens=1024, response_format=rf)
     say(b["content"] == a["content"], "openai.json-schema-stream-equal", b["content"][:120])
     c, _ = oai([{"role": "user", "content": SCHEMA_Q}], max_tokens=2048, think=True, response_format=rf)
-    say(valid(json.loads(c["content"]), SCHEMA) and (c.get("reasoning_content") or "").strip() != "", "openai.json-schema-thinking", c["content"][:120])
-    d, _ = oai([{"role": "user", "content": "Describe Paris in a JSON object."}], max_tokens=300, response_format={"type": "json_object"})
-    say(isinstance(json.loads(d["content"]), dict), "openai.json-object", d["content"][:120])
+    say(valid(jload(c["content"]), SCHEMA) and (c.get("reasoning_content") or "").strip() != "", "openai.json-schema-thinking", c["content"][:120])
+    d, fd = oai([{"role": "user", "content": "Describe Paris in a small JSON object: three short fields."}], max_tokens=2048,
+                response_format={"type": "json_object"})
+    say(fd == "stop" and isinstance(jload(d["content"]), dict), "openai.json-object", f"{fd} {d['content'][:120]!r}")
     st, _, e = req("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "x"}], "response_format": {"type": "xml"}})
     say(st == 400 and json.loads(e).get("error", {}).get("message"), "openai.error-bad-response-format", f"HTTP {st} {e[:80]!r}")
 

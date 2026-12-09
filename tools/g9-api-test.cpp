@@ -130,6 +130,13 @@ int main() {
         CHECK(gm.find("root") != std::string::npos, "response_format schema -> a grammar with a root rule");
         CHECK(throws([] { g9api::response_schema(json{{"type", "xml"}}); }), "response_format bad type refused");
     }
+    {   // tool_choice required: the tool-call grammar's optional calls made mandatory
+        const std::string g = "root ::= tool-call-root\ntool-call-root ::= tool-call?\ntool-call ::= \"<tool_call>\"\n";
+        CHECK(g9api::grammar_calls_required(g) == "root ::= tool-call-root\ntool-call-root ::= tool-call\ntool-call ::= \"<tool_call>\"\n", "required: tool-call? -> tool-call");
+        CHECK(g9api::grammar_calls_required("tool-call-root ::= tool-call*") == "tool-call-root ::= tool-call+", "required: tool-call* -> tool-call+ (first line, no newline)");
+        CHECK(g9api::grammar_calls_required("root ::= x\n").empty(), "required: no tool-call-root rule -> empty");
+        CHECK(g9api::grammar_calls_required("tool-call-root ::= tool-call+\n").empty(), "required: an already mandatory rule -> empty");
+    }
     printf("%s: %d checks, %d failed\n", fails ? "FAIL" : "PASS", n, fails);
     return fails ? 1 : 0;
 }

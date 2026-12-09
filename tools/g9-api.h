@@ -398,4 +398,23 @@ inline json response_schema(const json & rf) {
     throw bad_request("response_format.type must be text, json_object or json_schema");
 }
 
+// tool_choice required: the template's tool-call grammar (tool_choice auto, as llama.cpp's PEG generator writes it)
+// with its calls made mandatory: "tool-call-root ::= tool-call?" -> "tool-call", "... tool-call*" -> "tool-call+".
+// Empty when the grammar has no such rule.
+inline std::string grammar_calls_required(const std::string & g) {
+    static const std::string K = "tool-call-root ::= ";
+    size_t a = g.compare(0, K.size(), K) == 0 ? 0 : g.find("\n" + K);
+    if (a == std::string::npos) return "";
+    if (a) ++a;
+    size_t e = g.find('\n', a);
+    if (e == std::string::npos) e = g.size();
+    std::string line = g.substr(a, e - a);
+    while (!line.empty() && (line.back() == ' ' || line.back() == '\r')) line.pop_back();
+    if (line.empty()) return "";
+    if (line.back() == '?') line.pop_back();
+    else if (line.back() == '*') line.back() = '+';
+    else return "";
+    return g.substr(0, a) + line + g.substr(e);
+}
+
 } // namespace g9api

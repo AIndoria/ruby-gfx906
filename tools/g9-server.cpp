@@ -75,6 +75,8 @@ struct GenReq {
     std::vector<ImgSpan> imgs;   // in order
     std::vector<int32_t> keep;   // sorted: control tokens printed into the reply (the template's preserved tokens)
     std::shared_ptr<const common_chat_params> grammar;   // tools with tool_choice auto: its lazy tool-call grammar
+    // Inkling, tool_choice required: a text block, or a second thinking block, opens a tool block instead
+    int32_t ink_call = -1, ink_text = -1, ink_think = -1;   // <|content_invoke_tool_json|>, <|content_text|>, <|content_thinking|>
 };
 
 // RFC 4648 base64 (padding optional, whitespace skipped); throws on other characters
@@ -784,8 +786,11 @@ public:
             size_t maxstop = 0;
             for (auto & x : r.stop) maxstop = std::max(maxstop, x.size());
             out.finish = "length";
+            bool thought = false;
             while (out.n_gen < max_new) {
                 int32_t y = smp.sample(lg.data());
+                if (r.ink_call >= 0 && (y == r.ink_text || (y == r.ink_think && thought))) y = r.ink_call;
+                if (y == r.ink_think) thought = true;
                 if (!smp.allowed(y)) {   // the grammar refuses it: the sampler's pick among the allowed tokens
                     int32_t ki[64]; float kv[64];
                     const int n = smp.topk_allowed(lg.data(), 64, ki, kv);
@@ -797,8 +802,16 @@ public:
                 out.text += tx->piece(y, true);   // Inkling's reply blocks are control tokens (Text::inkling_parse)
                 ++out.n_gen;
                 bool stopped = false;
+                // a request's stop string ends the reply in a text block only (not in thinking or a tool call);
+                // the template's own stops (control tokens, "<|...") anywhere
+                static const std::string TXB = "<|content_text|>";
+                const size_t tb = out.text.rfind("<|content_");
+                const bool in_text = tb != std::string::npos && out.text.compare(tb, TXB.size(), TXB) == 0;
                 for (auto & s : r.stop) {
-                    const size_t from = out.text.size() > s.size() + 64 ? out.text.size() - s.size() - 64 : 0;
+                    const bool ctl = s.compare(0, 2, "<|") == 0;
+                    if (!ctl && !in_text) continue;
+                    size_t from = out.text.size() > s.size() + 64 ? out.text.size() - s.size() - 64 : 0;
+                    if (!ctl) from = std::max(from, tb + TXB.size());
                     const size_t p = s.empty() ? std::string::npos : out.text.find(s, from);
                     if (p != std::string::npos) { out.text.resize(p); out.stop_word = s; stopped = true; break; }
                 }
@@ -894,7 +907,14 @@ static GenOut run_streamed(GenEngine & eng, const Prep & p, StreamGuard & guard,
     });
 }
 // the reply message as OpenAI JSON, every tool call with an id
-static json oai_message(const common_chat_msg & msg) {
+static std::string utf8_clean(const std::string & s) {   // invalid UTF-8 bytes as U+FFFD (a model can write any bytes)
+    return json::parse(json(s).dump(-1, ' ', false, json::error_handler_t::replace)).get<std::string>();
+}
+static json oai_message(const common_chat_msg & msg0) {
+    common_chat_msg msg = msg0;
+    msg.content = utf8_clean(msg.content);
+    msg.reasoning_content = utf8_clean(msg.reasoning_content);
+    for (auto & tc : msg.tool_calls) { tc.name = utf8_clean(tc.name); tc.arguments = utf8_clean(tc.arguments); }
     json mj = json::parse(msg.to_json_oaicompat().dump());
     mj["role"] = "assistant";
     if (mj.contains("tool_calls")) for (auto & tc : mj["tool_calls"]) if (!tc.contains("id") || tc["id"].get<std::string>().empty()) tc["id"] = rand_id("call_");
@@ -1073,6 +1093,16 @@ int main(int argc, char ** argv) {
         else if (a == 'a') anth_err(res, 404, m, "not_found_error");
         else oai_err(res, 404, m, "not_found_error");
     });
+    // an exception a handler did not catch: logged, and a 500 in the path's API format (not httplib's empty body)
+    svr.set_exception_handler([&](const httplib::Request & rq, httplib::Response & res, std::exception_ptr ep) {
+        std::string m = "internal error";
+        try { if (ep) std::rethrow_exception(ep); } catch (const std::exception & e) { m += std::string(": ") + e.what(); } catch (...) {}
+        fprintf(stderr, "g9-server: %s %s: %s\n", rq.method.c_str(), rq.path.c_str(), m.c_str());
+        const char a = api_of(rq.path);
+        if (a == 'l') ollama_err(res, 500, m);
+        else if (a == 'a') anth_err(res, 500, m, "api_error");
+        else oai_err(res, 500, m, "server_error");
+    });
     svr.Get("/", [](const httplib::Request &, httplib::Response & res) { res.set_content("{\"status\":\"ok\"}", "application/json"); });
     svr.Get("/health", [](const httplib::Request &, httplib::Response & res) { res.set_content("{\"status\":\"ok\"}", "application/json"); });
     diag.routes(svr);
@@ -1195,6 +1225,11 @@ int main(int argc, char ** argv) {
             if (!re.is_null()) in.chat_template_kwargs["reasoning_effort"] = re.dump();
         }
         const bool ink_tools = ink_chat && !in.tools.empty() && in.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+        // tool_choice required (or one named function): the reply must be a call
+        const bool need_call = !in.tools.empty() && in.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+        // Qwen: the template's required grammar lets text come before the call (and then the model cannot stop);
+        // instead its tool-call grammar (tool_choice auto) applies from the first answer token, not lazily
+        if (need_call && !ink_chat) in.tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
         common_chat_params & cp = *p.cp;
         cp = common_chat_templates_apply(tx.templates(), in);
         auto pp = std::make_shared<common_chat_parser_params>(cp);
@@ -1205,7 +1240,15 @@ int main(int argc, char ** argv) {
         for (auto & t : cp.preserved_tokens) { auto v = tx.tokenize(t, false, true); if (v.size() == 1) g.keep.push_back(v[0]); }
         std::sort(g.keep.begin(), g.keep.end());
         // G9_TOOL_GRAMMAR=0: sample tool calls unconstrained (as before)
-        if (!ink_chat && cp.grammar_lazy && !cp.grammar.empty() && !(getenv("G9_TOOL_GRAMMAR") && atoi(getenv("G9_TOOL_GRAMMAR")) == 0)) g.grammar = p.cp;
+        if (!ink_chat && need_call) {
+            if (!cp.grammar_lazy || cp.grammar.empty()) throw std::runtime_error("tool_choice required: this template has no tool-call grammar");
+            auto gp = std::make_shared<common_chat_params>(cp);
+            gp->grammar_lazy = false;   // after any thinking (free, as with response_format) the call starts at once
+            const std::string req = g9api::grammar_calls_required(gp->grammar);   // and cannot be left out
+            if (!req.empty()) gp->grammar = req;
+            else fprintf(stderr, "g9-server: tool_choice required: no optional tool-call-root rule in the tool-call grammar; it is used as written\n");
+            g.grammar = gp;
+        } else if (!ink_chat && cp.grammar_lazy && !cp.grammar.empty() && !(getenv("G9_TOOL_GRAMMAR") && atoi(getenv("G9_TOOL_GRAMMAR")) == 0)) g.grammar = p.cp;
         if (!schema.is_null()) {   // response_format: the answer (after any thinking) is JSON matching the schema
             if (!in.tools.empty() && in.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE)
                 throw std::invalid_argument("response_format json_object / json_schema cannot be combined with tools");
@@ -1229,6 +1272,36 @@ int main(int argc, char ** argv) {
                 gp->generation_prompt = cp.generation_prompt;   // the thinking the template opened stays free
             }
             g.grammar = gp;
+        }
+        if (ink_chat && need_call) {
+            // Inkling, tool_choice required: no text block (<|content_text|> is never sampled), and its tool block
+            // <|content_invoke_tool_json|>{"name": ..., "args": ...}<|end_message|> follows one tool's schema
+            json alts = json::array();
+            for (const auto & t : in.tools) {
+                json params = json::object();
+                try { if (!t.parameters.empty()) params = json::parse(t.parameters); } catch (const std::exception &) {}
+                if (!params.is_object() || params.empty()) params = {{"type", "object"}};
+                alts.push_back({{"type", "object"}, {"properties", {{"name", {{"const", t.name}}}, {"args", params}}},
+                                {"required", json::array({"name", "args"})}, {"additionalProperties", false}});
+            }
+            const json sch = alts.size() == 1 ? alts[0] : json{{"anyOf", alts}};
+            auto gp = std::make_shared<common_chat_params>();
+            gp->grammar = json_schema_to_grammar(common_json::parse(sch.dump()));
+            std::string & gm = gp->grammar;
+            const size_t r0 = gm.compare(0, 9, "root ::= ") == 0 ? 0 : gm.find("\nroot ::= ");
+            if (r0 == std::string::npos) throw std::runtime_error("internal: the tool grammar has no root rule");
+            gm.replace(r0 == 0 ? 0 : r0 + 1, 4, "json-root");
+            gm = "root ::= \"<|content_invoke_tool_json|>\" json-root \"<|end_message|>\"\n" + gm;
+            gp->grammar_lazy = true;
+            common_grammar_trigger tr;
+            tr.type = COMMON_GRAMMAR_TRIGGER_TYPE_WORD;
+            tr.value = "<|content_invoke_tool_json|>";
+            gp->grammar_triggers.push_back(tr);
+            g.grammar = gp;
+            // a text block, or a second thinking block (where the model would answer), opens a tool block instead
+            auto one = [&](const char * t) { const auto v = tx.tokenize(t, false, true); return v.size() == 1 ? v[0] : -1; };
+            g.ink_call = one("<|content_invoke_tool_json|>"); g.ink_text = one("<|content_text|>"); g.ink_think = one("<|content_thinking|>");
+            if (g.ink_call < 0 || g.ink_text < 0 || g.ink_think < 0) throw std::runtime_error("internal: Inkling's block tokens not found");
         }
         if (body.value("logprobs", false)) {   // OpenAI: logprobs true, top_logprobs 0 .. 20
             const int n = body.value("top_logprobs", 0);
@@ -1339,7 +1412,7 @@ int main(int argc, char ** argv) {
             json j = {{"id", id}, {"object", "chat.completion"}, {"created", created}, {"model", alias},
                       {"choices", json::array({ch})},
                       {"usage", usage(r.o)}, {"timings", timings(r.o)}};
-            res.set_content(j.dump(), "application/json");
+            res.set_content(j.dump(-1, ' ', false, json::error_handler_t::replace), "application/json");
             return;
         }
         res.set_header("Cache-Control", "no-cache");
@@ -1347,7 +1420,7 @@ int main(int argc, char ** argv) {
             // G9_SSE_PING: seconds of silence before a keep-alive comment (default 15, 0 off)
             const int ping = getenv("G9_SSE_PING") ? atoi(getenv("G9_SSE_PING")) : 15;
             KeepAlive ka([&sink](const char * b, size_t n) { return sink.write(b, n); }, std::chrono::seconds(ping));
-            auto send = [&](const json & j) { return ka.write("data: " + j.dump() + "\n\n"); };
+            auto send = [&](const json & j) { return ka.write("data: " + j.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n"); };
             auto chunk = [&](const json & delta, const json & fin) {
                 return json{{"id", id}, {"object", "chat.completion.chunk"}, {"created", created}, {"model", alias},
                             {"choices", json::array({json{{"index", 0}, {"delta", delta}, {"finish_reason", fin}}})}};
@@ -1426,7 +1499,7 @@ int main(int argc, char ** argv) {
                 if (!x.is_number_integer() || x.get<int64_t>() < 0 || x.get<int64_t>() >= nv) throw std::invalid_argument("tokens: not a token id: " + x.dump());
                 s += tx.piece(x.get<int32_t>(), body.value("special", true));
             }
-            res.set_content(json{{"content", s}}.dump(), "application/json");
+            res.set_content(json{{"content", s}}.dump(-1, ' ', false, json::error_handler_t::replace), "application/json");
         } catch (const std::exception & e) { oai_err(res, 400, e.what()); }
     });
 
@@ -1485,12 +1558,12 @@ int main(int argc, char ** argv) {
             j["done"] = true;
             j["done_reason"] = g9api::ollama_done_reason(r.o.finish);
             ollama_stats(j, r.o);
-            res.set_content(j.dump(), "application/json");
+            res.set_content(j.dump(-1, ' ', false, json::error_handler_t::replace), "application/json");
             return;
         }
         // NDJSON: one object a line. No keep-alive lines (NDJSON has no comment line; Ollama sends none either).
         res.set_chunked_content_provider("application/x-ndjson", [&eng, p, model, gen, ollama_stats](size_t, httplib::DataSink & sink) {
-            auto line = [&](const json & j) { const std::string s = j.dump() + "\n"; return sink.write(s.data(), s.size()); };
+            auto line = [&](const json & j) { const std::string s = j.dump(-1, ' ', false, json::error_handler_t::replace) + "\n"; return sink.write(s.data(), s.size()); };
             auto part = [&](const std::string & content, const std::string & thinking) {
                 json j = {{"model", model}, {"created_at", g9api::rfc3339_now()}};
                 if (gen) { j["response"] = content; if (!thinking.empty()) j["thinking"] = thinking; }
@@ -1603,7 +1676,7 @@ int main(int argc, char ** argv) {
             json j = {{"id", id}, {"type", "message"}, {"role", "assistant"}, {"model", model}, {"content", content},
                       {"stop_reason", g9api::anth_stop_reason(tool, r.o.finish, ss)}, {"stop_sequence", ss.empty() ? json() : json(ss)},
                       {"usage", usage(r.o)}};
-            res.set_content(j.dump(), "application/json");
+            res.set_content(j.dump(-1, ' ', false, json::error_handler_t::replace), "application/json");
             return;
         }
         res.set_header("Cache-Control", "no-cache");
@@ -1611,7 +1684,7 @@ int main(int argc, char ** argv) {
             const int ping = getenv("G9_SSE_PING") ? atoi(getenv("G9_SSE_PING")) : 15;
             KeepAlive ka([&sink](const char * b, size_t n) { return sink.write(b, n); }, std::chrono::seconds(ping),
                          "event: ping\ndata: {\"type\": \"ping\"}\n\n");
-            auto send = [&](const char * ev, const json & j) { return ka.write(std::string("event: ") + ev + "\ndata: " + j.dump() + "\n\n"); };
+            auto send = [&](const char * ev, const json & j) { return ka.write(std::string("event: ") + ev + "\ndata: " + j.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n"); };
             send("message_start", json{{"type", "message_start"},
                                        {"message", {{"id", id}, {"type", "message"}, {"role", "assistant"}, {"model", model}, {"content", json::array()},
                                                     {"stop_reason", nullptr}, {"stop_sequence", nullptr},
