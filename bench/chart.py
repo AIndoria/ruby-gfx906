@@ -183,7 +183,7 @@ HEADLINE = [("Decode", [("Qwen4-35B-A3B-UD-Q4_K_XL", "decode_mtp1", 0, "Decode w
 HEAD_NAMES = {"Qwen4-35B-A3B-UD-Q4_K_XL": "Qwen4-35B-A3B", "UD-IQ3_XXS": "Qwen3.8-27B", "Inkling-UD-Q4_K_XL": "Inkling 2 Mini"}
 
 # Shown under the headline bars until each model has its same-session numbers (then it moves into HEADLINE)
-COMING_SOON = ["Qwen3.8-Flash-Next · two MI50s", "Bonsai 8B · 1-bit", "Ternary Bonsai 9B", "Ternary Bonsai 27B"]
+COMING_SOON = ["Qwen3.8-Flash-Next · two MI50s", "Qwen3.5-9B", "Bonsai 8B · 1-bit", "Ternary Bonsai 9B and 27B"]
 
 
 def headline_pairs(rows):
