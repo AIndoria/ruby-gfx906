@@ -3,6 +3,13 @@
 Read from pi 1.2.0 as installed on the server (`@earendil-works/pi-coding-agent`: its `docs/` and `dist/`), read-only.
 Nothing was built for this.
 
+**Status (2026-12-09): built as Ruby-Harness 2.0** in [harness/](../harness/README.md), the plan below and more:
+all 11 ranked features, `/v1/diag` (tools/server_diag.inc) and `n_ctx` on `/v1/models`, throttle visibility, and
+then a package built from modules (pi's extension idea: tools, commands, providers and hooks through `register(h)`),
+any OpenAI-compatible backend plus Anthropic's Messages API, config files with a trust gate, `@file` attachments
+(pictures, documents, video frames), the `ruby-harness` command (`chat` in the image), a `.pyz` and a pip/pipx install.
+The rest of this file is the plan as it was written, kept for the reasoning; `examples/chat.py` no longer exists.
+
 ## How pi stays small but reshapeable
 
 pi's README sums up the idea as "a minimal, extensible agent harness that you can make your own". The core ships an
@@ -135,6 +142,8 @@ saved):
 ### Merge note for the release integration
 
 `models` and `rag` both edit `docker/entrypoint.sh` at the same spot as `harness`:
-- `models` adds a `case` for `pull|list|add|remove|serve` right after `set -e`, where `harness` adds the `chat` block. This is a textual conflict; keep both blocks (order doesn't matter: `chat` is not one of those words).
-- `rag` adds the `EMBED`/`RERANK` block after `if [ $# -gt 0 ]`. No overlap with `chat`.
-- `models` also installs `/usr/local/bin/ruby` (ruby.py) next to the `chat` symlink. No clash.
+- `models` adds a `case` for `pull|list|add|remove|serve` right after `set -e`, where `harness` adds the `ruby-harness`/`chat` block. This is a textual conflict; keep both blocks (order doesn't matter: neither name is one of those words).
+- `rag` adds the `EMBED`/`RERANK` block after `if [ $# -gt 0 ]`. No overlap with the harness block.
+- `models` also installs `/usr/local/bin/ruby` (ruby.py) next to the `ruby-harness` and `chat` symlinks. No clash; the
+  Dockerfile RUN line that makes the symlinks changed (it now builds the .pyz too), so take the harness version and keep
+  `models`' own lines.
