@@ -113,7 +113,7 @@ and notes, is in [bench/](bench/README.md).
 ## What's in v1.1
 
 **v1.1.8:** the Docker image now ships the per-model tune tables (`tune/`); every earlier image ran without them.
-Reported by [@wlatic](https://github.com/wlatic).
+Reported, with the fix, by [@wlatic](https://github.com/wlatic) ([#13](https://github.com/G0ldd1/ruby-gfx906/issues/13)).
 
 **v1.1.7:** Inkling replies no longer end in a literal `<|end_message|>` (v1.1.4 to v1.1.6); fix by
 [@AIndoria](https://github.com/AIndoria).
