@@ -21,6 +21,7 @@ def post(path, body):
     except Exception as e: return 0, {"error": repr(e)}
 
 REP = "List the word apple twenty times, separated by spaces, then the word done."
+PRES = "Write a paragraph about the sea, its colours and its sounds."   # presence hits every word used once: free text
 def chat(extra, msg=REP, n=80, think=False):
     b = {"messages": [{"role": "user", "content": msg}], "max_tokens": n, "temperature": 0}
     if think is not None: b["chat_template_kwargs"] = {"enable_thinking": think}
@@ -40,8 +41,9 @@ def penalties():
     if st != 200: return
     st, t, _ = chat({"presence_penalty": 0, "frequency_penalty": 0, "repeat_penalty": 1})
     say(st == 200 and t == base, "neutral-same", "status %s, %s" % (st, "same text" if t == base else "text differs: %r" % t))
-    st, t, _ = chat({"presence_penalty": 1.5})
-    say(st == 200 and t != base, "presence-applies", "status %s, %s" % (st, "text differs" if t != base else "same text as without it"))
+    st, pb, _ = chat({}, msg=PRES)
+    st, t, _ = chat({"presence_penalty": 2}, msg=PRES)
+    say(st == 200 and t != pb, "presence-applies", "status %s, %s" % (st, "text differs" if t != pb else "same text as without it"))
     st, t, _ = chat({"frequency_penalty": 1.5})
     say(st == 200 and t != base, "frequency-applies", "status %s, %s" % (st, "text differs" if t != base else "same text as without it"))
     st, t, _ = chat({"repeat_penalty": 1.5, "repeat_last_n": -1})
@@ -52,7 +54,7 @@ def penalties():
         st, _, _ = chat({bad: v}, n=4)
         say(st == 400, "bad-%s" % bad, "status %s for %s=%s" % (st, bad, v))
     st, j = post("/api/chat", {"model": "m", "stream": False, "think": False, "messages": [{"role": "user", "content": REP}],
-                               "options": {"temperature": 0, "num_predict": 80, "presence_penalty": 1.5}})
+                               "options": {"temperature": 0, "num_predict": 80, "frequency_penalty": 1.5}})
     ot = (j.get("message") or {}).get("content") if st == 200 else None
     say(st == 200 and ot is not None and ot != base, "ollama-options", "status %s, %s" % (st, "applied" if ot != base else "same text as without it"))
 
