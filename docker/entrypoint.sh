@@ -14,6 +14,7 @@
 # Any arguments given to `docker run ... ruby <args>` replace all of the above: `docker run ... ruby g9-gen ...`.
 # `ruby-harness`, or `chat` (also `docker exec -it <container> ruby-harness`): Ruby-Harness, a terminal chat with
 # tools, against the server in this container.
+# pull, list, add, remove and serve are model management: `docker run ... ruby pull qwen4` (docs/models.md).
 set -e
 
 case "$(basename "$0")" in ruby-harness|chat) set -- ruby-harness "$@" ;; esac
@@ -21,10 +22,18 @@ if [ "${1:-}" = ruby-harness ] || [ "${1:-}" = chat ]; then
     shift
     exec python3 "${RUBY_HARNESS:-/usr/local/share/ruby/ruby-harness.pyz}" --url "http://127.0.0.1:${PORT:-8080}" "$@"
 fi
+
+# ---- model management (docs/models.md): docker run ... IMAGE pull MODEL | list | add | remove | serve
+case "${1:-}" in
+    pull|list|add|remove|serve) exec python3 /usr/local/lib/ruby/ruby.py "$@" ;;
+esac
+# ---- end model management
+
 if [ $# -gt 0 ]; then exec "$@"; fi
 
 if [ -z "$MODEL" ]; then
     echo "ruby: set MODEL to a GGUF file in /models, e.g. -e MODEL=Qwen3.8-27B-UD-IQ3_XXS.gguf" >&2
+    echo "      (or download one picked for your GPUs: docker run ... IMAGE pull qwen4; see docs/models.md)" >&2
     echo "      files in /models:" >&2
     ls -1 /models/*.gguf 2>/dev/null | sed 's#^/models/#        #' >&2 || echo "        (none; mount your model folder with -v ~/models:/models)" >&2
     exit 1
