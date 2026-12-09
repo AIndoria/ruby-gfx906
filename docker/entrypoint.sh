@@ -10,6 +10,10 @@
 #   API_KEY  require "Authorization: Bearer <key>" (recommended if the port is reachable from other machines)
 #   ALIAS    model name shown on /v1/models (default: the file name)
 #   MMPROJ   vision projector GGUF in /models (or a full path): accept images
+#   EMBED    embedding GGUF in /models (or a full path): /v1/embeddings (Qwen3-Embedding); off when unset
+#   RERANK   reranker GGUF in /models (or a full path): /v1/rerank (Qwen3-Reranker); off when unset
+#   EMBED_CTX  the most tokens a text may have for EMBED / RERANK (default 8192)
+#            MODEL unset with EMBED or RERANK set: an embeddings / reranking server only, no chat model
 #   ARGS     anything else, passed through to g9-server
 # Any arguments given to `docker run ... ruby <args>` replace all of the above: `docker run ... ruby g9-gen ...`.
 # `ruby-harness`, or `chat` (also `docker exec -it <container> ruby-harness`): Ruby-Harness, a terminal chat with
@@ -30,6 +34,21 @@ esac
 # ---- end model management
 
 if [ $# -gt 0 ]; then exec "$@"; fi
+
+RAG=()
+for v in EMBED RERANK; do
+    f=${!v}; [ -n "$f" ] || continue
+    case "$f" in /*) ;; *) f="/models/$f" ;; esac
+    [ -f "$f" ] || { echo "ruby: $f ($v) not found" >&2; exit 1; }
+    RAG+=("--$(echo $v | tr A-Z a-z)" "$f")
+done
+[ -n "$EMBED_CTX" ] && [ ${#RAG[@]} -gt 0 ] && RAG+=(--embed-ctx "$EMBED_CTX")
+if [ -z "$MODEL" ] && [ ${#RAG[@]} -gt 0 ]; then
+    [ -e /dev/kfd ] || { echo "ruby: no /dev/kfd in the container; add --device=/dev/kfd --device=/dev/dri" >&2; exit 1; }
+    set -- "${RAG[@]}" --host 0.0.0.0 --port "${PORT:-8080}"
+    if [ -n "$API_KEY" ]; then printf '%s' "$API_KEY" > /tmp/.api-key; chmod 600 /tmp/.api-key; set -- "$@" --api-key-file /tmp/.api-key; fi
+    exec g9-server "$@"
+fi
 
 if [ -z "$MODEL" ]; then
     echo "ruby: set MODEL to a GGUF file in /models, e.g. -e MODEL=Qwen3.8-27B-UD-IQ3_XXS.gguf" >&2
@@ -62,4 +81,4 @@ if [ -n "$API_KEY" ]; then
     set -- "$@" --api-key-file /tmp/.api-key
 fi
 # shellcheck disable=SC2086
-exec g9-server "$@" $ARGS
+exec g9-server "$@" "${RAG[@]}" $ARGS

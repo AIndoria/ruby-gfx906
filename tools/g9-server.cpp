@@ -33,6 +33,7 @@
 #include "ckpt.h"
 #include "vision.h"
 #include "g9-stream.h"
+#include "g9-rag.h"   // --embed / --rerank (embeddings and reranking, off by default)
 #include "fit.h"
 #include "mtp_head.h"
 #include <hip/hip_runtime.h>
@@ -818,10 +819,13 @@ static std::string rand_id(const char * pre) {
 
 int main(int argc, char ** argv) {
     g9diag::log_init();   // stderr unchanged; its last 200 lines kept for /v1/diag
+    if (argc >= 2 && argv[1][0] == '-' && argv[1][1] == '-') return g9rag::rag_main(argc, argv);   // no chat model: --embed / --rerank only
     if (argc < 2) {
         fprintf(stderr, "usage: g9-server MODEL.gguf [--host H] [--port P] [--ctx N] [--mtp D|auto] [--mtp-file F|none] [--alias NAME] [--no-think]\n"
                         "                 [--kv q8_0] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]\n"
-                        "                 [--draft-vocab N] [--mtp-gap G]\n");
+                        "                 [--draft-vocab N] [--mtp-gap G] [--video-fps F] [--video-max-frames N] [--video-dir D]\n"
+                        "                 [--embed EMB.gguf] [--rerank RERANK.gguf] [--embed-ctx N]\n"
+                        "       g9-server --embed EMB.gguf [--rerank RERANK.gguf] [--host H] [--port P] ...   (embeddings / reranking only)\n");
         return 1;
     }
     std::string host = "127.0.0.1", alias, mtp_file, api_key, mmproj, video_dir;
@@ -830,6 +834,7 @@ int main(int argc, char ** argv) {
     int vocab_arg = -1;
     float gap_arg = -1;
     bool think_default = true, kv_q8 = false, ctx_given = false, bmax_given = false;
+    g9rag::Rag rag;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() {
@@ -863,9 +868,12 @@ int main(int argc, char ** argv) {
         else if (a == "--video-fps") video_def.fps = std::stof(next());
         else if (a == "--video-max-frames") video_def.max_frames = std::max(1, std::stoi(next()));
         else if (a == "--video-dir") video_dir = next();
+        else if (rag.arg(a, next)) {}
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
     }
     if (alias.empty()) { alias = argv[1]; alias = alias.substr(alias.find_last_of('/') + 1); }
+    // embedding / reranker models first: the chat model's fit check then sees the VRAM they hold
+    try { rag.load(); } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     Arch arch = Arch::QWEN35;
     try {   // check the model fits before loading it; the default context shrinks to what fits
         vram_limit_from_env();
@@ -923,6 +931,7 @@ int main(int argc, char ** argv) {
         });
     else if (host != "127.0.0.1" && host != "localhost" && host != "::1")
         fprintf(stderr, "g9-server: warning: listening on %s with no --api-key; anyone who can reach this port can use it\n", host.c_str());
+    rag.routes(svr);   // /v1/embeddings, /v1/rerank: 501 "not enabled" without --embed / --rerank
     svr.Get("/", [](const httplib::Request &, httplib::Response & res) { res.set_content("{\"status\":\"ok\"}", "application/json"); });
     svr.Get("/health", [](const httplib::Request &, httplib::Response & res) { res.set_content("{\"status\":\"ok\"}", "application/json"); });
     diag.routes(svr);
@@ -962,6 +971,7 @@ int main(int argc, char ** argv) {
     svr.Get("/v1/models", [&](const httplib::Request &, httplib::Response & res) {
         json j = {{"object", "list"}, {"data", json::array({json{{"id", alias}, {"object", "model"}, {"created", (int64_t) time(nullptr)}, {"owned_by", "ruby"}, {"n_ctx", n_ctx}}})}};
         if (vis) j["data"][0]["meta"] = video_meta(*vis, video_def);   // --mmproj only: what media it reads
+        rag.model_entries(j["data"]);
         res.set_content(j.dump(), "application/json");
     });
     svr.Post("/v1/chat/completions", [&](const httplib::Request & rq, httplib::Response & res) {

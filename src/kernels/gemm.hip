@@ -1447,8 +1447,7 @@ __global__ void k_attn_gate(const float * __restrict__ O, const float * __restri
     if (i >= (int64_t) rows * hd) return;
     const int r = (int) (i / hd), d = (int) (i % hd), tk = t0 + r / G, j = r % G;
     const int64_t o = ((int64_t) tk * n_head + g * G + j) * hd + d;
-    const float gg = gate[o];
-    ao[o] = O[i] * (1.0f / (1.0f + expf(-gg)));
+    ao[o] = gate ? O[i] * (1.0f / (1.0f + expf(-gate[o]))) : O[i];   // no gate (plain attention): the output as is
 }
 
 void Gemm::attn(const float * q, const void * kc, const void * vc, const float * gate, float * ao, int nt, int pbase,
