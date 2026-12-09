@@ -1,0 +1,117 @@
+# Server API
+
+`g9-server` speaks three APIs on one port: OpenAI chat completions, Ollama, and Anthropic Messages. All three go
+down the same path inside the server: the model's chat template, tool calls constrained by the tool-call grammar,
+thinking, images, and prefix reuse. A request gives the same reply whichever API it comes in through (the gate checks
+this at temperature 0).
+
+Base URLs (default port 8080):
+
+| Client speaks | Base URL |
+|---|---|
+| OpenAI | `http://HOST:8080/v1` |
+| Ollama | `http://HOST:8080` (in place of `http://localhost:11434`) |
+| Anthropic | `http://HOST:8080` (the SDK adds `/v1/messages`) |
+
+With `--api-key KEY`, every route except `/health` needs `Authorization: Bearer KEY` or `x-api-key: KEY`. A missing
+or wrong key gets 401 in the API's own error format.
+
+The server runs one model. The `model` field of a request is not checked: any name reaches the loaded model.
+
+## Endpoints
+
+| Method and path | API | Notes |
+|---|---|---|
+| `GET /`, `GET /health` | - | `{"status":"ok"}` |
+| `GET /metrics` | Prometheus | llama.cpp metric names where one exists |
+| `GET /v1/models` | OpenAI, Anthropic | the one model, with the fields both SDKs read |
+| `POST /v1/chat/completions` | OpenAI | streamed (SSE) or not |
+| `POST /tokenize` | llama-server | `{"content": "...", "add_special": false, "with_pieces": false}` -> `{"tokens": [...]}` (`with_pieces`: `[{"id", "piece"}]`) |
+| `POST /detokenize` | llama-server | `{"tokens": [...]}` -> `{"content": "..."}` |
+| `POST /api/chat` | Ollama | streamed (NDJSON, the default) or `"stream": false` |
+| `POST /api/generate` | Ollama | as chat with one user turn; `raw: true` skips the template |
+| `GET /api/tags`, `GET /api/ps` | Ollama | the one model |
+| `POST /api/show` | Ollama | details, context length, capabilities |
+| `GET /api/version` | Ollama | reports `0.13.0`, so clients that check the version accept the server |
+| `POST /v1/messages` | Anthropic | streamed (SSE events) or not |
+| `POST /v1/messages/count_tokens` | Anthropic | the prompt's token count, images included |
+
+## OpenAI: `/v1/chat/completions`
+
+| Field | Supported |
+|---|---|
+| `messages` (system, user, assistant, tool), `stream`, `stream_options` | Yes |
+| `tools`, `tool_choice` (`auto`, `none`, `required`, or `{"type": "function", "function": {"name": ...}}`), `parallel_tool_calls` | Yes. A named function: only that tool is offered and a call is required. |
+| `temperature`, `top_p`, `top_k`, `min_p`, `seed` | Yes (defaults 0.6 / 0.95 / 20 / 0) |
+| `max_tokens`, `max_completion_tokens`, `stop` (string or list) | Yes |
+| `response_format`: `text`, `json_object`, `json_schema` | Yes, enforced by the grammar. See [Structured output](#structured-output). |
+| Thinking: `chat_template_kwargs.enable_thinking`, `enable_thinking`, `reasoning_effort` (Inkling) | Yes. Reasoning comes back in `reasoning_content`. |
+| Images (`image_url` parts with base64 `data:` URLs) | With `--mmproj` |
+| `n` > 1, `logit_bias`, penalties, `user`, `metadata` | Ignored |
+| `logprobs`, `top_logprobs` | Not supported yet |
+
+Errors: `{"error": {"message", "type", "code"}}` with status 400 (bad request), 401, 404, or 500.
+
+### Structured output
+
+With `response_format` `{"type": "json_schema", "json_schema": {"schema": {...}}}`, the answer is sampled under a
+grammar made from the schema by llama.cpp's `json_schema_to_grammar`. This is the same grammar engine the tool calls
+use. `json_object` allows any JSON object. Ollama's `format` (`"json"` or a schema) maps to the same thing.
+
+- Thinking is not constrained. With thinking on, the model reasons freely, and the JSON grammar starts after `</think>`.
+- The schema features are llama.cpp's: types, `properties`, `required`, `additionalProperties`, `enum`, `const`,
+  `items`, `minItems` / `maxItems`, string `pattern` and `format` (subset), `anyOf` / `oneOf`, `$ref` within the schema.
+  A schema it cannot turn into a grammar gets 400.
+- A reply cut off by `max_tokens` is incomplete JSON (`finish_reason: "length"`).
+- Not with `tools` in the same request (400). Not on Inkling models (400).
+
+## Ollama: `/api/chat`, `/api/generate`
+
+| Field | Maps to |
+|---|---|
+| `messages[].content`, `.images` (base64), `.thinking`, `.tool_calls`, `.tool_name` | the same chat as OpenAI |
+| `tools` | OpenAI tools (same format) |
+| `options.temperature`, `top_p`, `top_k`, `min_p`, `seed` | the sampler |
+| `options.num_predict` | `max_tokens` (`-1` and `-2`: the server's limit) |
+| `options.stop` | `stop` |
+| `format`: `"json"` or a JSON schema | `response_format` |
+| `think`: `true`, `false`, `"low"` / `"medium"` / `"high"` | thinking on or off (Inkling: the level is its `reasoning_effort`) |
+| `stream` (default `true`) | NDJSON lines; the last has `done: true`, `done_reason`, and the counts and durations |
+| `system`, `prompt`, `images`, `raw` (generate) | a system turn and a user turn; `raw` tokenizes the prompt as is |
+| `options.num_ctx`, `keep_alive`, `context`, `template` | ignored (the context is the server's `--ctx`) |
+| `suffix` | 400 (no fill-in-the-middle) |
+
+Replies: `message.content`, `message.thinking` (the reasoning), `message.tool_calls` with `arguments` as an object.
+A streamed tool call arrives whole, in one line before the final one, as Ollama sends it. `/api/generate` with no
+prompt answers `done_reason: "load"`, as Ollama does when it loads a model.
+
+Not supported (501 with `{"error": ...}`): `/api/pull`, `/api/push`, `/api/create`, `/api/copy`, `/api/delete`,
+`/api/embed`, `/api/embeddings`. Errors: `{"error": "message"}` with the HTTP status.
+
+## Anthropic Messages: `/v1/messages`
+
+| Field | Supported |
+|---|---|
+| `system` (string or text blocks), `messages` with string or block content | Yes |
+| Blocks: `text`, `image` (base64 source), `tool_use`, `tool_result` (text content, `is_error`), `thinking` | Yes. `redacted_thinking` is dropped; `document` blocks, image URLs and images inside a `tool_result` get 400. |
+| `tools` (client tools with `input_schema`) | Yes. Server tools (web search and so on) get 400. |
+| `tool_choice`: `auto`, `any`, `none`, `{"type": "tool", "name"}`, `disable_parallel_tool_use` | Yes |
+| `max_tokens` (required), `stop_sequences`, `temperature`, `top_p`, `top_k` | Yes |
+| `thinking`: `enabled` / `adaptive` / `disabled` | Thinking on or off. `budget_tokens` is not enforced. Without the field, the server's default is used (thinking on unless `--no-think`). |
+| `stream` | SSE: `message_start`, `content_block_start` / `_delta` / `_stop` (`thinking_delta`, `text_delta`, `input_json_delta`), `message_delta`, `message_stop`, and `ping` while waiting |
+| `metadata`, `service_tier`, cache control | Ignored |
+
+- `stop_reason` is `end_turn`, `max_tokens`, `stop_sequence` (with `stop_sequence` set), or `tool_use`.
+- `usage.input_tokens` counts the prompt tokens processed. `cache_read_input_tokens` counts the prefix reused from the
+  last request, so their sum is the prompt length.
+- Thinking blocks carry an empty `signature`. Clients send them back, and the server reads them as earlier reasoning.
+- Errors: `{"type": "error", "error": {"type": "invalid_request_error", "message"}}` (also `authentication_error`,
+  `not_found_error`, `api_error`). A streamed reply that fails ends with an `error` event.
+
+## Limits shared by all three
+
+- One model per server. A multi-model setup runs one server per model behind a router.
+- A tool call the model writes so that it cannot be read to its end is never handed out as a call. Not streamed, it
+  comes back as text. Streamed, the reply ends with an error (OpenAI: an `error` chunk; Ollama: an `{"error"}` line;
+  Anthropic: an `error` event).
+- Images need `--mmproj` and arrive as base64. Remote URLs are not fetched.

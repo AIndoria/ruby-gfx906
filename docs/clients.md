@@ -1,6 +1,6 @@
 # Using Ruby with your apps
 
-Ruby's server speaks the OpenAI chat API, so most apps work by pointing them at it. The base URL is
+Ruby's server speaks the OpenAI chat API, and also the Ollama and Anthropic Messages APIs ([docs/api.md](api.md)), so most apps work by pointing them at it. The base URL is
 `http://127.0.0.1:8080/v1` (or your machine's address and port). The API key can be anything unless you started
 the server with one.
 
@@ -81,7 +81,7 @@ What the server supports:
 | `max_tokens`, `max_completion_tokens`, `stop` | Yes |
 | Images (`image_url` content parts, data URLs) | Yes, when the server is started with `--mmproj` |
 | Fields sent as `null`, and fields Ruby doesn't use (`n`, `user`, `logit_bias`, penalties, `metadata`) | Ignored safely |
-| `response_format` / JSON schema | Not enforced yet: ask for JSON in the prompt |
+| `response_format` (`json_object`, `json_schema`) | Yes, enforced by the grammar ([docs/api.md](api.md#structured-output)) |
 | `logprobs`, `n` > 1 | Not supported |
 | `/v1/completions` (legacy text completion) | Not supported: use chat completions |
 
