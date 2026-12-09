@@ -819,7 +819,10 @@ __global__ void __launch_bounds__(256) k_q4_router(const float * __restrict__ W,
     const float ex = e < N ? expf(l - mx) : 0.0f;
     const float p = ex * (1.0f / block_sum<256>(ex, sh));
     // top-K in wave 0 alone (no block barriers): lane l holds experts l, l + 64, l + 128, l + 192; the same pick as
-    // k_moe_route2 (largest p, the lower index on ties), the weights normalised by their sum in pick order.
+    // k_moe_route2 (largest p, the lower index on ties), the weights normalised by their sum in pick order. Each pick:
+    // the wave max of the lanes' bests (DPP within rows of 16, then the 4 rows by readlane; no ds_bpermute chain),
+    // then the lowest index holding it (ballot over j = 0..3, the lowest lane). kernel-lab q4router RANK=2: 23.8 -> 18.9
+    // us a column (cold L2), outputs bit-identical.
     __shared__ float pv[256];
     pv[e] = e < N ? p : -INFINITY;
     __syncthreads();
@@ -832,16 +835,24 @@ __global__ void __launch_bounds__(256) k_q4_router(const float * __restrict__ W,
             float bv = kv[0]; int bj = 0;
 #pragma unroll
             for (int j = 1; j < 4; ++j) if (kv[j] > bv) { bv = kv[j]; bj = j; }
-            int bi = bv == -INFINITY ? 0x7fffffff : e + 64 * bj;
+            float m = bv;
+            m = fmaxf(m, __int_as_float(q4_dppi<0xB1>(__float_as_int(m))));    // quad_perm xor 1
+            m = fmaxf(m, __int_as_float(q4_dppi<0x4E>(__float_as_int(m))));    // quad_perm xor 2
+            m = fmaxf(m, __int_as_float(q4_dppi<0x141>(__float_as_int(m))));   // row_half_mirror
+            m = fmaxf(m, __int_as_float(q4_dppi<0x140>(__float_as_int(m))));   // row_mirror: every lane has its row max
+            const int mi = __float_as_int(m);
+            const float mx = fmaxf(fmaxf(__int_as_float(__builtin_amdgcn_readlane(mi, 0)), __int_as_float(__builtin_amdgcn_readlane(mi, 16))),
+                                   fmaxf(__int_as_float(__builtin_amdgcn_readlane(mi, 32)), __int_as_float(__builtin_amdgcn_readlane(mi, 48))));
+            int bi = 0x7fffffff;
+            if (mx != -INFINITY) {
 #pragma unroll
-            for (int o = 32; o > 0; o >>= 1) {
-                const float a = __shfl_xor(bv, o, 64); const int ai = __shfl_xor(bi, o, 64);
-                if (a > bv || (a == bv && ai < bi)) { bv = a; bi = ai; }
+                for (int j = 0; j < 4; ++j) {
+                    const unsigned long long msk = __ballot(bv == mx && bj == j);
+                    if (msk) { const int ln = __ffsll((long long) msk) - 1; bi = ln + 64 * j; if (e == ln) kv[j] = -INFINITY; break; }
+                }
             }
-#pragma unroll
-            for (int j = 0; j < 4; ++j) if (bi == e + 64 * j) kv[j] = -INFINITY;
-            if (e == k) { myid = bi; myw = bv; }
-            s += bv;
+            if (e == k) { myid = bi; myw = mx; }
+            s += mx;
         }
         if (e < K) { ids[e] = myid; wts[e] = myw / fmaxf(s, 6.103515625e-5f) * scale; }
     }
