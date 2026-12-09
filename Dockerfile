@@ -35,6 +35,8 @@ ARG BUILD_JOBS=
 LABEL org.opencontainers.image.source="https://github.com/G0ldd1/ruby-gfx906" \
       org.opencontainers.image.description="Ruby: LLM inference engine for AMD gfx906 GPUs (MI50, MI60, Radeon VII)" \
       org.opencontainers.image.licenses="MIT"
+# ffmpeg / ffprobe: video input (docs/video.md; llama.cpp mtmd decodes video through them)
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
 WORKDIR /opt/ruby
 COPY CMakeLists.txt ./
 COPY third_party third_party

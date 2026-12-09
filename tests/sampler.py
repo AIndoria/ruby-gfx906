@@ -35,28 +35,38 @@ def run(check, f):
     try: f()
     except Exception as e: say(False, check, "raised %r" % e)
 
+def gen(extra, msg=REP, n=80):
+    """the whole generated text (reply and reasoning): Inkling cannot switch thinking off, so with 80 tokens its reply
+    can be empty and only the reasoning shows what the sampler did"""
+    st, c, r = chat(extra, msg=msg, n=n)
+    return st, (None if st != 200 else c + "\n--reasoning--\n" + r)
+
+def ollama(opts):
+    st, j = post("/api/chat", {"model": "m", "stream": False, "think": False, "messages": [{"role": "user", "content": REP}],
+                               "options": dict({"temperature": 0, "num_predict": 80}, **opts)})
+    m = (j.get("message") or {}) if st == 200 else {}
+    return st, (None if st != 200 else (m.get("content") or "") + "\n--thinking--\n" + (m.get("thinking") or ""))
+
 def penalties():
-    st, base, _ = chat({})
-    say(st == 200 and bool(base), "base", "status %s" % st)
+    st, base = gen({})
+    say(st == 200 and bool(base and base.strip("\n-reasoning")), "base", "status %s%s" % (st, "" if base and base.strip("\n-reasoning") else ", empty reply and reasoning"))
     if st != 200: return
-    st, t, _ = chat({"presence_penalty": 0, "frequency_penalty": 0, "repeat_penalty": 1})
+    st, t = gen({"presence_penalty": 0, "frequency_penalty": 0, "repeat_penalty": 1})
     say(st == 200 and t == base, "neutral-same", "status %s, %s" % (st, "same text" if t == base else "text differs: %r" % t))
-    st, pb, _ = chat({}, msg=PRES)
-    st, t, _ = chat({"presence_penalty": 2}, msg=PRES)
+    st, pb = gen({}, msg=PRES)
+    st, t = gen({"presence_penalty": 2}, msg=PRES)
     say(st == 200 and t != pb, "presence-applies", "status %s, %s" % (st, "text differs" if t != pb else "same text as without it"))
-    st, t, _ = chat({"frequency_penalty": 1.5})
+    st, t = gen({"frequency_penalty": 1.5})
     say(st == 200 and t != base, "frequency-applies", "status %s, %s" % (st, "text differs" if t != base else "same text as without it"))
-    st, t, _ = chat({"repeat_penalty": 1.5, "repeat_last_n": -1})
+    st, t = gen({"repeat_penalty": 1.5, "repeat_last_n": -1})
     say(st == 200 and t != base, "repeat-applies", "status %s, %s" % (st, "text differs" if t != base else "same text as without it"))
-    st, t2, _ = chat({"repeat_penalty": 1.5, "repeat_last_n": -1})
+    st, t2 = gen({"repeat_penalty": 1.5, "repeat_last_n": -1})
     say(st == 200 and t2 == t, "repeat-deterministic", "same text twice" if t2 == t else "differs between two identical requests")
     for bad, v in (("presence_penalty", 3), ("frequency_penalty", -2.5), ("repeat_penalty", 0)):
         st, _, _ = chat({bad: v}, n=4)
         say(st == 400, "bad-%s" % bad, "status %s for %s=%s" % (st, bad, v))
-    st, j = post("/api/chat", {"model": "m", "stream": False, "think": False, "messages": [{"role": "user", "content": REP}],
-                               "options": {"temperature": 0, "num_predict": 80, "frequency_penalty": 1.5}})
-    ot = (j.get("message") or {}).get("content") if st == 200 else None
-    say(st == 200 and ot is not None and ot != base, "ollama-options", "status %s, %s" % (st, "applied" if ot != base else "same text as without it"))
+    st0, o0 = ollama({}); st, ot = ollama({"frequency_penalty": 1.5})
+    say(st0 == 200 and st == 200 and ot != o0, "ollama-options", "status %s, %s" % (st, "applied" if ot != o0 else "same text as without it"))
 
 def effort():
     Q = "What is 17 * 23? Answer with the number."
