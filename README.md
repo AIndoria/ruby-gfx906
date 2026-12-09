@@ -33,16 +33,28 @@ Every kernel is checked against llama.cpp on the same file with a KLD gate, at s
 
 <a href="models/qwen4-35b-a3b/README.md">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/qwen4-dark.svg">
-    <img alt="New in v1.1: Qwen4-35B-A3B on one MI50. 161 tok/s decode with MTP (2.7x llama.cpp), 127 without (2.1x), 1718 tok/s prefill (1.5x). MTP is lossless, quality matches llama.cpp, more Qwen4 quants coming soon." src="assets/qwen4-light.svg" width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/v2-hero-dark.svg">
+    <img alt="New in Ruby 2.0: Qwen4-35B-A3B on one MI50 at 232 tok/s editing (3.5x llama.cpp) and 167 tok/s chat (2.5x) with MTP, 1721 tok/s prefill (1.8x)." src="assets/v2-hero-light.svg" width="100%">
   </picture>
 </a>
 
-**Qwen4-35B-A3B** is new in v1.1. On one MI50 32 GB (UD-Q4_K_XL, measured in the same session as llama.cpp
-15dd330): 161 tok/s decode with MTP, 2.7x llama.cpp; 127 tok/s without MTP, 2.1x; 1718 tok/s prefill (pp512),
-1.5x. Seven Qwen4 quants are tested, UD-IQ2_M to UD-Q5_K_XL, and context goes up to 1M tokens with the KV cache
-in host RAM. Details:
-[Qwen4-35B-A3B](models/qwen4-35b-a3b/README.md).
+**Qwen4-35B-A3B on Ruby 2.0**, one MI50 32 GB, UD-Q4_K_XL, through the server with the MTP head file
+([mtp-head.md](docs/mtp-head.md)), same session as llama.cpp 15dd330:
+
+| | Chat | Code | Edit | Prefill 512 | Prefill 4K |
+|---|--:|--:|--:|--:|--:|
+| Ruby 2.0 | **167** (2.5x) | **191** (2.8x) | **232** (3.5x) | **1721** (1.8x) | **1579** (1.4x) |
+| Ruby 1.1.8 (built-in head) | 153 | 158 | 187 | 1719 | 1573 |
+| llama.cpp | 67.4 | 67.6 | 67.0 | 960 | 1150 |
+
+Speed depends on the text: an edit repeats much of its input, so MTP drafts more of it. Several chats at once: 306
+tok/s in total with 8 slots. Seven Qwen4 quants are tested, UD-IQ2_M to UD-Q5_K_XL, and context goes up to 1M
+tokens with the KV cache in host RAM. Details: [Qwen4-35B-A3B](models/qwen4-35b-a3b/README.md).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/v2-vision-dark.svg">
+  <img alt="New in Ruby 2.0: images and video for Qwen4-35B-A3B and Qwen3.8-27B, image_url and video_url, the vision encoder on the GPU." src="assets/v2-vision-light.svg" width="100%">
+</picture>
 
 ## Speed
 
@@ -51,7 +63,7 @@ in host RAM. Details:
   <img alt="Ruby vs llama.cpp, decode and prefill speed, same session" src="bench/charts/headline-light.svg" width="100%">
 </picture>
 
-One Instinct MI50 32 GB, both engines measured in the same session on the same GGUF file, cool GPU, 190 W cap.
+One Instinct MI50 32 GB, both engines measured in the same session on the same GGUF file, cool GPU, 190 W cap. Qwen4 rows: Ruby 2.0 through the server with the MTP head file (2026-12-09); the per-quant table below has the v1.1 g9-gen numbers.
 
 Click a model for its quants. Speed is Ruby's, with the speed-up over llama.cpp on the same file in brackets.
 Quality is the mean KL divergence against llama.cpp's own output (0 is identical).
@@ -146,6 +158,11 @@ Everything Ruby does:
 - **Docker:** a prebuilt image with a ROCm that still supports gfx906, so the host needs only the `amdgpu` driver
 
 ## Two GPUs
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/v2-gpus-dark.svg">
+  <img alt="Two GPUs, one model: Qwen4-35B-A3B prefill 2320 tok/s on two cards vs 1574 on one; one Qwen4 chat 144 vs 152; one Qwen3.8-27B chat 75 vs 56 with the tensor split." src="assets/v2-gpus-light.svg" width="100%">
+</picture>
 
 Ruby runs one model across two cards in two ways:
 

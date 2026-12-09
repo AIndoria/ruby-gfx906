@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""Ruby 2.0 README cards: assets/v2-{hero,vision,gpus}-{light,dark}.svg.
+Every number comes from N below; fill it from the release bench (scratch/relbench/rel.out) and the two-card run
+(scratch/tsplit/SUMMARY) before committing. python3 v2-cards.py OUTDIR"""
+import os, sys
+
+OUT = sys.argv[1] if len(sys.argv) > 1 else "."
+N = {
+    # hero: Qwen4-35B-A3B UD-Q4_K_XL, one MI50, release bench (server, 256 tokens, best MTP depth per task)
+    "edit": 232, "edit_x": 232.2 / 67.0, "chat": 167, "chat_x": 166.8 / 67.4, "pp512": 1721, "pp512_x": 1720.5 / 960.36,
+    "llama_edit": 67.0, "llama_chat": 67.4, "llama_pp": 960,   # release bench 2026-12-09 (bench/results.csv), llama.cpp 15dd330
+    # two cards: Qwen4 UD-Q4_K_XL, layer split vs one card, same session (scratch/tsplit/SUMMARY, 2026-12-09)
+    "pp4k_one": 1574, "pp4k_split": 2320, "c8_one": 276, "c8_split": 423,
+    # single chat, no slots: Qwen4 layer split vs one card (MTP 1, same run); Qwen3.8-27B UD-IQ3_XXS tensor split vs one card (MTP 1)
+    "q4_dec_one": 151.6, "q4_dec_split": 144.2, "q38_dec_one": 55.7, "q38_dec_ts": 74.7,
+}
+THEMES = {
+    "light": dict(bg="#FCFCFB", ink="#0B0B0B", ink2="#52514E", muted="#898781", line="#E1E0D9", ruby="#D4143F",
+                  tile="#F4F3EF", good="#1A7F4B", goodbg="#E3F2EA", chip="#FBE7EC",
+                  f1="#E8604C", f2="#3FA66B", f3="#4C7BE8", f4="#E8C24C"),
+    "dark": dict(bg="#14161A", ink="#F0EFEC", ink2="#C3C2B7", muted="#898781", line="#2C2C2A", ruby="#F0446F",
+                 tile="#1C1F24", good="#3FB97A", goodbg="#173A28", chip="#3A1820",
+                 f1="#E8604C", f2="#3FA66B", f3="#4C7BE8", f4="#E8C24C"),
+}
+FONT = "-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif"
+W = 960
+
+
+def esc(s):
+    return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def head(t, h, title, tag):
+    return [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {h}" width="{W}" height="{h}" font-family="{FONT}">',
+            f'<title>{esc(title)}</title>',
+            f'<rect x="0.5" y="0.5" width="{W - 1}" height="{h - 1}" rx="8" fill="{t["bg"]}" stroke="{t["line"]}"/>',
+            f'<rect x="0" y="0" width="6" height="{h}" rx="3" fill="{t["ruby"]}"/>',
+            f'<text x="28" y="38" font-size="12" font-weight="600" letter-spacing="1.2" fill="{t["ruby"]}">{esc(tag)}</text>']
+
+
+def tile(t, x, y, w, label, val, unit, badge, foot):
+    o = [f'<rect x="{x}" y="{y}" width="{w}" height="118" rx="6" fill="{t["tile"]}"/>',
+         f'<text x="{x + 18}" y="{y + 28}" font-size="13" font-weight="600" fill="{t["ink2"]}">{esc(label)}</text>',
+         f'<text x="{x + 18}" y="{y + 72}" fill="{t["ink"]}"><tspan font-size="40" font-weight="700">{esc(val)}</tspan>'
+         f'<tspan font-size="15" font-weight="600" fill="{t["ink2"]}" dx="6">{esc(unit)}</tspan></text>']
+    if badge:
+        bx = x + w - 88
+        o += [f'<rect x="{bx}" y="{y + 42}" width="70" height="30" rx="15" fill="{t["goodbg"]}"/>',
+              f'<text x="{bx + 35}" y="{y + 62}" font-size="16" font-weight="700" text-anchor="middle" fill="{t["good"]}">{esc(badge)}</text>']
+    o.append(f'<text x="{x + 18}" y="{y + 100}" font-size="12" fill="{t["muted"]}">{esc(foot)}</text>')
+    return o
+
+
+def hero(t):
+    h = 232
+    title = (f"Ruby 2.0: Qwen4-35B-A3B on one MI50, {N['edit']} tok/s editing and {N['chat']} tok/s chat with MTP, "
+             f"{N['pp512']} tok/s prefill.")
+    o = head(t, h, title, "NEW IN RUBY 2.0")
+    o += [f'<text x="28" y="70" font-size="28" font-weight="700" fill="{t["ink"]}">Qwen4-35B-A3B past {N["edit"] // 10 * 10 if N["edit"] >= 200 else N["edit"]} tok/s on one MI50</text>',
+          f'<text x="932" y="38" font-size="13" text-anchor="end" fill="{t["ink2"]}">UD-Q4_K_XL · MTP head file · same session as llama.cpp</text>']
+    tw, gap = 292, 14
+    o += tile(t, 28, 92, tw, "Editing, MTP", N["edit"], "tok/s", f'{N["edit_x"]:.1f}×', f'llama.cpp {N["llama_edit"]:.1f} tok/s')
+    o += tile(t, 28 + tw + gap, 92, tw, "Chat, MTP", N["chat"], "tok/s", f'{N["chat_x"]:.1f}×', f'llama.cpp {N["llama_chat"]:.1f} tok/s')
+    o += tile(t, 28 + 2 * (tw + gap), 92, tw, "Prefill, 512 tokens", N["pp512"], "tok/s", f'{N["pp512_x"]:.1f}×', f'llama.cpp {N["llama_pp"]} tok/s')
+    o.append("</svg>")
+    return "\n".join(o)
+
+
+def vision(t):
+    h = 222
+    o = head(t, h, "Ruby 2.0 sees images and video: Qwen4 and Qwen3.8, image_url and video_url, the vision encoder on the GPU",
+             "NEW IN RUBY 2.0")
+    o.append(f'<text x="28" y="70" font-size="28" font-weight="700" fill="{t["ink"]}">Images and video</text>')
+    lines = ["Send image_url or video_url in a chat: Qwen4-35B-A3B and Qwen3.8-27B",
+             "Video frames sampled by fps and a frame budget, with timing kept in order",
+             "The vision encoder runs on the GPU when VRAM has room",
+             "Works through the OpenAI, Ollama and Anthropic APIs"]
+    for i, s in enumerate(lines):
+        y = 106 + i * 26
+        o += [f'<circle cx="34" cy="{y - 5}" r="3" fill="{t["ruby"]}"/>',
+              f'<text x="46" y="{y}" font-size="14" fill="{t["ink2"]}">{esc(s)}</text>']
+    # a film strip of four frames (red, green, blue, yellow backgrounds, a square moving right) and a still image
+    fx, fy, fw, fh = 560, 58, 84, 62
+    o.append(f'<rect x="{fx - 10}" y="{fy - 16}" width="{4 * (fw + 8) + 12}" height="{fh + 32}" rx="6" fill="{t["ink"]}" opacity="0.9"/>')
+    for k in range(4 * 6):
+        hx = fx - 4 + k * ((4 * (fw + 8)) / 24)
+        o += [f'<rect x="{hx:.1f}" y="{fy - 11}" width="6" height="6" rx="1" fill="{t["bg"]}"/>',
+              f'<rect x="{hx:.1f}" y="{fy + fh + 5}" width="6" height="6" rx="1" fill="{t["bg"]}"/>']
+    for i, c in enumerate((t["f1"], t["f2"], t["f3"], t["f4"])):
+        x = fx + i * (fw + 8)
+        o += [f'<rect x="{x}" y="{fy}" width="{fw}" height="{fh}" rx="3" fill="{c}"/>',
+              f'<rect x="{x + 8 + i * 16}" y="{fy + 21}" width="20" height="20" rx="2" fill="#FFFFFF"/>']
+    ix, iy = 640, 150
+    o += [f'<rect x="{ix}" y="{iy}" width="120" height="58" rx="6" fill="{t["tile"]}" stroke="{t["line"]}"/>',
+          f'<circle cx="{ix + 30}" cy="{iy + 20}" r="8" fill="{t["f4"]}"/>',
+          f'<path d="M{ix + 10} {iy + 50} l28 -22 l18 14 l22 -18 l32 26 z" fill="{t["f3"]}" opacity="0.85"/>',
+          f'<text x="{ix + 136}" y="{iy + 26}" font-size="13" font-weight="600" fill="{t["ink2"]}">image_url</text>',
+          f'<text x="{ix + 136}" y="{iy + 46}" font-size="13" font-weight="600" fill="{t["ink2"]}">video_url</text>']
+    o.append("</svg>")
+    return "\n".join(o)
+
+
+def gpus(t):
+    h = 250
+    o = head(t, h, f"Ruby 2.0 on two GPUs: layer split, prefill {N['pp4k_one']} to {N['pp4k_split']} tok/s, "
+                   f"eight chats {N['c8_one']} to {N['c8_split']} tok/s, two 16 GB cards supported", "NEW IN RUBY 2.0")
+    o += [f'<text x="28" y="70" font-size="28" font-weight="700" fill="{t["ink"]}">Two GPUs, one model</text>',
+          f'<text x="932" y="38" font-size="13" text-anchor="end" fill="{t["ink2"]}">two MI50 32 GB · one card vs two, same session</text>']
+    # two cards with their layers
+    for j, (x, lab, lay, n) in enumerate(((28, "MI50 · card 1", "layers 0–21", 22), (210, "MI50 · card 0", "layers 22–39 + head", 18))):
+        o += [f'<rect x="{x}" y="92" width="164" height="118" rx="6" fill="{t["tile"]}" stroke="{t["line"]}"/>',
+              f'<text x="{x + 14}" y="116" font-size="13" font-weight="600" fill="{t["ink2"]}">{lab}</text>']
+        for k in range(n):
+            bx = x + 14 + (k % 11) * 12.6
+            by = 130 + (k // 11) * 22
+            o.append(f'<rect x="{bx:.1f}" y="{by}" width="9.5" height="16" rx="2" fill="{t["ruby"]}" opacity="{0.55 + 0.45 * (j == 1 and k >= n - 1)}"/>')
+        o.append(f'<text x="{x + 14}" y="196" font-size="12" fill="{t["muted"]}">{lay}</text>')
+    o += [f'<path d="M193 151 h12" stroke="{t["ink2"]}" stroke-width="2"/>',
+          f'<path d="M200 146 l6 5 l-6 5" fill="none" stroke="{t["ink2"]}" stroke-width="2"/>']
+    tw = 172
+    x0 = 388
+    o += tile(t, x0, 92, tw, "Prefill 4K", N["pp4k_split"], "tok/s", "", f'one card {N["pp4k_one"]}')
+    o += [f'<text x="{x0 + tw - 16}" y="{92 + 28}" font-size="13" font-weight="700" text-anchor="end" fill="{t["good"]}">{N["pp4k_split"] / N["pp4k_one"]:.1f}×</text>']
+    o += tile(t, x0 + tw + 10, 92, tw, "One chat, Qwen4", f'{N["q4_dec_split"]:.0f}', "tok/s", "", f'one card {N["q4_dec_one"]:.0f}')
+    o += tile(t, x0 + 2 * (tw + 10), 92, tw, "One chat, 27B", f'{N["q38_dec_ts"]:.0f}', "tok/s", "", f'one card {N["q38_dec_one"]:.0f}')
+    o += [f'<text x="{x0 + 3 * tw + 20 - 16}" y="{92 + 28}" font-size="13" font-weight="700" text-anchor="end" fill="{t["good"]}">{N["q38_dec_ts"] / N["q38_dec_one"]:.2f}×</text>']
+    o.append(f'<text x="28" y="234" font-size="13" fill="{t["ink2"]}">Qwen4: layer split (G9_SPLIT=1,0), replies identical to one card, works on two 16 GB cards · 27B: tensor split (G9_TSPLIT=0,1), opt-in</text>')
+    o.append("</svg>")
+    return "\n".join(o)
+
+
+os.makedirs(OUT, exist_ok=True)
+for name, t in THEMES.items():
+    for card, fn in (("hero", hero), ("vision", vision), ("gpus", gpus)):
+        with open(os.path.join(OUT, f"v2-{card}-{name}.svg"), "w", encoding="utf-8", newline="\n") as f:
+            f.write(fn(t))
+print("wrote", OUT)
