@@ -1,16 +1,19 @@
-# chatdemo.py PORT OUTDIR TAG [GROUP ...]: Ruby-Harness (examples/ruby_harness, built as a .pyz; RH_CMD runs another
+# chatdemo.py PORT OUTDIR TAG [GROUP ...]: Ruby-Harness (harness, built as a .pyz; RH_CMD runs another
 # build) against a real server, in a scratch folder. Prints "PASS|FAIL D.chat.<check> detail" lines; transcripts go
 # to OUTDIR/TAG-<case>.txt. Groups (default: text):
 #   text   tool-then-answer, deny-write, deny-run (-p refuses them), speed line, /v1/models n_ctx, /v1/diag, edit_file
 #          with a y, AGENTS.md, a tool from a module, a prompt file, --continue, /model, --root, /issue
 #   image  @picture attached (a server with --mmproj)
+#   attach @file.docx, @file.pdf (with pdftotext) and @clip.mp4 as frames (with ffmpeg; a server with --mmproj)
 #   rag    retrieve over a notes folder (a server with --embed [--rerank])
 import json, os, re, shutil, subprocess, sys, tempfile, urllib.request
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import attach_fixtures as fx   # noqa: E402
 port, out, tag = sys.argv[1], sys.argv[2], sys.argv[3]
 groups = sys.argv[4:] or ["text"]
 here = os.path.dirname(os.path.abspath(__file__))
 pyz = os.path.join(tempfile.mkdtemp(), "ruby-harness.pyz")
-subprocess.run([sys.executable, os.path.join(here, "..", "examples", "ruby_harness", "build_pyz.py"), pyz], check=True, capture_output=True)
+subprocess.run([sys.executable, os.path.join(here, "..", "harness", "build_pyz.py"), pyz], check=True, capture_output=True)
 CMD = os.environ["RH_CMD"].split() if os.environ.get("RH_CMD") else [sys.executable, "-I", pyz]
 url = "http://127.0.0.1:%s" % port
 def chk(name, ok, info): print("%s D.chat.%s %s" % ("PASS" if ok else "FAIL", name, str(info)[:160].replace("\n", " | ")), flush=True)
@@ -104,3 +107,20 @@ with tempfile.TemporaryDirectory() as d:
         chk("rag-retrieve", "⚙ retrieve" in text and "launch.md" in after and "march" in after.lower(), last_line(text))
         text, rc = run("rag-index", stdin="/index\n/quit\n", cwd=notes, env=ENV)
         chk("rag-index", "indexed" in text, last_line(text.replace("› ", "")))
+
+    if "attach" in groups:
+        fx.docx(os.path.join(proj, "memo.docx"), ["Internal memo", "The project mascot is a heron named Quill."])
+        text, rc = run("attach-docx", "-p", "@memo.docx What animal is the project mascot, and what is its name? One sentence.", cwd=proj, env=ENV)
+        after = text.split("attached memo.docx")[-1].lower()
+        chk("attach-docx", rc == 0 and "attached memo.docx" in text and "heron" in after and "quill" in after, last_line(text))
+        if shutil.which("pdftotext"):
+            fx.pdf(os.path.join(proj, "report.pdf"), "Quarterly revenue was 812 thousand euros.")
+            text, rc = run("attach-pdf", "-p", "@report.pdf What was the quarterly revenue? Just the figure.", cwd=proj, env=ENV)
+            chk("attach-pdf", rc == 0 and "attached report.pdf" in text and "812" in text.split("attached report.pdf")[-1], last_line(text))
+        else: print("SKIP D.chat.attach-pdf (no pdftotext)")
+        if fx.video(os.path.join(proj, "clip.mp4"), ("red", "blue"), 2):
+            text, rc = run("attach-video", "-p", "@clip.mp4 This video shows solid colours. Which colour comes first and which second? Answer like: first X, then Y.",
+                           cwd=proj, env=ENV)
+            ans = text.split("attached clip.mp4")[-1].lower()
+            chk("attach-video", rc == 0 and "4 frames" in text and "red" in ans and "blue" in ans and ans.index("red") < ans.rindex("blue"), last_line(text))
+        else: print("SKIP D.chat.attach-video (no ffmpeg)")

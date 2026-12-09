@@ -5,6 +5,7 @@ nearest chunks are reranked to 5. A 501 from the server turns it off for the ses
 vectors are cached under the state folder by file modification time."""
 import json, os
 
+from .attach import DOCS, read_document
 from .core import STATE, ServerError, http, slug
 from .tools import walk
 from .ui import DIM, c
@@ -23,11 +24,13 @@ def register(h):
                 for ch in json.load(f): old.setdefault((ch["path"], ch["mtime"]), []).append(ch)
         for p in walk(folder):
             try:
-                if os.path.getsize(p) > 300_000: continue
+                if os.path.getsize(p) > (50_000_000 if os.path.splitext(p)[1].lower() in DOCS else 300_000): continue
                 mt, rel = os.path.getmtime(p), os.path.relpath(p, folder)
                 if (rel, mt) in old: chunks += old[(rel, mt)]; continue
-                with open(p, encoding="utf-8") as f: lines = f.read().splitlines()
-            except (UnicodeDecodeError, OSError): continue
+                if os.path.splitext(p)[1].lower() in DOCS: lines = read_document(p).splitlines()   # .pdf .docx ...
+                else:
+                    with open(p, encoding="utf-8") as f: lines = f.read().splitlines()
+            except (UnicodeDecodeError, OSError, ValueError, KeyError): continue
             buf, start = [], 1
             for i, l in enumerate(lines + [None], 1):   # chunks of about 1200 characters, on line boundaries
                 if l is not None: buf.append(l)

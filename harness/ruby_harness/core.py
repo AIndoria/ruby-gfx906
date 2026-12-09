@@ -10,12 +10,13 @@ A module is a .py file with register(h). Through h it can add
     h.on("after_tool", f)                    f(h, name, args, result) -> None or a new result
     h.on("on_reply", f)                      f(h, msg, stats) -> None or a list of extra speed-line parts
     h.on("connect", f)                       f(h): after the server answered /v1/models (h.models, h.ruby, ...)
+    h.on("user_message", f)                  f(h, msg) -> None or a new message: what you typed, before it is sent
     Hooks run in the order they were added; the built-in approval (y/N) runs after all of them, so a before_tool hook
     sees every call first and the approval shows the arguments as rewritten.
     h.banner_rows.append((label, text))      a line beside the gem
 The built-in features (tools, approval, retrieve, /issue, Ruby's extras) are modules of this same API.
 """
-import base64, importlib.util, inspect, json, os, re, shlex, sys, time, urllib.error, urllib.request
+import importlib.util, inspect, json, os, re, shlex, sys, time, urllib.error, urllib.request
 
 from .ui import CYAN, DIM, PALE, PINK, ask_yes, c, kilo, speed_line
 
@@ -186,19 +187,10 @@ class Harness:
             with open(f, encoding="utf-8", errors="replace") as fh: extra += "\n\n# Instructions from %s\n%s" % (f, fh.read()[:20000])
         return base + extra
 
-    def user_message(self, text):   # "@photo.png" attaches the picture (servers with vision)
-        def exists(p):
-            try: return os.path.isfile(self.resolve(p))
-            except PermissionError: return False
-        imgs = [p for p in re.findall(r"@(\S+\.(?:png|jpe?g|webp|gif))\b", text, re.I) if exists(p)]
-        if not imgs: return {"role": "user", "content": text}
-        parts = [{"type": "text", "text": text}]
-        for p in imgs:
-            ext = p.rsplit(".", 1)[1].lower()
-            with open(self.resolve(p), "rb") as f: data = base64.b64encode(f.read()).decode()
-            parts.append({"type": "image_url", "image_url": {"url": "data:image/%s;base64,%s" % ("jpeg" if ext == "jpg" else ext, data)}})
-            print(c(DIM, "  (attached %s)" % p))
-        return {"role": "user", "content": parts}
+    def user_message(self, text):   # user_message hooks turn "@file" into attachments (attach.py)
+        msg = {"role": "user", "content": text}
+        for f in self.hooks.get("user_message", []): msg = f(self, msg) or msg
+        return msg
 
     def reply(self):
         """One streamed reply: thinking (dimmed) and text printed as they come, then the speed line."""

@@ -2,13 +2,13 @@
 .ruby-harness/config.json (once the folder is trusted), then ~/.config/ruby-harness/config.json."""
 import argparse, json, os, sys
 
-from . import __version__, core, issue, providers, rag, ruby, tools
+from . import __version__, attach, core, issue, providers, rag, ruby, tools
 from .core import CONFIG, Harness, ServerError, expand
 from .ui import DIM, PINK, ask_yes, banner, c, prompt
 
 PROJECT = ".ruby-harness"
 DEFAULTS = {"url": "http://localhost:8080", "max_steps": 20}
-BUILTIN = (core, providers, tools, ruby, rag, issue)   # modules like any other; user and project modules load after
+BUILTIN = (core, providers, tools, ruby, rag, attach, issue)   # modules like any other; user and project modules load after
 
 
 def read_json(path):
@@ -53,6 +53,7 @@ def parser():
     ap.add_argument("--provider", help="openai (any OpenAI-compatible server) or anthropic; default: from the URL")
     ap.add_argument("--think", action="store_true", default=None, help="start with thinking on")
     ap.add_argument("--think-format", help="how thinking is switched: chat-template, openai, openrouter or none (default: guessed)")
+    ap.add_argument("--frames", type=int, help="frames sampled from an attached video (default 8)")
     ap.add_argument("--max-steps", type=int, help="tool rounds a question may take (default 20)")
     ap.add_argument("-p", "--prompt", help="ask one question and exit; write_file, edit_file and run_command are refused")
     ap.add_argument("--system", help="a file whose text replaces the system prompt (AGENTS.md is still added)")
@@ -105,7 +106,10 @@ def main(argv=None):
         if args.issue: return issue.run(h) or 0
         if args.prompt:
             h.messages.append(h.user_message(args.prompt))
-            return 0 if h.answer() is not None else 1
+            try: return 0 if h.answer() is not None else 1
+            except ServerError:
+                attach.refused(h, h.messages)
+                raise
         h.new_session()
         banner(h)
         if args.cont:
@@ -129,8 +133,9 @@ def main(argv=None):
                 del h.messages[mark:]
                 print(c(DIM, "\n(stopped; that question is forgotten)"))
             except ServerError as e:
-                del h.messages[mark:]
                 print(c(PINK, "error: %s" % e))
+                attach.refused(h, h.messages[mark:])
+                del h.messages[mark:]
             print()
     except ServerError as e:
         print("ruby-harness: %s" % e, file=sys.stderr)

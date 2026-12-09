@@ -1,6 +1,8 @@
 # Ruby-Harness
 
-A small terminal chat with tools, for any OpenAI-compatible server (Ollama, llama.cpp's `llama-server`, LM Studio,
+Ruby-Harness is the terminal chat of the [Ruby](https://github.com/G0ldd1/ruby-gfx906) gfx906 inference engine: it ships
+in Ruby's Docker image and lives in Ruby's repository, and it works just as well on its own. A small terminal chat with
+tools, for any OpenAI-compatible server (Ollama, llama.cpp's `llama-server`, LM Studio,
 vLLM, OpenAI, OpenRouter) and Anthropic's API. It streams the reply (thinking dimmed), shows the speed after every
 reply, and gives the model tools for the folder it runs in: you watch every call it makes, and nothing that writes
 or runs anything happens before you say `y`.
@@ -12,7 +14,7 @@ cache, MTP drafts and GPU throttling, and `/issue` writes a full bug report), bu
 ## Install
 
 ```sh
-pipx install "git+https://github.com/G0ldd1/ruby-gfx906#subdirectory=examples/ruby_harness"
+pipx install "git+https://github.com/G0ldd1/ruby-gfx906#subdirectory=harness"
 ```
 
 or `pip install .` in this folder, or one file with no install at all:
@@ -56,7 +58,7 @@ Strongest first: the flags; `RUBY_URL` and `API_KEY`; the project's `.ruby-harne
 
 `"$NAME"` reads the key from that environment variable, so the file need not hold it. Other keys: `provider`
 (`openai` or `anthropic`; default: anthropic when the URL is api.anthropic.com), `think`, `max_steps`, `root`,
-`allow_run`, `system`, `embed_model`, `rerank_model`. A module may read its own keys from `h.cfg`.
+`allow_run`, `system`, `frames`, `vision`, `native_video`, `embed_model`, `rerank_model`. A module may read its own keys from `h.cfg`.
 
 **Thinking** is switched in the way the server understands (`think_format`, else guessed from the server):
 
@@ -93,11 +95,28 @@ that would need a `y`.
 | `/note TEXT`, `/issue` | remember a finding; write a bug report file (below) |
 | `/help`, `/quit` | |
 
-## Context, images, sessions
+## Attachments: `@file`
+
+`@path` in a message attaches that file (paths that are not files stay as they are):
+
+| | |
+|---|---|
+| **Pictures** (`.png .jpg .webp .gif .bmp`) | sent as images; with Pillow installed, pictures over 1280 px are downscaled first (else a warning for big ones) |
+| **Text and code** (`.md .csv .json .py`, any UTF-8 file) | inline, in `<file name="...">` |
+| **Documents** | `.html` as its text; `.docx`, `.xlsx`, `.pptx` read with the standard library; `.pdf` through `pdftotext` (poppler-utils) or, failing that, `pypdf` |
+| **Video** (`.mp4 .mov .mkv .webm .avi`) | 8 frames (`--frames N`), evenly spaced, or one a second for a clip shorter than N seconds, each after its time (`<1.5s>`), plus the subtitle track if there is one. Needs `ffmpeg`. A server that lists `"video"` in a model's capabilities gets the file as a `video_url` instead |
+
+Documents may take about half the context; a longer one is cut, and when the server has an embedding model the
+harness points you to `/index` so `retrieve` can search all of it (`/index` reads `.pdf`, `.docx` and the others too).
+
+Pictures (and video frames) go only to a model that can see: Ruby says so on `/v1/diag` (a projector loaded), other
+servers through `capabilities` on `/v1/models`, the config through `"vision": true` or `false`. When nothing says,
+the harness tries; if the server refuses, it says why and leaves pictures out for that model.
+
+## Context, sessions
 
 - `AGENTS.md` (or `CLAUDE.md`) in `~/.config/ruby-harness/`, then in every folder from `/` down to the working one,
   is added to the system prompt. `--system FILE` replaces the built-in prompt.
-- `@picture.png` in a message attaches the picture (for servers and models with vision).
 - Conversations are saved per folder under `~/.local/state/ruby-harness/` (`--no-session`: don't).
 - `RUBY_HARNESS_HOME` and `RUBY_HARNESS_STATE` move the two folders.
 
@@ -131,6 +150,7 @@ def register(h):
 | `h.on("after_tool", f)` | `f(h, name, args, result)`: None, or a new result |
 | `h.on("on_reply", f)` | `f(h, msg, stats)`: None, or a list of extra parts for the speed line |
 | `h.on("connect", f)` | `f(h)`: after the server answered (`h.models`, `h.ruby`, `h.provider.label`) |
+| `h.on("user_message", f)` | `f(h, msg)`: None, or a new message: what you typed, before it joins the conversation (attachments are this hook) |
 | `h.banner_rows.append((label, text))` | a line beside the banner |
 | `h.cfg`, `h.messages`, `h.tools`, `h.model`, `h.resolve(path)`, `h.get("/path")` | the settings, the conversation, the tools, the model, a path under `--root`, a GET to the server |
 
@@ -171,7 +191,7 @@ call are included only if you say yes.
 
 ## Options
 
-`--url`, `--model`, `--api-key`, `--provider`, `--think`, `--think-format`, `--max-steps`, `-p`, `--system`,
+`--url`, `--model`, `--api-key`, `--provider`, `--think`, `--think-format`, `--frames`, `--max-steps`, `-p`, `--system`,
 `-c/--continue`, `--no-session`, `--root`, `--allow-run`, `--trust`, `--issue`, `--version`: `ruby-harness --help`.
 
 The gem banner needs a terminal of 100 columns or more with colour; otherwise (or with `NO_COLOR`) there is a

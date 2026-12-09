@@ -54,7 +54,7 @@ def banner(h):
             12: c(PALE, "tools     ") + c(CYAN, "on") + c(DIM, "  %d (the ones that change things ask first)" % len(h.tools)),
             13: c(PALE, "thinking  ") + ("on" if h.think else "off") + ("" if h.provider.can_think else c(DIM, "  (no switch on this server)")),
             14: c(PALE, "context   ") + (", ".join(os.path.basename(f) for f in h.context_files) or c(DIM, "no AGENTS.md"))}
-    for i, (k, v) in enumerate(h.banner_rows[:2]): rows[15 + i] = c(PALE, "%-10s" % k) + v
+    for i, (k, v) in enumerate(h.banner_rows[:3]): rows[15 + i] = c(PALE, "%-10s" % k) + v
     rows[18] = c(CYAN, "◆ ready") + c(DIM, "   /help  /think  /model  /issue  /quit")
     for i, line in enumerate(art.rstrip("\n").split("\n")):
         print(line + RESET + " " * (56 - len(re.sub(r"\x1b\[[0-9;]*m", "", line)) + 3) + rows.get(i, ""))

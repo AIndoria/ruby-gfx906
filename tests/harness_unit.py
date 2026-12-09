@@ -1,15 +1,18 @@
-# harness_unit.py: Ruby-Harness (examples/ruby_harness) without a GPU or a real server. Unit checks (redaction, tool
+# harness_unit.py: Ruby-Harness (harness) without a GPU or a real server. Unit checks (redaction, tool
 # schemas, templates, --root) and runs against an in-process stub server for each server shape: a plain v1.1.8 Ruby,
 # g9-server with /v1/diag and n_ctx, the ruby serve router with embeddings and reranking, an embed-only server, an
 # Ollama-like server and Anthropic's Messages API; plus modules (tools, commands, the four hooks), prompt files, the
-# config files and the project trust gate. Prints "PASS|FAIL A.harness.<check>".
+# config files, the project trust gate and @file attachments (documents, pictures, video frames, the vision
+# check). Prints "PASS|FAIL A.harness.<check>".
 #
 # What runs: RH_CMD (a command, e.g. "/venv/bin/ruby-harness"), else a ruby-harness.pyz built here from the package.
-import getpass, http.server, json, os, re, shlex, socket, socketserver, subprocess, sys, tempfile, threading
+import getpass, shutil, http.server, json, os, re, shlex, socket, socketserver, subprocess, sys, tempfile, threading
 HERE = os.path.dirname(os.path.abspath(__file__))
-PKG = os.path.join(HERE, "..", "examples", "ruby_harness")
+PKG = os.path.join(HERE, "..", "harness")
 sys.path.insert(0, PKG)
 from ruby_harness import core, issue, tools   # noqa: E402
+sys.path.insert(0, HERE)
+import attach_fixtures as fx   # noqa: E402
 def chk(name, ok, info=""): print("%s A.harness.%s %s" % ("PASS" if ok else "FAIL", name, str(info)[:160].replace("\n", " | ")), flush=True)
 
 work = tempfile.mkdtemp()
@@ -103,6 +106,8 @@ class H(http.server.BaseHTTPRequestHandler):
         LAST["body"] = body
         if self.path == "/v1/messages": return self.anthropic(body)
         msgs, tools = body["messages"], [t["function"]["name"] for t in body.get("tools", [])]
+        if SHAPE.get("novision") and "image_url" in json.dumps(msgs[-1]):
+            return self.reply(400, {"error": {"message": "image input is not supported by this model", "type": "invalid_request_error"}})
         SHAPE["system"] = msgs[0]["content"]
         SHAPE["after_tool"] = msgs[-1]["content"] if msgs[-1]["role"] == "tool" else None
         text, call = answer(msgs, tools, body["model"])
@@ -308,6 +313,86 @@ chk("embed-only", rc == 2 and "no chat model" in o, o)
 SHAPE.clear(); SHAPE.update({"models": [{"id": "Qwen4.gguf"}, {"id": "emb", "meta": {"kind": "embedding", "n_embd": 3}}], "embed": True})
 o, rc = run("-p", "TOOLS?")
 chk("g9-embed.retrieve-on", "retrieve" in o and "model Qwen4.gguf" not in o, o)
+
+# @file attachments: documents inline, pictures, video frames, the vision check (G9 here: n_ctx 32768, /v1/diag)
+att = os.path.join(proj, "att"); os.makedirs(att)
+write(os.path.join(att, "a.py"), "print('hello attach')\n")
+write(os.path.join(att, "page.html"), "<html><head><style>x{color:red}</style></head><body><h1>Title</h1><script>bad()</script><p>Para ONE</p></body></html>")
+fx.docx(os.path.join(att, "w.docx"), ["The DOCX word is", "ORCHID"])
+fx.xlsx(os.path.join(att, "s.xlsx"), "Prices", [["apple", 42], ["pear", 7]])
+fx.pptx(os.path.join(att, "p.pptx"), ["first slide", "second slide"])
+write(os.path.join(att, "big.txt"), "lorem ipsum dolor " * 20000)
+with open(os.path.join(att, "blob.bin"), "wb") as fh: fh.write(b"\x00\x01binary" * 100)
+def last_user():
+    return [m for m in LAST["body"]["messages"] if m["role"] == "user"][-1]["content"]
+def parts(kind): c_ = last_user(); return [p for p in c_ if p.get("type") == kind] if isinstance(c_, list) else []
+SHAPE.clear(); SHAPE.update(G9); SHAPE["diag"] = dict(G9["diag"], throttle={})
+o, rc = run("-p", "read @att/a.py @att/page.html @att/w.docx @att/s.xlsx, and @att/p.pptx.")
+u = last_user()
+chk("attach.documents", isinstance(u, str) and "print('hello attach')" in u and "Para ONE" in u and "Title" in u and "bad()" not in u
+    and "color:red" not in u and "The DOCX word is\nORCHID" in u and "## Prices\napple\t42\npear\t7" in u and "## Slide 2\nsecond slide" in u
+    and u.count("<file name=") == 5, u[-300:] if isinstance(u, str) else u)
+o, rc = run("-p", "summarize @att/big.txt")
+u = last_user()
+chk("attach.too-long", "more than fits" in o and "is cut" in u and len(u) < 32768 * 1.75 + 500, (len(u), o[-200:]))
+o, rc = run("-p", "what is @att/blob.bin")
+chk("attach.binary", "cannot attach att/blob.bin" in o and last_user() == "what is @att/blob.bin", o[-200:])
+o, rc = run("-p", "who is @someone and what is @att/missing.txt")
+chk("attach.not-files", last_user() == "who is @someone and what is @att/missing.txt" and "cannot attach" not in o, o[-200:])
+SHAPE["diag"] = dict(SHAPE["diag"], server={"ctx": 32768, "slots": 1, "mmproj": "mmproj-BF16.gguf"})
+o, rc = run("-p", "look at @pic.png")
+chk("attach.image-vision", len(parts("image_url")) == 1 and parts("image_url")[0]["image_url"]["url"].startswith("data:image/png;base64,")
+    and "[picture pic.png]" in json.dumps(last_user()), o[-200:])
+SHAPE["diag"] = dict(SHAPE["diag"], server={"ctx": 32768, "slots": 1, "mmproj": ""})
+o, rc = run("-p", "look at @pic.png")
+chk("attach.no-vision-ruby", "left out" in o and last_user() == "look at @pic.png", o[-200:])
+SHAPE.clear(); SHAPE.update(PLAIN); SHAPE["novision"] = True
+o, rc = run("--no-session", stdin="look at @pic.png\nand now @pic.png\n/quit\n")
+chk("attach.refused-learns", "may have no vision" in o and "left out" in o.split("may have no vision")[1] and "echo: and now @pic.png" in o, o[-300:])
+SHAPE.clear(); SHAPE.update({"models": [{"id": "llava", "capabilities": ["completion", "vision"]}]})
+o, rc = run("-p", "look at @pic.png")
+chk("attach.vision-capability", len(parts("image_url")) == 1, o[-200:])
+try:
+    from PIL import Image
+    Image.new("RGB", (4000, 3000), (200, 30, 30)).save(os.path.join(att, "huge.png"))
+    o, rc = run("-p", "look at @att/huge.png")
+    url = parts("image_url")[0]["image_url"]["url"] if parts("image_url") else ""
+    chk("attach.pillow-downscale", ("downscaled to 1280x960" in o and url.startswith("data:image/jpeg"))   # the harness's Python has Pillow
+        or ("downscaled" not in o and url.startswith("data:image/png")), o[-200:])                       # or not: sent as it is
+except ImportError: print("SKIP A.harness.attach.pillow-downscale (no Pillow here)")
+if fx.video(os.path.join(att, "long.mkv"), ("red", "blue"), 10, subtitles="HELLO SUBTITLE"):
+    fx.video(os.path.join(att, "short.mp4"), ("green",), 3)
+    o, rc = run("-p", "watch @att/long.mkv")
+    stamps = [float(p["text"][1:-2]) for p in parts("text") if re.fullmatch(r"<[\d.]+s>", p["text"])]
+    seq = [p["type"] for p in last_user()]
+    chk("attach.video-frames", len(parts("image_url")) == 8 and len(stamps) == 8 and stamps == sorted(stamps) and stamps[0] > 0
+        and seq[2:6] == ["text", "image_url", "text", "image_url"] and "HELLO SUBTITLE" in json.dumps(last_user()), (stamps, o[-150:]))
+    o, rc = run("--frames", "2", "-p", "watch @att/short.mp4")
+    stamps = [p["text"] for p in parts("text") if re.fullmatch(r"<[\d.]+s>", p["text"])]
+    chk("attach.video-evenly-n", stamps == ["<0.8s>", "<2.2s>"], stamps)   # 3 s, 2 frames: the middles of the two halves
+    o, rc = run("-p", "watch @att/short.mp4")
+    chk("attach.video-1fps-under-n", len(parts("image_url")) == 3, len(parts("image_url")))
+    SHAPE["models"] = [{"id": "omni", "capabilities": ["vision", "video"]}]
+    o, rc = run("-p", "watch @att/short.mp4")
+    chk("attach.video-native", len(parts("video_url")) == 1 and parts("video_url")[0]["video_url"]["url"].startswith("data:video/mp4;base64,")
+        and not parts("image_url"), o[-200:])
+else: print("SKIP A.harness.attach.video-* (no ffmpeg here)")
+fx.pdf(os.path.join(att, "doc.pdf"), "The PDF word is TULIP")
+if shutil.which("pdftotext"):
+    SHAPE.clear(); SHAPE.update(PLAIN)
+    o, rc = run("-p", "read @att/doc.pdf")
+    chk("attach.pdf", "The PDF word is TULIP" in last_user(), o[-200:])
+else: print("SKIP A.harness.attach.pdf (no pdftotext here)")
+empty = os.path.join(work, "empty-bin"); os.makedirs(empty, exist_ok=True)
+SHAPE.clear(); SHAPE.update(PLAIN)
+fx.video(os.path.join(att, "v.mp4"), ("red",), 1) or open(os.path.join(att, "v.mp4"), "wb").close()
+o, rc = run("-p", "read @att/doc.pdf and @att/v.mp4", env=dict(ENV, PATH=empty))
+try: import pypdf; has_pypdf = True   # noqa: F401
+except ImportError: has_pypdf = False
+chk("attach.no-tools", ("TULIP" in json.dumps(last_user()) if has_pypdf else "needs pdftotext" in o) and "needs ffmpeg" in o and rc == 0, o[-300:])
+SHAPE.clear(); SHAPE.update(ROUTER)
+o, rc = run("-p", "summarize @att/big.txt")
+chk("attach.too-long-rag-hint", "/index att lets retrieve search all of it" in o or "more than fits" not in o, o[-200:])
 
 # other servers: an Ollama-like one (no thinking switch, "reasoning" deltas), think_format by hand, Anthropic
 SHAPE.clear(); SHAPE.update({"models": [{"id": "qwen3:8b", "object": "model", "owned_by": "library"}], "reason": True, "reasoning_key": "reasoning"})
