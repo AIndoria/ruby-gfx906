@@ -259,7 +259,7 @@ __global__ void __launch_bounds__(256) k_q4_hcup(const uint8_t * __restrict__ Wu
     }
 }
 
-// ---------------------------------------------------------------- hc mixer in one launch (q4-200, G9_HC_F=1, one column)
+// ---------------------------------------------------------------- hc mixer in one launch (one column; G9_HC_F=0: two)
 // k_q4_hcdown<m> then k_q4_hcup<4 m> in one grid of n_rg 4 m blocks (all resident: one 256-thread block a CU at most
 // needs 60 CUs): block b runs hcdown's block (b % n_rg, b / n_rg), then a grid barrier (64-bit arrival counters, one a
 // grid size, never reset: each launch waits for the next multiple of its grid; one shared counter hung: after a 48-block
