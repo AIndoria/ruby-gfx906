@@ -7,5 +7,6 @@
 !tools
 !tune
 !docker/entrypoint.sh
-!examples/chat.py
-!examples/ruby-gem.ans
+!examples/ruby_harness
+examples/ruby_harness/dist
+**/__pycache__
