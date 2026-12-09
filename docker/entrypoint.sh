@@ -12,13 +12,14 @@
 #   MMPROJ   vision projector GGUF in /models (or a full path): accept images
 #   ARGS     anything else, passed through to g9-server
 # Any arguments given to `docker run ... ruby <args>` replace all of the above: `docker run ... ruby g9-gen ...`.
-# `chat` (also `docker exec -it <container> chat`): a terminal chat with tools against the server in this container.
+# `ruby-harness`, or `chat` (also `docker exec -it <container> ruby-harness`): Ruby-Harness, a terminal chat with
+# tools, against the server in this container.
 set -e
 
-[ "$(basename "$0")" = chat ] && set -- chat "$@"
-if [ "${1:-}" = chat ]; then
+case "$(basename "$0")" in ruby-harness|chat) set -- ruby-harness "$@" ;; esac
+if [ "${1:-}" = ruby-harness ] || [ "${1:-}" = chat ]; then
     shift
-    exec python3 "${RUBY_CHAT:-/usr/local/share/ruby/chat.py}" --url "http://127.0.0.1:${PORT:-8080}" "$@"
+    exec python3 "${RUBY_HARNESS:-/usr/local/share/ruby/ruby-harness.pyz}" --url "http://127.0.0.1:${PORT:-8080}" "$@"
 fi
 if [ $# -gt 0 ]; then exec "$@"; fi
 

@@ -814,7 +814,10 @@ static std::string rand_id(const char * pre) {
     return b;
 }
 
+#include "server_diag.inc"   // GET /v1/diag: bug-report facts, the log tail, throttle visibility
+
 int main(int argc, char ** argv) {
+    g9diag::log_init();   // stderr unchanged; its last 200 lines kept for /v1/diag
     if (argc < 2) {
         fprintf(stderr, "usage: g9-server MODEL.gguf [--host H] [--port P] [--ctx N] [--mtp D|auto] [--mtp-file F|none] [--alias NAME] [--no-think]\n"
                         "                 [--kv q8_0] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]\n"
@@ -901,6 +904,9 @@ int main(int argc, char ** argv) {
     std::unique_ptr<Vision> vis;   // --mmproj: image input; encoding is serialised (one mtmd context)
     std::mutex vis_mu;
     if (!mmproj.empty()) vis = std::make_unique<Vision>(mmproj, tx);
+    g9diag::Diag diag({argv[1], alias, arch == Arch::INKLING ? "inkling" : "qwen35", kv_q8 ? "q8_0" : "f16", mmproj, n_ctx, eng.n_slots(), mtp_d,
+                       eng.kv_host(), think_default});
+    diag.start([] { return g_met.inflight.load() > 0; });
 
     httplib::Server svr;
     if (!api_key.empty())   // every route but /health needs "Authorization: Bearer KEY" (compared in constant time)
@@ -919,6 +925,7 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "g9-server: warning: listening on %s with no --api-key; anyone who can reach this port can use it\n", host.c_str());
     svr.Get("/", [](const httplib::Request &, httplib::Response & res) { res.set_content("{\"status\":\"ok\"}", "application/json"); });
     svr.Get("/health", [](const httplib::Request &, httplib::Response & res) { res.set_content("{\"status\":\"ok\"}", "application/json"); });
+    diag.routes(svr);
     svr.Get("/metrics", [&](const httplib::Request &, httplib::Response & res) {
         std::string s;
         auto put = [&s](const char * name, const char * type, const char * help, double v) {
@@ -953,7 +960,7 @@ int main(int argc, char ** argv) {
         res.set_content(s, "text/plain; version=0.0.4");
     });
     svr.Get("/v1/models", [&](const httplib::Request &, httplib::Response & res) {
-        json j = {{"object", "list"}, {"data", json::array({json{{"id", alias}, {"object", "model"}, {"created", (int64_t) time(nullptr)}, {"owned_by", "ruby"}}})}};
+        json j = {{"object", "list"}, {"data", json::array({json{{"id", alias}, {"object", "model"}, {"created", (int64_t) time(nullptr)}, {"owned_by", "ruby"}, {"n_ctx", n_ctx}}})}};
         if (vis) j["data"][0]["meta"] = video_meta(*vis, video_def);   // --mmproj only: what media it reads
         res.set_content(j.dump(), "application/json");
     });
