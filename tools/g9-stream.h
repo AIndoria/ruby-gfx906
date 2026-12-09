@@ -20,7 +20,8 @@
 
 // A streamed reply says nothing while the prompt is read (minutes for a long chat) or waits behind another request, and
 // clients give up on a silent connection. After `every` without a write, an SSE comment line is sent (clients ignore it).
-// All writes of the stream go through write(), so the two threads never interleave.
+// All writes of the stream go through write(), so the two threads never interleave. `ping` is what is written (an API
+// with its own keep-alive event, as Anthropic's, passes that).
 struct KeepAlive {
     std::function<bool(const char *, size_t)> out;
     std::mutex mu;
@@ -28,15 +29,17 @@ struct KeepAlive {
     std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
     bool done = false, ok = true;
     std::thread th;
+    std::string ping;
 
-    KeepAlive(std::function<bool(const char *, size_t)> w, std::chrono::milliseconds every) : out(std::move(w)) {
+    KeepAlive(std::function<bool(const char *, size_t)> w, std::chrono::milliseconds every, std::string ping_text = ":\n\n")
+        : out(std::move(w)), ping(std::move(ping_text)) {
         if (every.count() <= 0) return;
         th = std::thread([this, every] {
             std::unique_lock<std::mutex> lk(mu);
             while (!done && ok) {
                 if (cv.wait_until(lk, last + every, [this] { return done; })) break;
                 if (std::chrono::steady_clock::now() < last + every) continue;   // something was written meanwhile
-                ok = out(":\n\n", 3);
+                ok = out(ping.data(), ping.size());
                 last = std::chrono::steady_clock::now();
             }
         });

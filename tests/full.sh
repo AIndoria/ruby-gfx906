@@ -11,11 +11,13 @@ GATE=$T/gate.conf; [ -f "$T/gate.local" ] && GATE=$T/gate.local
 KLDD=${G9_KLD:-$HOME/LLMs/gfx906-engine/kld}
 NODE=${G9_TEST_NODE:-$(command -v node || echo $HOME/.local/opt/node/bin/node)}
 export G9_TEST_OPENAI=${G9_TEST_OPENAI:-$HOME/.local/opt/node/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/openai/index.mjs}
+export G9_TEST_ANTHROPIC=${G9_TEST_ANTHROPIC:-$HOME/.local/opt/node/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@anthropic-ai/sdk/index.mjs}
 [ -x build/bin/g9-kld ] || bash scripts/build.sh g9-kld > "$OUT/G-build.log" 2>&1 || res G.build FAIL "g9-kld did not build (G-build.log)"
 gate() { awk -v n="$1" -v c="$2" '$1 == n { print $c }' "$GATE"; }
 if [ -z "$PREV" ]; then res full.prev FAIL "layers D-I compare with the last release: pass --prev IMAGE"; finish; fi
 docker image inspect "$PREV" > /dev/null 2>&1 || { res full.prev FAIL "no image $PREV"; finish; }
 [ -x "$NODE" ] && [ -f "$G9_TEST_OPENAI" ] || res D.sdk.setup FAIL "node ($NODE) or the OpenAI SDK (G9_TEST_OPENAI=$G9_TEST_OPENAI) missing"
+[ -f "$G9_TEST_ANTHROPIC" ] || res D.sdk.setup-anthropic FAIL "the Anthropic SDK (G9_TEST_ANTHROPIC=$G9_TEST_ANTHROPIC) missing"
 gen() {   # gen WHICH(cur|prev) MODELPATH ARGS...: g9-gen from the image, the model's folder at /models
   local im=$IMG; [ "$1" = prev ] && im=$PREV; local m=$2; shift 2
   timeout 1800 docker run --rm --label ruby.test=1 --device=/dev/kfd --device=/dev/dri --group-add video --group-add "$(getent group render | cut -d: -f3)" \
@@ -51,6 +53,7 @@ while read -r name dir file env; do
     timeout 1800 python3 -I "$T/agent.py" $PORT "$OUT" "D-$name-agent-$w" > "$OUT/D-$name-agent-$w.txt" 2>&1
     timeout 2700 python3 -I "$T/chatdemo.py" $PORT "$OUT" "D-$name-chat-$w" > "$OUT/D-$name-chat-$w.txt" 2>&1
     [ -x "$NODE" ] && timeout 1800 "$NODE" "$T/sdk.mjs" $PORT > "$OUT/D-$name-sdk-$w.txt" 2>&1
+    [ -x "$NODE" ] && timeout 1800 "$NODE" "$T/sdk-anthropic.mjs" $PORT >> "$OUT/D-$name-sdk-$w.txt" 2>&1
     srv_stop "$name-D-$w"; gpu_clean "after $name D $w" || break 2
   done
   IMG=$SRV_IMG_SAVE

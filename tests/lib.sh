@@ -1,6 +1,6 @@
 # tests/lib.sh: helpers for tests/release.sh (sourced)
 PORT=${G9_TEST_PORT:-18190}
-UNIT="g9-stream-test g9-inkstream-test g9-inktools-test g9-grammar-test g9-q4tools-test g9-q4fuzz g9-q4bool-test"
+UNIT="g9-api-test g9-stream-test g9-inkstream-test g9-inktools-test g9-grammar-test g9-q4tools-test g9-q4fuzz g9-q4bool-test"
 FAILS=0
 
 res() {   # res NAME PASS|FAIL DETAIL: a FAIL that tests/waivers.txt lists (unexpired) becomes WAIVED

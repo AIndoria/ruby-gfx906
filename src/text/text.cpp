@@ -232,7 +232,11 @@ Sampler::Sampler(const SamplerParams & p, int n_vocab) : n_vocab_(n_vocab) {
 Sampler::~Sampler() { if (chain_) llama_sampler_free(chain_); if (gmr_) llama_sampler_free(gmr_); }
 
 bool Sampler::set_tool_grammar(const Text & tx, const common_chat_params & p) {
-    if (!p.grammar_lazy || p.grammar.empty()) return false;
+    if (p.grammar.empty()) return false;
+    if (!p.grammar_lazy) {   // response_format: the whole answer (after any thinking) follows the grammar
+        gmr_ = llama_sampler_init_grammar(llama_model_get_vocab(tx.model()), p.grammar.c_str(), "root");
+        if (!gmr_) { fprintf(stderr, "g9: the response_format grammar did not parse: sampling without it\n"); return false; }
+    }
     std::vector<std::string> pats;
     std::vector<llama_token> toks;
     for (const auto & t : p.grammar_triggers) {
@@ -246,20 +250,25 @@ bool Sampler::set_tool_grammar(const Text & tx, const common_chat_params & p) {
     }
     std::vector<const char *> pc;
     for (auto & s : pats) pc.push_back(s.c_str());
-    gmr_ = llama_sampler_init_grammar_lazy_patterns(llama_model_get_vocab(tx.model()), p.grammar.c_str(), "root",
-                                                    pc.data(), pc.size(), toks.data(), toks.size());
-    if (!gmr_) { fprintf(stderr, "g9: the tool-call grammar did not parse: sampling without it\n"); return false; }
+    if (p.grammar_lazy) {
+        gmr_ = llama_sampler_init_grammar_lazy_patterns(llama_model_get_vocab(tx.model()), p.grammar.c_str(), "root",
+                                                        pc.data(), pc.size(), toks.data(), toks.size());
+        if (!gmr_) { fprintf(stderr, "g9: the tool-call grammar did not parse: sampling without it\n"); return false; }
+    }
     auto one = [&](const char * s) { const auto v = tx.tokenize(s, false, true); return v.size() == 1 ? v[0] : -1; };
     think_start_ = one("<think>");
     think_end_ = one("</think>");
     const size_t a = p.generation_prompt.rfind("<think>"), b = p.generation_prompt.rfind("</think>");
     in_think_ = a != std::string::npos && (b == std::string::npos || b < a);   // the template opened the thinking
+    // a grammar that is not lazy, after a prompt that neither opened nor closed the thinking: the model may open it
+    think_first_ = !p.grammar_lazy && a == std::string::npos && b == std::string::npos && think_start_ >= 0;
     tx_ = &tx;
     return true;
 }
 
 bool Sampler::allowed(int32_t tok) const {
     if (!constrained()) return true;
+    if (think_first_ && tok == think_start_) return true;
     llama_token_data d{tok, 0.f, 0.f};
     llama_token_data_array a{&d, 1, -1, false};
     llama_sampler_apply(gmr_, &a);
@@ -317,8 +326,9 @@ void Sampler::accept(int32_t tok) {
         tail_ += tx_->piece(tok, true);
         if (tail_.size() > 64) tail_.erase(0, tail_.size() - 64);
         if (tok == think_end_) in_think_ = false;
-        else if (tok == think_start_) in_think_ = true;
+        else if (tok == think_start_) { in_think_ = true; think_first_ = false; }
         else if (!in_think_ && allowed(tok)) {
+            think_first_ = false;
             try { llama_sampler_accept(gmr_, tok); }
             catch (const std::exception & e) { fprintf(stderr, "g9: tool-call grammar dropped: %s\n", e.what()); llama_sampler_free(gmr_); gmr_ = nullptr; }
         }
