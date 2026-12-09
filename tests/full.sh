@@ -101,9 +101,11 @@ while read -r name dir file env; do
   if [ ! -s "$OUT/G-$name-text-cur.txt" ]; then res G.$name.greedy FAIL "no text (G-$name-text-cur.err)"
   elif cmp -s "$OUT/G-$name-text-cur.txt" "$OUT/G-$name-text-prev.txt"; then res G.$name.greedy PASS "128 greedy tokens equal to the previous release"
   else res G.$name.greedy FAIL "greedy text differs from the previous release (G-$name-text-*.txt)"; fi
+  if [ $name = inkling ]; then res G.$name.check-n PASS "n/a: Inkling decodes one token a step (g9-gen: plain decode and --check-pf only)"; else
   gen cur "$M" -p "$P" --check-n > "$OUT/G-$name-checkn.txt" 2>&1
   r=$(grep -oE 'check-n:.*' "$OUT/G-$name-checkn.txt" | head -1)
   [[ "$r" == *PASS* ]] && res G.$name.check-n PASS "$r" || res G.$name.check-n FAIL "${r:-no result} (G-$name-checkn.txt)"
+  fi
   if [[ $name == qwen* ]]; then   # MTP 3 (Qwen3.8: adaptive depth) must give the plain greedy text
     gen cur "$M" -p "$P" --temp 0 -n 128 --mtp 3 > "$OUT/G-$name-mtp3.txt" 2> "$OUT/G-$name-mtp3.err"
     if [ ! -s "$OUT/G-$name-mtp3.txt" ]; then res G.$name.mtp3-greedy FAIL "no text (G-$name-mtp3.err)"
@@ -127,6 +129,7 @@ while read -r name dir file env; do
   layer H "speed (cool GPU): $name"
   for run in pp:"--pp 512" d0:"-p \"$P\" --temp 0 -n 256 --mtp 0" d1:"-p \"$P\" --temp 0 -n 256 --mtp 1" d3:"-p \"$P\" --temp 0 -n 256 --mtp 3"; do
     t=${run%%:*}; a=${run#*:}
+    [ $name = inkling ] && [ $t != d0 ] && continue   # Inkling: plain decode only in g9-gen (no --pp, no MTP)
     [ $t = d3 ] && [ $name != qwen38 ] && continue   # MTP 3 is the Qwen3.8 default (adaptive depth)
     pv=$(paper $name $t); hws="cur prev cur prev"; [ -n "$pv" ] && { hws="cur cur"; echo "(paper) decode 0 tokens 0 s ($pv tok/s)" > "$OUT/H-$name-$t-prev.txt"; }
     for w in $hws; do cool; eval gen $w "\"$M\"" $a >> "$OUT/H-$name-$t-$w.txt" 2>&1; done
@@ -150,6 +153,7 @@ done < <(models_conf)
 IMG=$SRV_IMG_SAVE
 
 layer I "long context and load (Qwen4)"
+if [ -n "$ONLY" ] && [[ ",$ONLY," != *",qwen4,"* ]]; then res I.skipped PASS "qwen4 not in --models $ONLY (layer I runs in the qwen4 job)"; else
 read -r _ dir file env < <(models_conf | awk '$1 == "qwen4"')
 M=$(models_dir)/$dir/$file
 if [ ! -f "$M" ]; then res I.model FAIL "no qwen4 model in models.conf"
@@ -184,6 +188,7 @@ else
   srv_stop qwen4-I-ckpt; gpu_clean "after I ckpt" || finish
 fi
 
+fi
 # S: tests/split.sh. G9_GATE_NO_S=1 leaves it to its own two-GPU job (release.sh with G9_GATE_ONLY_S=1).
 if [ -n "${G9_GATE_NO_S:-}" ]; then echo "-- S. layer split: runs in its own two-GPU job (G9_GATE_ONLY_S)" | tee -a "$OUT/SUMMARY.txt"
 else . "$T/split.sh"; fi

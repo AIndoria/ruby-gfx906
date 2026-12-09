@@ -93,7 +93,7 @@ loaded, and embed-only.
 | 7 | **A tools folder**: `*.py` in `~/.config/ruby-chat/tools/` (and the project's `.ruby-chat/tools/` after a trust y/N); schemas from docstrings and type hints; `safe = True` = read-only | pi-style "drop a file in" while chat.py stays one file. | ~30, S | — |
 | 8 | **Slash commands as files**: `prompts/*.md` → `/name args`, with pi's `$1`, `$@`, `${1:-x}` and `description:` | Reusable prompts; the same files work in pi. | ~20, S | — |
 | 9 | **Sessions**: JSONL per folder; `--continue`, `/resume`, `/retry`, `/undo` (linear, not a tree) | Come back to a long context. | ~40, M | — |
-| 10 | **Images**: `@photo.png` → `image_url` | Qwen4 and Inkling have vision on Ruby. | ~15, S | a 4xx from a server without a projector is shown as is |
+| 10 | **Images**: `@photo.png` → `image_url` | Qwen4 and Qwen3.8-27B have vision on Ruby (Inkling is text only). | ~15, S | a 4xx from a server without a projector is shown as is |
 | 11 | **`--root DIR`** for the file tools; `run_command` off unless `--allow-run` | Stops honest mistakes; the container is the real boundary. | ~10, S | — |
 | — | Themes, compaction, MCP, packages, a TUI, sub-agents | pi's territory. | — | skip |
 
