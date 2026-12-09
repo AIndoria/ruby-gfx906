@@ -25,12 +25,42 @@
 using namespace g9;
 using clk = std::chrono::steady_clock;
 
+// --check-pf: decode() logits of every prompt position vs the batched prefill's (Qwen: prefill(all_logits); Inkling:
+// forward(all) chunks): mean / max KLD(decode || prefill) and the same-top-1 share. Different arithmetic (fp16 GEMM vs
+// q8_1 matvecs), so not bit for bit: a broken prefill kernel shows as a KLD far above the calibrated level.
+static int check_pf(const std::vector<std::vector<float>> & la, const std::vector<float> & all, int V) {
+    double s = 0, mx = 0; int same = 0;
+    const int P = (int) la.size();
+    for (int j = 0; j < P; ++j) {
+        const float * a = la[j].data(), * b = all.data() + (size_t) j * V;
+        double ma = -1e30, mb = -1e30; int ia = 0, ib = 0;
+        for (int v = 0; v < V; ++v) { if (a[v] > ma) { ma = a[v]; ia = v; } if (b[v] > mb) { mb = b[v]; ib = v; } }
+        double za = 0, zb = 0;
+        for (int v = 0; v < V; ++v) { za += std::exp(a[v] - ma); zb += std::exp(b[v] - mb); }
+        const double la_ = std::log(za), lb_ = std::log(zb);
+        double k = 0;
+        for (int v = 0; v < V; ++v) {
+            const double pa = a[v] - ma - la_, pb = b[v] - mb - lb_;
+            k += std::exp(pa) * (pa - pb);
+        }
+        if (!std::isfinite(k)) k = 1e30;
+        s += k; mx = std::max(mx, k); same += ia == ib;
+    }
+    const double mean = P ? s / P : 1e30, top = P ? 100.0 * same / P : 0;
+    // a sanity check, not a quality gate: decode (mv, f32 activations) and batched prefill (MMQ, q8_1 activations) differ by
+    // quantisation noise (Qwen4 UD-Q4_K_XL unsliced: mean 0.031, same top 89.8 %; a 20-layer Qwen3.8 slice: 0.10, 67.7 %).
+    // A wrong layout or a broken kernel gives garbage, far past these bounds. Quality is the KLD gate in tests/.
+    const bool ok = P > 0 && mean <= 0.25 && top >= 50.0;
+    printf("check-pf: %d positions, mean KLD %.6f, max %.6f, same top %.1f %% -> %s\n", P, mean, mx, top, ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     if (argc < 2) { fprintf(stderr, "usage: g9-gen MODEL.gguf [-p PROMPT] [--chat] [--no-think] [-n N] [--temp T] ...\n"); return 1; }
     std::string prompt = "The capital of France is";
     bool chat = false, think = true, show = false;
     int n_gen = 128, n_ctx = 4096, mtp_d = -1;   // -1: not given (the head file's depth, else off); -2: --mtp auto
-    bool check_n = false;
+    bool check_n = false, check_pf_ = false;
     float mtp_gap = -1;
     int draft_vocab = -1;
     std::string mtp_file, image, mmproj;
@@ -55,6 +85,7 @@ int main(int argc, char ** argv) {
         else if (a == "--mtp-gap") mtp_gap = std::stof(next());       // adaptive depth (as G9_MTP_GAP)
         else if (a == "--draft-vocab") draft_vocab = std::stoi(next());   // the draft lm_head scores ids 0 .. N - 1 (as G9_MTP_VOCAB)
         else if (a == "--check-n") check_n = true;
+        else if (a == "--check-pf") check_pf_ = true;   // decode vs batched prefill logits (KLD), every prompt position
         else if (a == "--depth") depth = std::stoi(next());
         else if (a == "--pp") pp = std::stoi(next());   // bench: prefill of pp random tokens (warm-up + 2 timed runs), then exit
         else if (a == "--kv") kv_q8 = next() == "q8_0";            // KV cache type: f16 (default) or q8_0   // bench: start at KV depth N (zero rows), tg at depth
@@ -91,14 +122,28 @@ int main(int argc, char ** argv) {
     if (mc.arch == Arch::INKLING) {   // Inkling 2 Mini: plain decode only (prompt token by token)
         if (mtp_d < 0) mtp_d = 0;
         if (mtp_d || check_n || batch || depth || pp || !image.empty()) {
-            fprintf(stderr, "g9-gen: Inkling runs plain decode only (no --mtp, --check-n, --batch, --depth, --pp, --image)\n");
+            fprintf(stderr, "g9-gen: Inkling runs plain decode and --check-pf only (no --mtp, --check-n, --batch, --depth, --pp, --image)\n");
             return 1;
         }
         if ((int) toks.size() + n_gen > n_ctx) { fprintf(stderr, "prompt + n exceeds ctx %d\n", n_ctx); return 1; }
         InkOptions io; io.n_ctx = n_ctx; io.kv_q8 = kv_q8;   // the prompt in chunks of G9_INK_UB (1024) tokens; 1: token by token
         if (getenv("G9_INK_UB")) io.n_ubatch = atoi(getenv("G9_INK_UB"));
+        if (check_pf_) io.all_logits = true;
         try {
         Inkling m(f, mc.ink, io);
+        if (check_pf_) {
+            const int V = m.n_vocab();
+            std::vector<std::vector<float>> la;
+            std::vector<float> row(V), all((size_t) toks.size() * V);
+            for (int32_t t : toks) { m.decode(t); m.logits_to_host(row.data()); la.push_back(row); }
+            m.reset();
+            for (size_t j0 = 0; j0 < toks.size(); j0 += m.n_ubatch()) {
+                const int n = (int) std::min(toks.size() - j0, (size_t) m.n_ubatch());
+                m.forward(toks.data() + j0, n, true);
+                for (int t = 0; t < n; ++t) m.logits_to_host(all.data() + (j0 + t) * V, t);
+            }
+            return check_pf(la, all, V);
+        }
         print_vram_use("g9-gen");
         Sampler smp(sp, m.n_vocab());
         std::vector<float> lg(m.n_vocab());
@@ -142,7 +187,14 @@ int main(int argc, char ** argv) {
     } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
     try {
         vram_limit_from_env();
-        fit_qwen_ctx(f, mc.qwen, mtp_d > 0, kv_q8, 0, mtp_file, n_ctx, true, batch > 0 ? batch : 1, argv[1]);
+        const char * sl = getenv("G9_LAYERS");
+        if (sl && *sl) {   // the slice is checked here too, so a bad combination exits cleanly before any GPU work
+            if (mc.qwen.qwen4) throw std::runtime_error("G9_LAYERS: Qwen3.8 only (Qwen4 loads whole)");
+            for (const char * v : {"G9_SPLIT", "G9_TSPLIT"})
+                if (const char * x = getenv(v); x && *x) throw std::runtime_error(std::string("G9_LAYERS and ") + v + " exclude each other");
+        }
+        if (!sl || !*sl)   // a slice is smaller than the whole model fit_qwen sizes
+            fit_qwen_ctx(f, mc.qwen, mtp_d > 0, kv_q8, 0, mtp_file, n_ctx, true, batch > 0 ? batch : 1, argv[1]);
     } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
     QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_q8;
     if (batch > 0) o.n_slots = batch;
@@ -251,6 +303,14 @@ int main(int argc, char ** argv) {
     if (depth > 0) m.bench_depth(depth);
 
     const int V = m.n_vocab(), E = mc.qwen.n_embd, NM = Qwen35::NMAX;
+    if (check_pf_) {
+        std::vector<std::vector<float>> la;
+        std::vector<float> row(V), all((size_t) toks.size() * V);
+        for (int32_t t : toks) { m.decode(t); m.logits_to_host(row.data()); la.push_back(row); }
+        m.reset();
+        m.prefill(toks.data(), (int) toks.size(), false, all.data());
+        return check_pf(la, all, V);
+    }
     if (check_n) {   // decode() logits of every prompt position vs forward_n chunks of 4 with alternating partial commits
         std::vector<std::vector<float>> la;
         std::vector<float> row(V);

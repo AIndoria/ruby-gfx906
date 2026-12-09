@@ -27,6 +27,8 @@ struct QwenOptions {
 };
 
 class Gemm;
+
+bool qwen35_is_mat(const TensorInfo & t, bool qwen4);   // the tensors Qwen35 uploads as matrices (Weights::load is_mat)
 struct TsGroup;
 struct TsComm;
 

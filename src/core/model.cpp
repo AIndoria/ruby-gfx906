@@ -8,6 +8,14 @@ namespace g9 {
 
 static size_t align256(size_t n) { return (n + 255) & ~(size_t) 255; }
 
+V4Layout weight_layout(const TensorInfo & t) {
+    V4Layout L = pick_layout(t.type, t.ne[0], t.ne[1], t.ne[2] * t.ne[3]);
+    // GDN alpha / beta: raw bf16 / fp32 rows for the fused k_gdn_head (qwen35.hip; gdn_ab_raw in repack.h)
+    const ggml_type raw = gdn_ab_raw(t.type, t.name, t.ne[1], t.ne[2] * t.ne[3]);
+    if (raw != GGML_TYPE_COUNT) L = row_layout(raw, t.ne[0], t.ne[1], 1);
+    return L;
+}
+
 void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo &)> & is_mat,
                    const std::function<bool(const TensorInfo &)> & skip, bool verbose,
                    const std::function<TensorSlice(const TensorInfo &)> & slice, int part) {
@@ -30,10 +38,10 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
         {
         const TensorInfo & t = it.sh;
         if (it.mat) {
-            it.L = pick_layout(t.type, t.ne[0], t.ne[1], t.ne[2] * t.ne[3]);
-            // GDN alpha / beta: raw bf16 / fp32 rows for the fused k_gdn_head (qwen35.hip; gdn_ab_raw in repack.h)
+            it.L = weight_layout(t);
+            // fp32 rows of a GDN alpha / beta of another type (Q4_K, ...): dequantised by ggml at load (gdn_ab_raw)
             const ggml_type raw = gdn_ab_raw(t.type, t.name, t.ne[1], t.ne[2] * t.ne[3]);
-            if (raw != GGML_TYPE_COUNT) { it.L = row_layout(raw, t.ne[0], t.ne[1], 1); it.deq = raw != t.type; }
+            it.deq = raw != GGML_TYPE_COUNT && raw != t.type;
             it.bytes = it.L.bytes;
         } else {
             it.bytes = (size_t) t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3] * 4;

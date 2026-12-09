@@ -58,6 +58,7 @@ bool mv_mmq_items(const DevMat & W, const int * items, int n, const void * y, in
 // default per type and shape comes from g9-mvtest side-by-side numbers (the faster one).
 V4Layout pick_layout(ggml_type t, int64_t K, int64_t N, int64_t n_mat);
 bool row_possible(ggml_type t, int64_t K, int64_t n_mat);   // the fork kernel takes this matrix
+int row_kernel_type(const V4Layout & L);   // a ROW matrix's kernel type (R4: ruby pseudo types), else L.type
 
 // out[n] = (up . x)[n] * silu((gate . x)[n]), one token, the fork's fused kernel. false (nothing run) unless both are ROW
 // and of one type and shape. G9_NO_GLU=1 turns it off.

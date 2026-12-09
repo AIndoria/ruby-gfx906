@@ -415,6 +415,8 @@ static ggml_type r4_ptype(const V4Layout & L) {   // the kernel type of a ROW ma
     switch (L.r4) { case 1: return G9_R4X; case 2: return G9_R4S; case 3: return G9_R42; case 4: case 5: return G9_R42H; default: return L.type; }
 }
 
+int row_kernel_type(const V4Layout & L) { return (int) (L.row ? r4_ptype(L) : L.type); }
+
 template <int NC>
 static void dispatch_row(const DevMat & W, int64_t m, const void * y, int64_t ys, float * out, int64_t os, hipStream_t s) {
     const V4Layout & L = W.L;

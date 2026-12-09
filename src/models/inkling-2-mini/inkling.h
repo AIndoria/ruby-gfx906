@@ -15,6 +15,8 @@
 
 namespace g9 {
 
+bool inkling_is_mat(const TensorInfo & t);   // the tensors Inkling uploads as matrices (Weights::load is_mat)
+
 struct InkOptions {
     int n_ctx = 4096;
     int n_ubatch = 1024;   // the most tokens forward() takes at once (G9_INK_UB in the tools)

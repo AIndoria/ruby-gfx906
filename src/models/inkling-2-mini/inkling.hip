@@ -1369,23 +1369,23 @@ inline unsigned nb(int64_t n) { return (unsigned) ((n + 255) / 256); }
 
 } // namespace
 
+bool inkling_is_mat(const TensorInfo & t) {
+    const std::string & n = t.name;
+    if (n == "output.weight") return true;
+    for (const char * s : {".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".attn_output.weight", ".attn_gate.weight",
+                           // attn_rel / attn_sink_proj / attn_{k,v}_conv_proj (BF16, 24-384 rows): fp32 arrays,
+                           // the block-per-row kernel (the v4 kernel had too few row groups for them)
+                           "_exps.weight"})
+        if (n.find(s) != std::string::npos) return true;
+    return false;
+}
+
 Inkling::Inkling(const GGUFFile & f, const InklingConfig & c, const InkOptions & o) : f_(f), c_(c), o_(o) {
     if (c.head_dim != 128) throw std::runtime_error("inkling: head_dim 128 only");
     if (c.l_cache != 4) throw std::runtime_error("inkling: short conv of 4 taps only");
     T_ = std::max(1, std::min(o.n_ubatch, o.n_ctx));
     G9_CK(hipStreamCreateWithFlags(&st_, hipStreamNonBlocking));
-    auto has = [](const std::string & n, const char * s) { return n.find(s) != std::string::npos; };
-    w_.load(f,
-        [&](const TensorInfo & t) {
-            const std::string & n = t.name;
-            if (n == "output.weight") return true;
-            for (const char * s : {".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".attn_output.weight", ".attn_gate.weight",
-                                   // attn_rel / attn_sink_proj / attn_{k,v}_conv_proj (BF16, 24-384 rows): fp32 arrays,
-                                   // the block-per-row kernel (the v4 kernel had too few row groups for them)
-                                   "_exps.weight"})
-                if (has(n, s)) return true;
-            return false;
-        },
+    w_.load(f, inkling_is_mat,
         [&](const TensorInfo & t) { return t.name == "token_embd.weight"; });
     emb_ = &f.at("token_embd.weight");
     // the visits: blocks before the core once, the core loop_count times, the rest once

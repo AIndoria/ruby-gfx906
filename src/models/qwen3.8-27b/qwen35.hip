@@ -20,6 +20,9 @@
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <set>
+#include <string>
+#include <vector>
 
 namespace g9 {
 
@@ -2020,7 +2023,86 @@ __global__ void k_moe_out(const float * __restrict__ dn, int K, int n, const flo
 
 // ---------------------------------------------------------------- host
 
-static std::string L(int il, const char * n) { return "blk." + std::to_string(il) + "." + n; }
+// The tensors uploaded as matrices. qwen4exp: ple_conv1d (F16 taps), the [n_embd, hc] norm gammas and the router (raw
+// fp32 rows for k_router_f32) are arrays too.
+bool qwen35_is_mat(const TensorInfo & t, bool qwen4) {
+    if (qwen4 && t.name.find("ffn_gate_inp.weight") != std::string::npos) return false;
+    return t.n_dims >= 2 && t.name.find("ssm_conv1d") == std::string::npos && t.name.find("ple_conv1d") == std::string::npos &&
+           t.name.find("norm") == std::string::npos;
+}
+
+// G9_LAYERS (test; scripts/kcheck.sh): the model runs a slice of its trunk, renumbered. s_lmap[i] is the GGUF block of
+// trunk block i, and blocks past the slice (the MTP block) map to s_lorig + (i - slice size). Empty: every block as is.
+// One sliced model a process (the constructor sets the map). Qwen3.8 on one card only: not with Qwen4, G9_SPLIT or
+// G9_TSPLIT.
+static std::vector<int> s_lmap;
+static int s_lorig = 0;
+static std::string L(int il, const char * n) {
+    const int b = s_lmap.empty() ? il : il < (int) s_lmap.size() ? s_lmap[il] : il - (int) s_lmap.size() + s_lorig;
+    return "blk." + std::to_string(b) + "." + n;
+}
+// A GGUF block's index in the slice (-1: not loaded); without G9_LAYERS the block itself.
+static int slice_index(int b) {
+    if (s_lmap.empty()) return b;
+    if (b >= s_lorig) return b - s_lorig + (int) s_lmap.size();
+    const auto it = std::find(s_lmap.begin(), s_lmap.end(), b);
+    return it == s_lmap.end() ? -1 : (int) (it - s_lmap.begin());
+}
+
+// G9_LAYERS=auto: the fewest trunk layers that together hold every (tensor, type, shape) kind of the file (greedy
+// cover), so every weight kind the model has runs through every path; or a list "0,5,9". Unset or empty: the whole model.
+static QwenConfig qwen_slice(const GGUFFile & f, const QwenConfig & c) {
+    s_lmap.clear(); s_lorig = 0;
+    const char * e = getenv("G9_LAYERS");
+    if (!e || !*e) return c;
+    if (c.qwen4) throw std::runtime_error("G9_LAYERS: Qwen3.8 only (Qwen4 loads whole)");
+    for (const char * v : {"G9_SPLIT", "G9_TSPLIT"})
+        if (const char * x = getenv(v); x && *x) throw std::runtime_error(std::string("G9_LAYERS and ") + v + " exclude each other");
+    std::vector<int> pick;
+    if (!strcmp(e, "auto")) {
+        std::vector<std::set<std::string>> kinds(c.n_layer);
+        for (auto & t : f.tensors()) {
+            if (t.name.rfind("blk.", 0) != 0 || t.n_dims < 2) continue;
+            const size_t d = t.name.find('.', 4);
+            const int b = std::stoi(t.name.substr(4, d - 4));
+            if (b >= c.n_layer) continue;
+            kinds[b].insert(t.name.substr(d + 1) + " " + ggml_type_name(t.type) + " " + std::to_string(t.ne[0]) + "x" +
+                            std::to_string(t.ne[1]) + "x" + std::to_string(t.ne[2]));
+        }
+        std::set<std::string> got;
+        for (;;) {
+            int best = -1; size_t bn = 0;
+            for (int b = 0; b < c.n_layer; ++b) {
+                size_t n = 0;
+                for (auto & k : kinds[b]) n += got.count(k) == 0;
+                if (n > bn) { bn = n; best = b; }
+            }
+            if (best < 0) break;
+            pick.push_back(best);
+            got.insert(kinds[best].begin(), kinds[best].end());
+        }
+    } else {
+        for (const char * p = e; *p;) {
+            pick.push_back(atoi(p));
+            while (*p && *p != ',') ++p;
+            if (*p) ++p;
+        }
+    }
+    std::sort(pick.begin(), pick.end());
+    pick.erase(std::unique(pick.begin(), pick.end()), pick.end());
+    if (pick.empty() || pick.front() < 0 || pick.back() >= c.n_layer) throw std::runtime_error(std::string("qwen35: bad G9_LAYERS ") + e);
+    QwenConfig s = c;
+    s.n_layer = (int) pick.size();
+    s.n_layer_all = s.n_layer + (c.n_layer_all - c.n_layer);
+    s.is_recr.clear();
+    for (int b : pick) s.is_recr.push_back(c.is_recr[b]);
+    for (int i = c.n_layer; i < c.n_layer_all; ++i) s.is_recr.push_back(c.is_recr[i]);
+    s_lmap = pick; s_lorig = c.n_layer;
+    fprintf(stderr, "G9_LAYERS: %d of %d trunk layers (", s.n_layer, c.n_layer);
+    for (size_t i = 0; i < pick.size(); ++i) fprintf(stderr, "%s%d%s", i ? " " : "", pick[i], c.is_recr[pick[i]] ? "" : "a");
+    fprintf(stderr, "; a = attention)\n");
+    return s;
+}
 
 namespace {
 struct DevScope {   // run allocations on card d (-1: the current card), then switch back
@@ -2084,7 +2166,7 @@ void Qwen35::set_n_past(int n) {
 
 Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) : Qwen35(f, c, o, nullptr) {}
 
-Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o, const TsRankArg * peer_of) : f_(f), c_(c0), o_(o) {
+Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o, const TsRankArg * peer_of) : f_(f), c_(qwen_slice(f, c0)), o_(o) {
     const char * tse = getenv("G9_TSPLIT");
     if (peer_of) {
         comm_ = peer_of->comm; ts_rank_ = peer_of->rank; ts_dev_ = peer_of->dev;
@@ -2151,12 +2233,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
             else fprintf(stderr, "g9: no tune table loaded (built-in kernel choices)\n");
         }
     }
-    auto is_mat = [&](const TensorInfo & t) {   // qwen4exp: ple_conv1d (F16 taps), the [n_embd, hc] norm gammas and the router (raw
-                                                // fp32 rows for k_router_f32) are arrays too
-        if (c.qwen4 && t.name.find("ffn_gate_inp.weight") != std::string::npos) return false;
-        return t.n_dims >= 2 && t.name.find("ssm_conv1d") == std::string::npos && t.name.find("ple_conv1d") == std::string::npos &&
-               t.name.find("norm") == std::string::npos;
-    };
+    auto is_mat = [&](const TensorInfo & t) { return qwen35_is_mat(t, c.qwen4); };
     auto far_layer = [&](const TensorInfo & t) { return split_ && t.name.rfind("blk.", 0) == 0 && std::stoi(t.name.substr(4)) < split_; };
     std::function<TensorSlice(const TensorInfo &)> cut;
     if (comm_) cut = [&](const TensorInfo & t) { return ts_slice(c0, t); };
@@ -2165,7 +2242,10 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
             if (ts_rank_ == 1 && (t.name == "output.weight" || t.name == "token_embd.weight")) return true;   // the head: rank 0
             if (t.name == "token_embd.weight") return !tied;
             if (t.name == "per_layer_token_embd.weight") return true;   // qwen4exp n-gram table: host mmap (a split model's file 2)
-            if ((!o.load_mtp || ext_head) && t.name.rfind("blk.", 0) == 0 && std::stoi(t.name.substr(4)) >= n_trunk) return true;
+            if (t.name.rfind("blk.", 0) == 0) {   // G9_LAYERS: a block outside the slice is not loaded
+                const int b = slice_index(std::stoi(t.name.substr(4)));
+                if (b < 0 || ((!o.load_mtp || ext_head) && b >= n_trunk)) return true;   // ext_head: --mtp-file replaces the built-in head
+            }
             return far_layer(t);
         }, true, cut, ts_rank_);
     if (split_) { DevScope d(dev_far_); wf_.load(f, is_mat, [&](const TensorInfo & t) { return !far_layer(t); }); }
@@ -2223,7 +2303,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     if (drafter) {   // only blk.<n_layer> (the nextn block); embedding and LM head come from the trunk
         mf_ = std::make_unique<GGUFFile>();
         mf_->open(o.mtp_path);
-        const std::string pre = "blk." + std::to_string(c.n_layer) + ".";
+        const std::string pre = L(c.n_layer, "");
         if (!mf_->find(pre + "nextn.eh_proj.weight")) throw std::runtime_error("qwen35: " + o.mtp_path + " has no " + pre + "nextn block");
         mw_.load(*mf_, is_mat,   // the trunk rule (qwen4: the router and the hc norm gammas are arrays)
                  [&](const TensorInfo & t) { return t.name.rfind(pre, 0) != 0; });
@@ -3353,7 +3433,7 @@ const float * Qwen35::mtp(const float * h, const int32_t * toks, int n, int pos0
     if (n < 1 || n > std::max(NMAX, pm_)) throw std::runtime_error("qwen35: mtp 1..NMAX (prefill: chunk) pairs");
     if (!embd) { for (int i = 0; i < n; ++i) embed_row(f_, *emb_, toks[i], hrow_.data() + (size_t) i * E); embd = hrow_.data(); }
     G9_CK(hipMemcpyAsync(mtpe_.p, embd, (size_t) n * E * 4, hipMemcpyHostToDevice, st_));
-    const std::string nx = "blk." + std::to_string(il) + ".nextn.";
+    const std::string nx = L(il, "nextn.");
     // concat [rms(e) * enorm, rms(h) * hnorm] (llama.cpp graph_mtp order)
     k_rmsnorm<256><<<n, 256, 0, st_>>>(mtpe_.as<float>(), Vv(nx + "enorm.weight"), cat_.as<float>(), E, c.eps, E, 2 * E);
     h = ts_h(h, (size_t) n * E);

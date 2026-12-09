@@ -37,6 +37,9 @@ private:
     std::unordered_map<std::string, const float *> vecs_;
 };
 
+// the layout Weights::load uploads matrix t in: pick_layout, or raw bf16 / fp32 rows for the GDN alpha / beta (gdn_ab_raw)
+V4Layout weight_layout(const TensorInfo & t);
+
 // one embedding row on the host, from the mmapped GGUF (ggml's dequantiser)
 void embed_row(const GGUFFile & f, const TensorInfo & emb, int64_t token, float * out);
 
