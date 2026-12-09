@@ -49,7 +49,9 @@ RUN cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
 # per-model kernel tables, looked up at <exe dir>/../tune
 COPY tune /usr/local/tune
 COPY docker/entrypoint.sh /usr/local/bin/ruby-entrypoint
-RUN chmod +x /usr/local/bin/ruby-entrypoint
+# the terminal chat: docker exec -it <container> chat
+COPY examples/chat.py examples/ruby-gem.ans /usr/local/share/ruby/
+RUN chmod +x /usr/local/bin/ruby-entrypoint && ln -s ruby-entrypoint /usr/local/bin/chat
 
 ENV HOME=/tmp
 EXPOSE 8080

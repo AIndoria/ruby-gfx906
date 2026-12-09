@@ -7,3 +7,5 @@
 !tools
 !tune
 !docker/entrypoint.sh
+!examples/chat.py
+!examples/ruby-gem.ans

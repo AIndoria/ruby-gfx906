@@ -160,8 +160,10 @@ tokens and every other model are unchanged.
 docker pull ghcr.io/g0ldd1/ruby-gfx906:latest
 docker run --rm -it --device=/dev/kfd --device=/dev/dri --group-add video \
   --group-add $(getent group render | cut -d: -f3) --security-opt seccomp=unconfined \
-  -p 127.0.0.1:8080:8080 -v ~/models:/models -e MODEL=Qwen3.8-27B-UD-IQ3_XXS.gguf ghcr.io/g0ldd1/ruby-gfx906:latest
+  -p 127.0.0.1:8080:8080 -v ~/models:/models -e MODEL=Qwen3.8-27B-UD-IQ3_XXS.gguf --name ruby ghcr.io/g0ldd1/ruby-gfx906:latest
 ```
+
+Then, in a second terminal, chat with it, tools included: `docker exec -it ruby chat` ([examples/](examples/README.md)).
 
 For Qwen4-35B-A3B, put both parts of the file in `~/models` and set `MODEL` to the first
 (`Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf`); it needs about 12 GB of free system RAM besides the GPU.

@@ -1,6 +1,7 @@
 # tests/full.sh: layers D-I of tests/release.sh (sourced). Every comparison is with --prev on this machine, this
 # session: the same request, the same model, the two images one after the other.
-#   D. tool calls: tools.py (287 requests: schemas, values, multi-turn loops), agent.py, the OpenAI SDK checks
+#   D. tool calls: tools.py (287 requests: schemas, values, multi-turn loops), agent.py, the OpenAI SDK checks,
+#      chatdemo.py (examples/chat.py -p: a read-only tool, then the answer; write / run refused)
 #   E. vision: four fixed image requests (vision.py), replies equal to the previous release's
 #   G. numerics: greedy text equal to the previous release's, --check-n, short KLD under gate.conf's bound
 #   H. speed (cool GPU): pp512, decode at MTP 0 and 1; -5 % or worse than the previous release is a FAIL
@@ -47,6 +48,7 @@ while read -r name dir file env; do
     if ! srv_start "$name-D-$w" "$(dirname "$M")" "$(basename "$M")" $env; then res D.$name.start-$w FAIL "server did not come up"; srv_stop "$name-D-$w"; continue; fi
     timeout 5400 python3 -I "$T/tools.py" $PORT "$OUT/D-$name-tools-$w.json" > "$OUT/D-$name-tools-$w.txt" 2>&1
     timeout 1800 python3 -I "$T/agent.py" $PORT "$OUT" "D-$name-agent-$w" > "$OUT/D-$name-agent-$w.txt" 2>&1
+    timeout 2700 python3 -I "$T/chatdemo.py" $PORT "$OUT" "D-$name-chat-$w" > "$OUT/D-$name-chat-$w.txt" 2>&1
     [ -x "$NODE" ] && timeout 1800 "$NODE" "$T/sdk.mjs" $PORT > "$OUT/D-$name-sdk-$w.txt" 2>&1
     srv_stop "$name-D-$w"; gpu_clean "after $name D $w" || break 2
   done
@@ -55,7 +57,7 @@ while read -r name dir file env; do
   if [ -z "$fc" ] || [ -z "$fp" ]; then res D.$name.tools FAIL "no result (cur '${fc}', prev '${fp}'; D-$name-tools-*.txt)"
   elif [ "$fc" -le "$fp" ]; then res D.$name.tools PASS "$(grep SUM "$OUT/D-$name-tools-cur.txt" | cut -c1-90) (prev: $fp failed)"
   else res D.$name.tools FAIL "$fc failed, the previous release $fp ($(grep SUM "$OUT/D-$name-tools-cur.txt" | cut -c6-90))"; fi
-  for k in agent sdk; do
+  for k in agent sdk chat; do
     [ -s "$OUT/D-$name-$k-cur.txt" ] || { res D.$name.$k FAIL "no output (D-$name-$k-cur.txt)"; continue; }
     while read -r st c detail; do   # a check failing here and on the previous release is not a regression: PASS, noted
       [ "$st" = FAIL ] && grep -q "^FAIL $c " "$OUT/D-$name-$k-prev.txt" 2>/dev/null && { st=PASS; detail="fails on the previous release too: $detail"; }

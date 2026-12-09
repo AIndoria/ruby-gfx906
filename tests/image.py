@@ -28,5 +28,7 @@ for b in ("g9-server", "g9-gen", "g9-info"):   # with no arguments each prints i
     say("usage" in o.lower(), f"{b}-starts", o.strip().splitlines()[0][:100] if o.strip() else "no output")
 rc, o = sh("ruby-entrypoint 2>&1; echo rc=$?")
 say("set MODEL" in o, "entrypoint-no-model", "explains MODEL" if "set MODEL" in o else o[:100])
+rc, o = sh("chat --help 2>&1; PORT=1 chat -p hi 2>&1")   # the terminal chat: installed, starts, explains a missing server
+say("Chat with a Ruby server" in o and "cannot reach http://127.0.0.1:1" in o, "chat", "starts, explains a missing server" if "cannot reach" in o else o[:100])
 r = subprocess.run(["docker", "image", "inspect", img, "--format", "{{index .Config.Labels \"org.opencontainers.image.source\"}}"], capture_output=True, text=True)
 say("github.com" in r.stdout, "label-source", r.stdout.strip())
