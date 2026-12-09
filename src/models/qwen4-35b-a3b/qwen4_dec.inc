@@ -259,6 +259,143 @@ __global__ void __launch_bounds__(256) k_q4_hcup(const uint8_t * __restrict__ Wu
     }
 }
 
+// ---------------------------------------------------------------- hc mixer in one launch (one column; G9_HC_F=0: two)
+// k_q4_hcdown<m> then k_q4_hcup<4 m> in one grid of n_rg 4 m blocks (all resident: one 256-thread block a CU at most
+// needs 60 CUs): block b runs hcdown's block (b % n_rg, b / n_rg), then a grid barrier (64-bit arrival counters, one a
+// grid size, never reset: each launch waits for the next multiple of its grid; one shared counter hung: after a 48-block
+// launch it was off a multiple of 60, so a 60-block launch waited for arrivals that never came), then blocks b < E / 64 run hcup's block b. hcup's weights
+// are loaded before the hcdown part. Every value is computed with the two kernels' own operations in their order.
+__device__ unsigned long long g9_hcf_arrive[64];   // indexed by gridDim.x (at most 60)
+
+template <int m>
+__global__ void __launch_bounds__(256) k_q4_hcf(const uint8_t * __restrict__ Wd, size_t rg_bytes, const uint8_t * __restrict__ Wu,
+        size_t rgu_bytes, int n_rg, float * __restrict__ R, const float * __restrict__ bo, const float * __restrict__ inj,
+        float * __restrict__ inj_new, const float * __restrict__ w, float * __restrict__ part, int64_t ps, int NL,
+        float * __restrict__ scb, float eps, float * __restrict__ xo, block_q8_1 * __restrict__ qo) {
+    constexpr int ks = 4 * m;
+    constexpr int NSB = Q4_E / 64, NI = (NSB + 4 * m - 1) / (4 * m);
+    const int tid = threadIdx.x, wave = tid / 64, lane = tid % 64;
+    const int bx = blockIdx.x % n_rg, by = blockIdx.x / n_rg;
+    const bool up = blockIdx.x < Q4_E / 64;
+    uint32_t wu[Q4_RK / 64][17];
+    if (up) {
+        const uint8_t * base = Wu + (size_t) (wave * (Q4_E / 64) + blockIdx.x) * rgu_bytes;
+#pragma unroll
+        for (int j = 0; j < Q4_RK / 64; ++j) q8v4_load(base + (size_t) j * 17 * 256, lane, wu[j]);
+    }
+    // ---- k_q4_hcdown<m> block (bx, by), t = 0
+    {
+        __shared__ float sh[4];
+        uint32_t wv[NI][17];
+        const int s = by / m, p = by % m;
+        {
+            const uint8_t * base = Wd + (size_t) bx * rg_bytes;
+#pragma unroll
+            for (int i = 0; i < NI; ++i) {
+                const int js = p * 4 + wave + i * 4 * m;
+                if (js < NSB) q8v4_load(base + (size_t) (s * NSB + js) * 17 * 256, lane, wv[i]);
+            }
+        }
+        __shared__ block_q8_1 yq[Q4_E / 32];
+        __shared__ float red[4][64];
+        const float * xr = R + (int64_t) s * Q4_E, * wr = w + (int64_t) s * Q4_E;
+        const float wi = bo ? 2.0f * (1.0f / (1.0f + expf(-inj[s]))) : 0.0f;
+        const float4 * x4 = (const float4 *) xr + 2 * tid, * w4 = (const float4 *) wr + 2 * tid;
+        const float4 xa = x4[0], xb = x4[1], wa = w4[0], wb = w4[1];
+        float v[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+        const float wv8[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
+        if (bo) {
+            const float4 * b4 = (const float4 *) bo + 2 * tid;
+            const float4 ba = b4[0], bb = b4[1];
+            const float bv[8] = {ba.x, ba.y, ba.z, ba.w, bb.x, bb.y, bb.z, bb.w};
+#pragma unroll
+            for (int k = 0; k < 8; ++k) v[k] += bv[k] * wi;
+        }
+        float ss = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) ss += v[k] * v[k];
+        ss = block_sum<256>(ss, sh);
+        const float sc = rsqrtf(ss / Q4_E + eps);
+        if (bx == 0 && p == 0 && tid == 0) scb[s] = sc;
+        {
+            float y[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) y[k] = sc * v[k] * wv8[k];
+            q8_1_store8(y, yq, tid);
+        }
+        __syncthreads();
+        float acc = 0.0f;
+#pragma unroll
+        for (int i = 0; i < NI; ++i) {
+            const int js = p * 4 + wave + i * 4 * m;
+            if (js < NSB) q8v4_dot(wv[i], (const int *) (yq + 2 * js), acc);
+        }
+        red[wave][lane] = acc;
+        __syncthreads();
+        if (wave == 0) {
+            const float a = ((red[0][lane] + red[1][lane]) + red[2][lane]) + red[3][lane];
+            const int row = bx * 64 + lane;
+            if (row < NL) part[by * ps + row] = a;
+        }
+    }
+    // ---- grid barrier
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        const unsigned long long a = atomicAdd(&g9_hcf_arrive[gridDim.x], 1ull), G = gridDim.x, target = (a / G + 1) * G;
+        while (__hip_atomic_load(&g9_hcf_arrive[gridDim.x], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < target) __builtin_amdgcn_s_sleep(1);
+    }
+    __syncthreads();
+    if (!up) return;
+    __builtin_amdgcn_buffer_wbinvl1();   // the partials and scb were written by other CUs
+    // ---- k_q4_hcup<ks> block blockIdx.x, t = 0
+    {
+        __shared__ block_q8_1 yl[Q4_RK / 32];
+        __shared__ float gs[Q4_HC][64];
+        const int s = wave, c = blockIdx.x * 64 + lane;
+        float * xr = R + (int64_t) s * Q4_E + c;
+        float x = *xr;
+        const float bov = bo ? bo[c] : 0.0f, wc = w[(int64_t) s * Q4_E + c];
+        {
+            const float * b = part;
+            float pv[ks];
+#pragma unroll
+            for (int q = 0; q < ks; ++q) pv[q] = __hip_atomic_load(b + q * ps + tid, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            float a = 0.0f;
+#pragma unroll
+            for (int q = 0; q < ks; ++q) a += pv[q];
+            const float v = a * (1.0f / (float) Q4_HC);
+            q8_1_store_f(v / (1.0f + expf(-v)), yl, tid);
+            if (inj_new && blockIdx.x == 0 && tid < Q4_HC) {
+                float ci = 0.0f;
+#pragma unroll
+                for (int q = 0; q < ks; ++q) ci += __hip_atomic_load(b + q * ps + Q4_RK + tid, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                inj_new[tid] = ci * (1.0f / (float) Q4_HC);
+            }
+        }
+        __syncthreads();
+        float g = 0.0f;
+#pragma unroll
+        for (int j = 0; j < Q4_RK / 64; ++j) q8v4_dot(wu[j], (const int *) (yl + 2 * j), g);
+        if (bo) {
+            const float wi = 2.0f * (1.0f / (1.0f + expf(-inj[s])));
+            x += bov * wi;
+            *xr = x;
+        }
+        const float xn = __hip_atomic_load(scb + s, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) * x * wc;
+        gs[s][lane] = xn * (1.0f / (1.0f + expf(-g)));
+        __syncthreads();
+        if (s == 0) {
+            float a = 0.0f;
+#pragma unroll
+            for (int k = 0; k < Q4_HC; ++k) a += gs[k][lane];
+            a *= 1.0f / (float) Q4_HC;
+            xo[c] = a;
+            q8_1_store_f(a, qo, c);
+        }
+    }
+}
+
 // ---------------------------------------------------------------- hc mixer, C columns side by side (q4-200)
 // k_q4_hcdown with C columns a block, 256 threads each (column group cg = threadIdx.x / 256): group 0 loads the weight
 // superblocks (as k_q4_hcdown's waves) and runs the dots for all C columns from their q8_1 rows in LDS; every group runs
