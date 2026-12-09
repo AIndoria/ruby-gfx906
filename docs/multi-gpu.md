@@ -11,6 +11,7 @@ pass it with `-e` (the container sees every card by default).
 | Two 16 GB cards | **Yes: the recommended mode** (Qwen4 UD-Q4_K_XL needs both) | Works, but not recommended (below) |
 | Best for | Long prompts and several requests at once | Faster single-chat decode on Qwen3.8-27B |
 | Separate MTP head file (`--mtp-file`) | Yes | No (the built-in head works) |
+| Slots (`SLOTS`) | As on one card | At most 4 |
 
 ## Layer split
 

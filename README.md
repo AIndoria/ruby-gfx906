@@ -154,6 +154,7 @@ Ruby runs one model across two cards in two ways:
 | Models | Qwen4-35B-A3B, Qwen3.8-27B | Qwen3.8-27B (not Qwen4 in 2.0) |
 | Replies | Identical to one card | Within the KLD bound, not byte-identical |
 | Faster | Long prompts, several chats at once, models that don't fit one card | A single chat on Qwen3.8-27B |
+| Slots | As on one card | At most 4 |
 | Two 16 GB cards | Yes, the recommended mode | Not recommended |
 
 A single chat does not get faster with the layer split: each token still passes every layer in turn. The tensor

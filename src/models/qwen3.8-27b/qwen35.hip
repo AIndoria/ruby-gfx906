@@ -2223,6 +2223,8 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
             throw std::runtime_error("G9_TSPLIT=a,b (two visible cards; a,a: both halves on one card, for testing)");
         if (const char * sp = getenv("G9_SPLIT"); sp && *sp) throw std::runtime_error("G9_TSPLIT and G9_SPLIT exclude each other");
         if (!o.mtp_path.empty()) throw std::runtime_error("tensor split: a separate drafter file is not supported yet");
+        if (o.n_slots > 4)   // 2.0: tested to 4 slots (8 did not start)
+            throw std::runtime_error("tensor split (G9_TSPLIT): at most 4 slots (SLOTS / --slots); for more, use the layer split G9_SPLIT=1,0");
         if (c0.qwen4)   // 2.0: with 2+ slots the batched path gives replies that differ from solo ones (8 slots: errors); with one
                         // slot it is slower than one card. Fix planned for 2.0.1 (plans/tsplit-2.0.1.md).
             throw std::runtime_error("tensor split (G9_TSPLIT) is not supported on Qwen4 in this version; for two cards, "
