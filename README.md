@@ -14,10 +14,10 @@
 </p>
 
 <p align="center">
-  <img alt="v1.1.8" src="https://img.shields.io/badge/release-v1.1.8-d4143f">
+  <img alt="v2.0" src="https://img.shields.io/badge/release-v2.0-d4143f">
   <img alt="gfx906" src="https://img.shields.io/badge/GPU-MI50%20%2F%20MI60%20%2F%20Radeon%20VII-d4143f">
   <img alt="ROCm 7.14" src="https://img.shields.io/badge/ROCm-7.14-informational">
-  <img alt="tested on MI50 32 GB" src="https://img.shields.io/badge/tested%20on-MI50%2032%20GB-success">
+  <img alt="tested on MI50 32 GB" src="https://img.shields.io/badge/tested%20on-1%20or%202%20MI50%2032%20GB-success">
   <a href="LICENSE"><img alt="MIT licence" src="https://img.shields.io/badge/licence-MIT-blue"></a>
   <a href="https://ko-fi.com/g0ldd1"><img alt="Support on Ko-fi" src="https://img.shields.io/badge/Ko--fi-support%20Ruby-ff5e5b?logo=ko-fi&logoColor=white"></a>
 </p>
@@ -89,7 +89,7 @@ Against llama.cpp-gfx906 (llama.cpp with the gfx906 kernels from
 [mi50-playground](https://github.com/G0ldd1/mi50-playground)); its MTP drafts nothing on this file, so its plain
 decode (30.3 tok/s) is the comparison. An 8K prompt, sustained, prefills at 289 tok/s (1.50×) on UD-IQ3_XXS. MTP speed depends on the text: the number above is a prose prompt; a code
 prompt gives 55.1. ¹ Measured on development builds (2026-11-30 to 12-02) against llama.cpp-gfx906 numbers from an
-earlier session; fresh same-session numbers on v1.1.1 are on the way. Details: [models/qwen3.8-27b](models/qwen3.8-27b); fine-tunes: [docs/fine-tunes.md](docs/fine-tunes.md).
+earlier session. Details: [models/qwen3.8-27b](models/qwen3.8-27b); fine-tunes: [docs/fine-tunes.md](docs/fine-tunes.md).
 
 </details>
 
@@ -102,7 +102,7 @@ earlier session; fresh same-session numbers on v1.1.1 are on the way. Details: [
 | ISTA-DASLab GSQ-RCO IQ3_S | 11.4 GB | 78.1 ¹ | – | – | 0.00532 |
 
 Against upstream llama.cpp (28.1 tok/s decode). ¹ Ruby on a development build (2026-12-02), llama.cpp not measured
-with it yet; a same-session run on v1.1.1 is on the way. ² A 1.5K-token prompt. Inkling has no MTP head. Fine-tunes: [docs/fine-tunes.md](docs/fine-tunes.md).
+with it. ² A 1.5K-token prompt. Inkling has no MTP head. Fine-tunes: [docs/fine-tunes.md](docs/fine-tunes.md).
 Details: [models/inkling-2-mini](models/inkling-2-mini).
 
 </details>
@@ -110,49 +110,79 @@ Details: [models/inkling-2-mini](models/inkling-2-mini).
 Each model folder has the logs and the scripts to reproduce these numbers; every run over time, with its commit
 and notes, is in [bench/](bench/README.md).
 
-## What's in v1.1
+## What's in 2.0
 
-**v1.1.8:** the Docker image now ships the per-model tune tables (`tune/`); every earlier image ran without them.
-Reported, with the fix, by [@wlatic](https://github.com/wlatic) ([#13](https://github.com/G0ldd1/ruby-gfx906/issues/13)).
+- **Two GPUs.** One model across two cards with the layer split (`-e G9_SPLIT=1,0`): replies identical to one card,
+  long prompts and several chats at once get faster, and Qwen4-35B-A3B UD-Q4_K_XL fits on two 16 GB cards. For
+  Qwen3.8-27B, an opt-in tensor split speeds up a single chat. See [Two GPUs](#two-gpus).
+- **Several chats at once on Qwen4.** Up to 8 slots (`SLOTS=8`), each with its own KV cache in host RAM.
+- **Video.** `video_url` in a chat for Qwen4-35B-A3B and Qwen3.8-27B; the vision encoder runs on the GPU when VRAM has
+  room. See [Images and video](#images-and-video).
+- **More APIs.** Ollama (`/api/chat`, `/api/generate`, `/api/tags`, ...), Anthropic Messages (`/v1/messages`),
+  structured output (`response_format`), `logprobs`, a required or named `tool_choice`, `/tokenize`, embeddings and
+  reranking (`/v1/embeddings`, `/v1/rerank`). Every endpoint: [docs/api.md](docs/api.md).
+- **Sampling.** Server defaults (`--temp`, `--top-p`, `--top-k`, `--min-p`), presence, frequency and repeat
+  penalties, and `reasoning_effort` on every model.
+- **Model management.** `ruby pull` picks a quant for your cards and downloads it, `ruby serve` runs several models
+  behind one port. See [Model management](#model-management).
+- **Faster MTP.** A separate MTP head file for Qwen4 ([docs/mtp-head.md](docs/mtp-head.md)) and adaptive draft depth
+  on Qwen3.8-27B.
+- **Ruby-Harness 2.0.** File and picture attachments, one-file install, `/issue` bug reports. See
+  [Ruby-Harness](#ruby-harness).
 
-**v1.1.7:** Inkling replies no longer end in a literal `<|end_message|>` (v1.1.4 to v1.1.6); fix by
-[@AIndoria](https://github.com/AIndoria).
+The 1.x releases are in [CHANGELOG.md](CHANGELOG.md).
 
-**v1.1.6 (tool calls):** with tools in a request, a Qwen tool call can now only be written well formed and with a
-tool that exists (a grammar on the sampler, `G9_TOOL_GRAMMAR`); thinking that merely mentions `<tool_call>` no
-longer breaks the reply, and a call that cannot be read to its end is never handed to the client to run.
+Everything Ruby does:
 
-**v1.1.5:** Qwen4-35B-A3B reads [images](docs/qwen4-vision.md) (`--mmproj`; `G9_VISION_GPU=1` encodes them on
-the GPU), thanks to @kamuiun-source. Long chats no longer time out while the server reads the prompt, Qwen tool calls
-accept Python `True` / `False`, and `GET /` answers like `/health` (for llama-swap); thanks to @andyelka-creator for
-the last two.
-
-**v1.1.4 (fix):** a chat could stop right after the thinking when the model wrote a broken tool call: the reply was
-lost without an error. It now arrives as text and is logged. Qwen tool-call parameters are accepted in any order, and
-the first request after the server starts is no longer slower.
-
-**v1.1.3 (fix):** a streamed reply with tool calls could stop partway with `Invalid diff: now finding less tool
-calls!`, which ended a coding agent's turn. v1.1.3 fixes it.
-
-**v1.1.2 (fix):** with thinking on (the default), the server put Qwen4's whole reply in the reasoning and its tool
-calls never arrived as tool calls, so coding agents such as Qwen Code stopped. v1.1.2 fixes it. It also adds
-`GET /metrics` (Prometheus, llama-server's metric names) and long context through the server: `-e G9_KV_HOST=1`
-keeps Qwen4's KV cache in host RAM, tested to about 800K tokens. Other models are unchanged.
-
-**v1.1.1 (fix):** v1.1 stopped with an error once a Qwen4 conversation passed 2051 tokens. v1.1.1 adds Qwen4's
-sparse attention (QSA block selection, as in llama.cpp), so long prompts and chats work; 6 more Qwen4 quants are
-tested; and `g9-gen --kv-host` keeps the KV cache in host RAM for up to 1M tokens of context. Speed below 2051
-tokens and every other model are unchanged.
-
-- **Models:** Qwen4-35B-A3B (new in v1.1: text, MTP and, since v1.1.5, [images](docs/qwen4-vision.md); 7 UD quants, one request at a time), Qwen3.8-27B (text and
-  images) and Inkling 2 Mini (text; for images use [mi50-playground](https://github.com/G0ldd1/mi50-playground) for
-  now), plus [7 tested fine-tunes](docs/fine-tunes.md) of the two
+- **Models:** Qwen4-35B-A3B (text, images, video, MTP; 7 UD quants), Qwen3.8-27B (text, images, video, MTP) and
+  Inkling 2 Mini (text), plus [7 tested fine-tunes](docs/fine-tunes.md)
+- **GPUs:** one or two gfx906 cards ([docs/multi-gpu.md](docs/multi-gpu.md))
 - **Speculative decoding:** MTP, lossless (the output is what the model would pick anyway)
-- **Server:** OpenAI-compatible, streaming, tool calls, thinking, `/metrics`
+- **Server:** OpenAI, Ollama and Anthropic APIs, streaming, tool calls, thinking, structured output, embeddings,
+  reranking, `/metrics`
 - **Context:** up to 262K, with an f16 or q8_0 KV cache; Qwen4-35B-A3B up to 1M with the KV cache in host RAM
 - **Fit check:** Ruby checks that the model fits before it loads, picks the largest context that does, and says
   what to change when something doesn't
 - **Docker:** a prebuilt image with a ROCm that still supports gfx906, so the host needs only the `amdgpu` driver
+
+## Two GPUs
+
+Ruby runs one model across two cards in two ways:
+
+| | Layer split (`-e G9_SPLIT=1,0`) | Tensor split (`-e G9_TSPLIT=0,1`), opt-in |
+|---|---|---|
+| Models | Qwen4-35B-A3B, Qwen3.8-27B | Qwen3.8-27B (not Qwen4 in 2.0) |
+| Replies | Identical to one card | Within the KLD bound, not byte-identical |
+| Faster | Long prompts, several chats at once, models that don't fit one card | A single chat on Qwen3.8-27B |
+| Two 16 GB cards | Yes, the recommended mode | Not recommended |
+
+A single chat does not get faster with the layer split: each token still passes every layer in turn. The tensor
+split is refused on Qwen4 in 2.0 (with several slots its replies differed from solo ones, and with one it was slower
+than one card); a fix is planned for 2.0.1. Numbers and settings: [docs/multi-gpu.md](docs/multi-gpu.md).
+
+## Images and video
+
+Qwen4-35B-A3B and Qwen3.8-27B read pictures (`image_url`) and video (`video_url`) when started with their vision
+projector (`MMPROJ` / `--mmproj`). Video is sampled by frame rate and a frame budget, with each frame's time kept;
+the vision encoder runs on the GPU when there is VRAM to spare. See [docs/qwen4-vision.md](docs/qwen4-vision.md) and
+[docs/video.md](docs/video.md). Inkling 2 Mini is text only.
+
+## Model management
+
+```bash
+ruby pull qwen4               # picks the quant for your cards (1 or 2, 16 or 32 GB), resumes, checks sha256
+ruby list
+ruby serve                   # every pulled model behind one port; the least recently used is unloaded
+```
+
+Details: [docs/models.md](docs/models.md).
+
+## Ruby-Harness
+
+Ruby-Harness is the terminal chat that ships in the image (`docker exec -it ruby ruby-harness`, or `chat`): it
+streams the reply, shows the speed after each one, attaches files, pictures and video with `@file`, and gives the
+model tools for the folder it runs in; nothing that writes or runs anything happens before you say `y`. It works with
+any OpenAI-compatible server or Anthropic's API too. See [harness/](harness/README.md).
 
 ## Quickstart
 
@@ -187,21 +217,18 @@ ninja -C build g9-server
 build/bin/g9-server Qwen3.8-27B-UD-IQ3_XXS.gguf --mtp 1
 ```
 
-**Hardware:** developed and tested on an Instinct MI50 32 GB. A 16 GB card runs Qwen3.8-27B at IQ3_XXS with about
-38K of context (`--kv q8_0`; checked with a simulated 16 GB limit). Other gfx906 cards should work but are untested.
+**Hardware:** developed and tested on one and two Instinct MI50 32 GB. A 16 GB card runs Qwen3.8-27B at IQ3_XXS with
+about 38K of context (`--kv q8_0`); two 16 GB cards run Qwen4-35B-A3B UD-Q4_K_XL with the layer split (both checked
+with a simulated 16 GB limit). Other gfx906 cards should work but are untested.
 
 ## What's next
 
-**Multi-GPU support is coming soon.** A second card is on its way for development and testing, so Ruby can split a
-model across several gfx906 cards: bigger models and quants, and more context. Follow it in
-[Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions).
+**New models:** Qwen3.8-Flash-Next (on two 32 GB cards), the Qwen3.5-9B family, and the Bonsai models (Bonsai 8B at
+1 bit, Ternary Bonsai 9B and 27B). Follow them in [Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions).
 
-**Several requests at once for Inkling and Qwen4 is coming too.** Qwen3.8 already decodes up to 4 requests
-together (`SLOTS`); Inkling serves one at a time for now and queues the rest, and Qwen4 needs `SLOTS` unset or 1.
-
-More Qwen4-35B-A3B quants come next, then the Qwen3.5-9B family. Also planned: cheaper MTP (one weight read for several
-tokens), n-gram drafting and faster Qwen prefill. Qwen4 can already encode images on the GPU (`G9_VISION_GPU=1`); the
-other models still encode them on the CPU.
+**2.0.1:** the tensor split for Qwen4; going back to an earlier chat without reading its prompt again (today
+`SLOTS=4` keeps four chats warm, see the [FAQ](docs/faq.md)); MTP with several slots on Qwen4. Also planned: several
+requests at once for Inkling, n-gram drafting and faster Qwen prefill.
 
 ## How it works
 

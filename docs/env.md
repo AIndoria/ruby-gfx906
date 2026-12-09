@@ -128,6 +128,18 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | `G9_VISION_FA72` | unset | With the encoder on the GPU: gfx906 Flash Attention kernel for the encoder's head size 72 on large images (4096+ patches). | A few % off image encoding. | opt-in |
 | `G9_NO_TOPK` | unset | Sampler: no GPU top-k shortcut (the full vocabulary goes to the host). | Sampler correctness checks. | debug |
 
+## Two GPUs
+
+See [multi-gpu.md](multi-gpu.md). With Docker, pass them with `-e`.
+
+| Variable | Default | What it does | When to use it | Status |
+|---|---|---|---|---|
+| `G9_SPLIT` | unset | Layer split: `far,home` or `far,home:K`. Card `far` holds layers 0 to K-1, card `home` the rest and the output head; without `K` Ruby picks it from the free memory of both cards. Replies are identical to one card. Qwen3.8 and Qwen4. | Two cards: a model or context that does not fit one, long prompts, several chats at once. Two 16 GB cards. | opt-in |
+| `G9_TSPLIT` | unset | Tensor split: `a,b`, half of every layer on each card, the halves added after each layer. Qwen3.8-27B only (refused on Qwen4 in 2.0: replies under several slots differed from solo ones, and one slot was slower than one card). No separate MTP head file. Excludes `G9_SPLIT`. | Faster single-chat decode on Qwen3.8-27B with two cards. | opt-in |
+| `G9_SPLIT_PIPE` | `1` | Layer split with 2 or more active requests: two groups in flight, so both cards work at once. `0`: off. | A/B only. | default |
+| `G9_PIPE_STEPS` | `16` | Decode steps one pipelined call runs before it returns. | Tuning. | debug |
+| `G9_MOE_DEV` | on with the layer split, off on one card | Qwen4 MoE prefill: build the expert rows on the device, no readback a layer. `0` / `1` forces it. | A/B only. | default |
+
 ## Script variables (scripts/run.sh)
 
 | Variable | Default | What it does |

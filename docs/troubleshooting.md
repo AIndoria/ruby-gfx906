@@ -93,6 +93,18 @@ Ruby has no CPU or system RAM offload: the weights, the KV cache and the work bu
 - The desktop uses VRAM too. On a card that also drives a display, expect less context than the table says.
 - On a 16 GB card, set `KV=q8_0` (Docker) or `--kv q8_0` (native).
 
+## Two GPUs
+
+- **"tensor split (G9_TSPLIT) is not supported on Qwen4"**: use the layer split, `-e G9_SPLIT=1,0`. It is the
+  mode for Qwen4 and for two 16 GB cards ([multi-gpu.md](multi-gpu.md)).
+- **"G9_TSPLIT and G9_SPLIT exclude each other"**: set one of them.
+- **Only one card is used**: the container sees every card by default; check that `HIP_VISIBLE_DEVICES` or
+  `ROCR_VISIBLE_DEVICES` is not set to one card, and that `rocm-smi` on the host lists both.
+- **A card with a small (16 GB) BAR**: fine; Ruby copies between the cards through host memory, not peer to peer.
+- **Planning for 16 GB cards on 32 GB ones**: `-e G9_VRAM_LIMIT_GB=16` caps every card at 16 GB.
+- **A single chat is not faster with the layer split**: expected. Each token still passes every layer in turn; the
+  split speeds up long prompts and several chats at once.
+
 ## Unsupported model, architecture or quant type
 
 **`config: unsupported architecture X`** or **`g9-server: unsupported architecture`**

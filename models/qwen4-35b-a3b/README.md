@@ -7,8 +7,8 @@ Text, MTP speculative decoding (the MTP head is in the file; for Qwen's newer 20
 UD-Q5_K_XL: see [Quants](#quants). Context goes past 2051 tokens with QSA block selection, as in llama.cpp, and up
 to 1M tokens with the KV cache in host RAM: see [Context and memory](#context-and-memory).
 
-Several requests at once (`SLOTS` above 1) isn't supported for this model yet: the server stops at load with
-`n_slots > 1 not drafted` if you set it. It's coming soon; until then leave `SLOTS` unset or at 1.
+Several requests at once: up to 8 (`SLOTS=8`), each slot with its own KV cache in host RAM. With more than one
+slot, MTP is off (one request at a time keeps it). One card or two: see [docs/multi-gpu.md](../../docs/multi-gpu.md).
 
 The server warms itself up at load (a second or two), so the first request is as fast as the rest.
 `G9_WARMUP=0` skips it.
