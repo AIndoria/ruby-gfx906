@@ -363,19 +363,28 @@ except ImportError: print("SKIP A.harness.attach.pillow-downscale (no Pillow her
 if fx.video(os.path.join(att, "long.mkv"), ("red", "blue"), 10, subtitles="HELLO SUBTITLE"):
     fx.video(os.path.join(att, "short.mp4"), ("green",), 3)
     o, rc = run("-p", "watch @att/long.mkv")
-    stamps = [float(p["text"][1:-2]) for p in parts("text") if re.fullmatch(r"<[\d.]+s>", p["text"])]
+    stamps = [float(p["text"][1:-9]) for p in parts("text") if re.fullmatch(r"<[\d.]+ seconds>", p["text"])]
     seq = [p["type"] for p in last_user()]
     chk("attach.video-frames", len(parts("image_url")) == 8 and len(stamps) == 8 and stamps == sorted(stamps) and stamps[0] > 0
         and seq[2:6] == ["text", "image_url", "text", "image_url"] and "HELLO SUBTITLE" in json.dumps(last_user()), (stamps, o[-150:]))
     o, rc = run("--frames", "2", "-p", "watch @att/short.mp4")
-    stamps = [p["text"] for p in parts("text") if re.fullmatch(r"<[\d.]+s>", p["text"])]
-    chk("attach.video-evenly-n", stamps == ["<0.8s>", "<2.2s>"], stamps)   # 3 s, 2 frames: the middles of the two halves
+    stamps = [p["text"] for p in parts("text") if re.fullmatch(r"<[\d.]+ seconds>", p["text"])]
+    chk("attach.video-evenly-n", stamps == ["<0.8 seconds>", "<2.2 seconds>"], stamps)   # 3 s, 2 frames: the middles of the two halves
     o, rc = run("-p", "watch @att/short.mp4")
     chk("attach.video-1fps-under-n", len(parts("image_url")) == 3, len(parts("image_url")))
     SHAPE["models"] = [{"id": "omni", "capabilities": ["vision", "video"]}]
     o, rc = run("-p", "watch @att/short.mp4")
     chk("attach.video-native", len(parts("video_url")) == 1 and parts("video_url")[0]["video_url"]["url"].startswith("data:video/mp4;base64,")
-        and not parts("image_url"), o[-200:])
+        and not parts("image_url") and "max_frames" not in parts("video_url")[0]["video_url"], o[-200:])
+    SHAPE["models"] = [{"id": "Qwen4.gguf", "owned_by": "ruby", "meta": {"vision": True, "video": True, "video_fps": 2.0, "video_max_frames": 64}}]
+    o, rc = run("--frames", "16", "-p", "watch @att/short.mp4")
+    chk("attach.video-native-ruby-meta", len(parts("video_url")) == 1 and parts("video_url")[0]["video_url"].get("max_frames") == 16, o[-200:])
+    SHAPE["models"] = [{"id": "Qwen4.gguf", "owned_by": "ruby", "meta": {"vision": True, "video": False}}]
+    o, rc = run("-p", "watch @att/short.mp4")
+    chk("attach.video-ruby-frames-fallback", not parts("video_url") and len(parts("image_url")) == 3, o[-200:])
+    SHAPE["models"] = [{"id": "Qwen4.gguf", "owned_by": "ruby", "meta": {"vision": False}}]
+    o, rc = run("-p", "look at @pic.png")
+    chk("attach.ruby-meta-no-vision", "left out" in o and not parts("image_url"), o[-200:])
 else: print("SKIP A.harness.attach.video-* (no ffmpeg here)")
 fx.pdf(os.path.join(att, "doc.pdf"), "The PDF word is TULIP")
 if shutil.which("pdftotext"):

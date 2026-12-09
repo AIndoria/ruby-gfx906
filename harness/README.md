@@ -104,7 +104,7 @@ that would need a `y`.
 | **Pictures** (`.png .jpg .webp .gif .bmp`) | sent as images; with Pillow installed, pictures over 1280 px are downscaled first (else a warning for big ones) |
 | **Text and code** (`.md .csv .json .py`, any UTF-8 file) | inline, in `<file name="...">` |
 | **Documents** | `.html` as its text; `.docx`, `.xlsx`, `.pptx` read with the standard library; `.pdf` through `pdftotext` (poppler-utils) or, failing that, `pypdf` |
-| **Video** (`.mp4 .mov .mkv .webm .avi`) | 8 frames (`--frames N`), evenly spaced, or one a second for a clip shorter than N seconds, each after its time (`<1.5s>`), plus the subtitle track if there is one. Needs `ffmpeg`. A server that lists `"video"` in a model's capabilities gets the file as a `video_url` instead |
+| **Video** (`.mp4 .mov .mkv .webm .avi`) | 8 frames (`--frames N`), evenly spaced, or one a second for a clip shorter than N seconds, each after its time (`<1.5 seconds>`), plus the subtitle track if there is one. Needs `ffmpeg`. A server that says it takes video (Ruby: `meta.video` on `/v1/models`; others: `"video"` in a model's capabilities) gets the file as a `video_url` instead, with `--frames` as `max_frames` |
 
 Documents may take about half the context; a longer one is cut, and when the server has an embedding model the
 harness points you to `/index` so `retrieve` can search all of it (`/index` reads `.pdf`, `.docx` and the others too).

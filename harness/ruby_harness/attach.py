@@ -5,8 +5,8 @@ ffmpeg are used when they are there.
     @notes.md          text and code inline; .html stripped to text; .docx, .xlsx, .pptx read with zipfile;
                        .pdf through pdftotext, else pypdf
     @clip.mp4          a video as N frames (--frames, default 8; 1 a second for short clips), each after its time
-                       <1.5s>, plus the subtitles when the file has a subtitle track; needs ffmpeg. A server that says
-                       it takes video natively gets a video_url instead.
+                       <1.5 seconds>, plus the subtitles when the file has a subtitle track; needs ffmpeg. A server that says
+                       it takes video natively (Ruby: meta.video on /v1/models) gets a video_url instead, with --frames as max_frames.
 
 Pictures go only to a model that can see: Ruby says so on /v1/diag (a projector loaded), others on /v1/models
 ("capabilities"), the config can say "vision": true/false, and otherwise the first refusal teaches it."""
@@ -134,7 +134,7 @@ def video_parts(path, frames):
         r = subprocess.run([ff, "-v", "error", "-ss", "%.3f" % t, "-i", path, "-frames:v", "1", "-vf", "scale='min(768,iw)':-2",
                             "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "3", "pipe:1"], capture_output=True, timeout=120)
         if r.returncode or not r.stdout: continue
-        parts += [{"type": "text", "text": "<%.1fs>" % t},
+        parts += [{"type": "text", "text": "<%.1f seconds>" % t},   # Qwen3-VL's timestamps, as Ruby's own video path writes them
                   {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(r.stdout).decode()}}]
     if not parts: raise ValueError("ffmpeg could not read a frame from it")
     subs = subprocess.run([ff, "-v", "error", "-i", path, "-map", "0:s:0", "-f", "srt", "pipe:1"], capture_output=True, timeout=120)
@@ -157,6 +157,8 @@ def vision(h):
     if h.cfg.get("vision") is not None: return bool(h.cfg["vision"])
     if h.model in h.vision_seen: return h.vision_seen[h.model]
     if h.provider and h.provider.label == "Anthropic": return True
+    meta = _entry(h).get("meta") or {}
+    if isinstance(meta.get("vision"), bool): return meta["vision"]   # Ruby with --mmproj: meta.vision
     caps = _caps(h)
     if "vision" in caps or "image" in caps: return True
     if getattr(h, "diag_ok", False):
@@ -167,6 +169,8 @@ def vision(h):
 
 def native_video(h):
     if h.cfg.get("native_video") is not None: return bool(h.cfg["native_video"])
+    meta = _entry(h).get("meta") or {}
+    if isinstance(meta.get("video"), bool): return meta["video"]   # Ruby: true with a Qwen3-VL projector and ffmpeg on the server
     if "video" in _caps(h): return True
     return bool(getattr(h, "diag_ok", False) and (h.get("/v1/diag") or {}).get("server", {}).get("video"))
 
@@ -207,8 +211,9 @@ def register(h):
                 elif ext in VIDEOS:
                     if native_video(h):
                         with open(p, "rb") as f: data = base64.b64encode(f.read()).decode()
-                        media += [{"type": "text", "text": "[video %s]" % ref},
-                                  {"type": "video_url", "video_url": {"url": "data:video/%s;base64,%s" % (VIDEOS[ext], data)}}]
+                        part = {"url": "data:video/%s;base64,%s" % (VIDEOS[ext], data)}
+                        if h.cfg.get("frames"): part["max_frames"] = int(h.cfg["frames"])   # else the server's default
+                        media += [{"type": "text", "text": "[video %s]" % ref}, {"type": "video_url", "video_url": part}]
                         print(c(DIM, "  (attached %s as video)" % ref)); continue
                     if vision(h) is False:
                         print(c(PINK, "  (%s left out: %s cannot see pictures, and a video goes as frames)" % (ref, h.model))); continue
