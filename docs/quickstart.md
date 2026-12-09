@@ -52,6 +52,11 @@ curl -L -o ~/models/Qwen3.8-27B-UD-IQ3_XXS.gguf \
 Q4_K_M doesn't fit on a 16 GB card. A smaller file such as UD-IQ2_S (8.4 GB) leaves room for about 100K of
 context there.
 
+For Qwen4-35B-A3B, download both parts of the model into `~/models`, and also the MTP head file with Qwen's
+2026-12-07 MTP update (873 MiB): Ruby finds it next to the model and drafts faster with it. Where to get it, and how
+to check or build it: [mtp-head.md](mtp-head.md). The download location is still to be announced
+(`<HF-REPO-TBD>`).
+
 ## 4. Run it
 
 ```bash
@@ -94,7 +99,7 @@ Set these with `-e NAME=value` on `docker run`:
 |---|---|---|
 | `MODEL` | (required) | GGUF file name in the mounted `/models` folder |
 | `CTX` | 32768, lowered to fit | Context length |
-| `MTP` | 1 | MTP draft depth (0 = off). 1 is fastest for chat, 2 for code. Files without an MTP head turn it off. |
+| `MTP` | auto | MTP draft depth (0 = off). `auto`: the depth an MTP head file next to the model recommends (Qwen4-35B-A3B: 3, see [mtp-head.md](mtp-head.md)), else 1, which is fastest for chat with a built-in head (2 for code). Files without an MTP head turn it off. |
 | `KV` | f16 | `q8_0` halves the KV cache: about twice the context and faster decoding in long chats. Recommended on 16 GB cards and for long chats |
 | `MMPROJ` | none | Vision projector GGUF in `/models` (e.g. `mmproj-Qwen3.8-27B-BF16.gguf`) to accept images |
 | `SLOTS` | 1 | Requests decoded at the same time (`--slots`; Qwen only, up to 4; Inkling support is coming) |

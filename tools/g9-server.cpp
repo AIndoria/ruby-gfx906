@@ -30,6 +30,7 @@
 #include "vision.h"
 #include "g9-stream.h"
 #include "fit.h"
+#include "mtp_head.h"
 #include <hip/hip_runtime.h>
 #include <algorithm>
 #include <cctype>
@@ -158,9 +159,12 @@ struct GenEngine {
 // - a request that has run alone since its prompt uses MTP (greedy, or sampled MTP when temperature > 0). Once it
 //   shares a step with another slot it decodes plainly to the end (its MTP state is no longer current). MTP is lossless,
 //   so greedy output is the same either way.
-// --draft-vocab N (or G9_MTP_VOCAB): the MTP draft lm_head scores only ids 0 .. N - 1 (BPE merge order: the common ones);
-// the verify scores the full vocabulary, so the output is the same, only the acceptance changes. 0: the full vocabulary.
-static int draft_vocab = getenv("G9_MTP_VOCAB") ? atoi(getenv("G9_MTP_VOCAB")) : 0;
+// --draft-vocab N (or G9_MTP_VOCAB, or the head file's ruby.mtp.draft_vocab): the MTP draft lm_head scores only ids
+// 0 .. N - 1 (BPE merge order: the common ones); the verify scores the full vocabulary, so the output is the same, only the
+// acceptance changes. 0: the full vocabulary. --mtp-gap G (or G9_MTP_GAP, or ruby.mtp.gap): adaptive depth for greedy MTP.
+// main() sets both from mtp_settings() (mtp_head.h).
+static int draft_vocab = 0;
+static float mtp_gap = 0;
 
 class Engine : public GenEngine {
 public:
@@ -490,8 +494,8 @@ private:
         std::vector<int32_t> d(NM), in(NM), ys(NM);
         std::vector<float> vs(NM);
         const int np = (int) S.pt.size();
-        // G9_MTP_GAP=g (as g9-gen): adaptive depth, draft k + 1 only while draft k's top-1 logit leads its top-2 by >= g
-        static const float gap = getenv("G9_MTP_GAP") ? (float) atof(getenv("G9_MTP_GAP")) : 0.0f;
+        // gap g (as g9-gen): adaptive depth, draft k + 1 only while draft k's top-1 logit leads its top-2 by >= g
+        const float gap = mtp_gap;
         int32_t tk2[2]; float tv2[2];
         auto draft = [&](const float * lg, int k) {
             if (gap <= 0) { m.topk_rows(lg, 0, 1, 1, &d[k], &vs[0], m.mtp_nlog()); return true; }
@@ -784,13 +788,15 @@ static std::string rand_id(const char * pre) {
 
 int main(int argc, char ** argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: g9-server MODEL.gguf [--host H] [--port P] [--ctx N] [--mtp D] [--mtp-file F] [--alias NAME] [--no-think]\n"
+        fprintf(stderr, "usage: g9-server MODEL.gguf [--host H] [--port P] [--ctx N] [--mtp D|auto] [--mtp-file F|none] [--alias NAME] [--no-think]\n"
                         "                 [--kv q8_0] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]\n"
-                        "                 [--draft-vocab N]\n");
+                        "                 [--draft-vocab N] [--mtp-gap G]\n");
         return 1;
     }
     std::string host = "127.0.0.1", alias, mtp_file, api_key, mmproj;
-    int port = 8080, n_ctx = 32768, mtp_d = 0, n_slots = 1, bmax = 4;
+    int port = 8080, n_ctx = 32768, mtp_d = -1, n_slots = 1, bmax = 4;   // mtp_d -1: not given (the head file's depth, else off); -2: auto
+    int vocab_arg = -1;
+    float gap_arg = -1;
     bool think_default = true, kv_q8 = false, ctx_given = false, bmax_given = false;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -811,9 +817,10 @@ int main(int argc, char ** argv) {
         }
         else if (a == "--port") port = std::stoi(next());
         else if (a == "--ctx") { n_ctx = std::stoi(next()); ctx_given = true; }
-        else if (a == "--mtp") mtp_d = std::stoi(next());
+        else if (a == "--mtp") { const std::string v = next(); mtp_d = v == "auto" ? -2 : std::stoi(v); }
+        else if (a == "--mtp-gap") gap_arg = std::stof(next());
         else if (a == "--mtp-file") mtp_file = next();
-        else if (a == "--draft-vocab") draft_vocab = std::max(0, std::stoi(next()));
+        else if (a == "--draft-vocab") vocab_arg = std::max(0, std::stoi(next()));
         else if (a == "--alias") alias = next();
         else if (a == "--no-think") think_default = false;
         else if (a == "--kv") kv_q8 = next() == "q8_0";
@@ -833,11 +840,19 @@ int main(int argc, char ** argv) {
         if (arch != Arch::QWEN35 && arch != Arch::INKLING) throw std::runtime_error("unsupported architecture");
         if (arch == Arch::INKLING) {
             if (n_slots > 1 || !mmproj.empty()) throw std::runtime_error("Inkling: no --slots > 1 or --mmproj");
-            if (mtp_d > 0) { fprintf(stderr, "g9-server: no MTP head: --mtp off\n"); mtp_d = 0; }
+            if (mtp_d > 0) fprintf(stderr, "g9-server: no MTP head: --mtp off\n");
+            mtp_d = 0;
             n_ctx = fit_ctx(fit_ink(ff, mc.ink, getenv("G9_INK_UB") ? atoi(getenv("G9_INK_UB")) : InkOptions().n_ubatch, 4, kv_q8),
                             n_ctx, ctx_given, 1, argv[1]);
         }
         if (mc.arch == Arch::QWEN35 && mc.qwen.qwen4 && !bmax_given) bmax = n_slots;   // Qwen4 batches all its slots (up to 8)
+        if (mc.arch == Arch::QWEN35) {   // the MTP head (built-in, --mtp-file, or a matching mtp-*.gguf next to the model)
+            const MtpHead hd = resolve_mtp_head(argv[1], ff, mc.qwen, mtp_file);
+            MtpSettings ms{};
+            fprintf(stderr, "g9-server: %s\n",
+                    mtp_settings(hd, mc.qwen.has_mtp || !hd.path.empty(), mtp_d, gap_arg, vocab_arg, false, true, ms).c_str());
+            mtp_d = ms.depth; mtp_gap = ms.gap; draft_vocab = ms.vocab; mtp_file = mtp_d > 0 ? hd.path : "";
+        }
         if (mc.arch == Arch::QWEN35)
             n_ctx = fit_qwen_ctx(ff, mc.qwen, mtp_d > 0, kv_q8, std::max(1, 4 / n_slots), mtp_file, n_ctx, ctx_given, n_slots, argv[1]);
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }

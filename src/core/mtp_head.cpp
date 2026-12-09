@@ -1,0 +1,111 @@
+#include "mtp_head.h"
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <stdexcept>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace g9 {
+
+// "" when the head file fits the model, else why not
+static std::string mismatch(const std::string & path, const GGUFFile & f, const QwenConfig & c, MtpHead * h) {
+    GGUFFile m;
+    try { m.open(path); } catch (const std::exception & e) { return std::string("unreadable (") + e.what() + ")"; }
+    if (m.arch() != f.arch()) return "architecture " + m.arch() + ", the model is " + f.arch();
+    const int64_t ne = m.get_int(".embedding_length", -1);
+    if (ne != c.n_embd) return "n_embd " + std::to_string(ne) + ", the model has " + std::to_string(c.n_embd);
+    const std::string blk = "blk." + std::to_string(c.n_layer) + ".nextn.eh_proj.weight";
+    if (!m.find(blk)) return "no " + blk + " (not an MTP head for this model)";
+    if (h) {
+        h->depth = (int) m.get_int("ruby.mtp.depth", 0);
+        h->gap = (float) m.get_f("ruby.mtp.gap", 0.0);
+        h->vocab = (int) m.get_int("ruby.mtp.draft_vocab", 0);
+    }
+    return "";
+}
+
+MtpHead resolve_mtp_head(const std::string & model_path, const GGUFFile & f, const QwenConfig & c, const std::string & arg) {
+    MtpHead h;
+    if (arg == "none") { h.note = "--mtp-file none: no separate head"; return h; }
+    if (!arg.empty()) {
+        const std::string why = mismatch(arg, f, c, &h);
+        if (!why.empty()) throw std::runtime_error("--mtp-file " + arg + ": " + why + "; not loaded");
+        h.path = arg;
+        return h;
+    }
+    std::error_code ec;
+    fs::path dir = fs::path(model_path).parent_path();
+    if (dir.empty()) dir = ".";
+    const fs::path self = fs::weakly_canonical(model_path, ec);
+    std::vector<std::string> cand;
+    for (const auto & e : fs::directory_iterator(dir, ec)) {
+        const std::string n = e.path().filename().string();
+        if (n.size() > 9 && n.rfind("mtp-", 0) == 0 && n.compare(n.size() - 5, 5, ".gguf") == 0 && e.is_regular_file(ec) &&
+            fs::weakly_canonical(e.path(), ec) != self)
+            cand.push_back(e.path().string());
+    }
+    if (cand.empty()) return h;
+    std::sort(cand.begin(), cand.end());
+    if (const char * ts = getenv("G9_TSPLIT"); ts && *ts) {
+        h.note = "auto-pickup off under G9_TSPLIT (a separate head is not supported with tensor split): " + cand[0] +
+                 (cand.size() > 1 ? " and others" : "") + " not loaded";
+        return h;
+    }
+    std::vector<std::string> ok;
+    MtpHead pick;
+    for (const auto & p : cand) {
+        MtpHead t;
+        const std::string why = mismatch(p, f, c, &t);
+        if (!why.empty()) { h.note += (h.note.empty() ? "" : "; ") + ("skipped " + p + ": " + why); continue; }
+        ok.push_back(p);
+        pick = t;
+        pick.path = p;
+    }
+    if (ok.size() > 1) {
+        std::string l;
+        for (const auto & p : ok) l += (l.empty() ? "" : ", ") + p;
+        h.note += (h.note.empty() ? "" : "; ") + ("several MTP head files match the model (" + l + "): none loaded, pass --mtp-file");
+        return h;
+    }
+    if (ok.size() == 1) {
+        pick.autop = true;
+        pick.note = h.note;
+        return pick;
+    }
+    return h;
+}
+
+std::string mtp_settings(const MtpHead & h, bool has_head, int depth_arg, float gap_arg, int vocab_arg, bool greedy_only,
+                         bool greedy, MtpSettings & s) {
+    const bool rec = !h.path.empty();   // recommendations come only from a head file in use
+    const char * ds;
+    if (depth_arg >= 0) { s.depth = depth_arg; ds = "--mtp"; }
+    else if (depth_arg == -2) {   // --mtp auto
+        if (rec && h.depth > 0) { s.depth = h.depth; ds = "auto: the head file's"; }
+        else { s.depth = has_head ? 1 : 0; ds = has_head ? "auto" : "auto: no head"; }
+    } else if (rec && h.depth > 0 && (!greedy_only || greedy)) { s.depth = h.depth; ds = "the head file's"; }
+    else if (rec && h.depth > 0) { s.depth = 0; ds = "off: MTP here is greedy, pass --temp 0 or --mtp"; }
+    else { s.depth = 0; ds = "default"; }
+    if (!has_head) s.depth = 0;
+    const char * gs;
+    if (gap_arg >= 0) { s.gap = gap_arg; gs = "--mtp-gap"; }
+    else if (getenv("G9_MTP_GAP")) { s.gap = (float) atof(getenv("G9_MTP_GAP")); gs = "G9_MTP_GAP"; }
+    else if (rec && h.gap > 0) { s.gap = h.gap; gs = "the head file's"; }
+    else { s.gap = 0; gs = "off"; }
+    const char * vs;
+    if (vocab_arg >= 0) { s.vocab = vocab_arg; vs = "--draft-vocab"; }
+    else if (getenv("G9_MTP_VOCAB")) { s.vocab = std::max(0, atoi(getenv("G9_MTP_VOCAB"))); vs = "G9_MTP_VOCAB"; }
+    else if (rec && h.vocab > 0) { s.vocab = h.vocab; vs = "the head file's"; }
+    else { s.vocab = 0; vs = "full"; }
+    std::string head = rec ? h.path + (h.autop ? " (found next to the model)" : " (--mtp-file)") : has_head ? "built-in" : "none";
+    char b[256];
+    snprintf(b, sizeof b, " | depth %d (%s), gap %g (%s), draft vocab %d (%s)", s.depth, ds, s.gap, gs, s.vocab, vs);
+    std::string r = "MTP head: " + head + b;
+    if (!h.note.empty()) r += "\n  " + h.note;
+    return r;
+}
+
+} // namespace g9

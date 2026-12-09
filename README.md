@@ -164,7 +164,9 @@ docker run --rm -it --device=/dev/kfd --device=/dev/dri --group-add video \
 ```
 
 For Qwen4-35B-A3B, put both parts of the file in `~/models` and set `MODEL` to the first
-(`Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf`); it needs about 12 GB of free system RAM besides the GPU.
+(`Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf`); it needs about 12 GB of free system RAM besides the GPU. For
+faster MTP, also put the new MTP head file in the same folder: Ruby picks it up by itself (see
+[docs/mtp-head.md](docs/mtp-head.md); download location to be announced).
 
 Then point any OpenAI client at `http://127.0.0.1:8080/v1`. The prebuilt image runs on any x86-64 CPU with AVX. To
 tune the CPU side (tokenizer, sampler, image encoder) for your own CPU, build it instead: `docker build -t ruby .` in

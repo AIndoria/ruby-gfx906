@@ -1,0 +1,31 @@
+// The MTP head a run uses (a separate head file, or none) and the draft settings that file recommends.
+//   --mtp-file F     that file; it must match the model (architecture, n_embd, a blk.<n_layer> nextn block), else an error
+//   --mtp-file none  no separate head (a built-in one is used if the model has it)
+//   neither          auto-pickup: the one mtp-*.gguf next to the model that matches it; a mismatched file is skipped
+//                    with a message, and several matching files load none of them (pass --mtp-file). Off under G9_TSPLIT.
+// A head file may carry its recommended settings: ruby.mtp.depth, ruby.mtp.gap, ruby.mtp.draft_vocab (scripts/mtp-head.py).
+#pragma once
+#include <string>
+#include "config.h"
+#include "gguf_file.h"
+
+namespace g9 {
+
+struct MtpHead {
+    std::string path;    // empty: no separate head
+    bool autop = false;  // found next to the model
+    int depth = 0;       // recommended draft depth (0: the file recommends none)
+    float gap = 0;       // recommended G9_MTP_GAP
+    int vocab = 0;       // recommended draft vocab
+    std::string note;    // what was found or skipped, for the log (may be empty)
+};
+
+// throws std::runtime_error when an explicit --mtp-file does not match the model
+MtpHead resolve_mtp_head(const std::string & model_path, const GGUFFile & f, const QwenConfig & c, const std::string & arg);
+
+// the effective draft settings: explicit flag > environment > head file > default. Returns the log line.
+struct MtpSettings { int depth; float gap; int vocab; };
+std::string mtp_settings(const MtpHead & h, bool has_head, int depth_arg, float gap_arg, int vocab_arg, bool greedy_only,
+                         bool greedy, MtpSettings & s);
+
+} // namespace g9

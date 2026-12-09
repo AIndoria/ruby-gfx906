@@ -115,8 +115,8 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | `G9_PREFILL_N` | unset | Prefill with forward_n chunks (5 tokens) instead of the GEMM path. | A/B, bit-identity checks against decode. | debug |
 | `G9_PREFILL_1` | unset | g9-gen: prefill one token at a time with decode(). | Reference runs. | debug |
 | `G9_MTP_PROF` | unset | g9-gen `--mtp`: GPU time a cycle by phase (draft body, draft lm_head, top-k, verify body, verify lm_head, commit + host). Syncs every phase. | Profiling MTP. | debug |
-| `G9_MTP_VOCAB` | unset | g9-gen `--mtp`: the draft head scores only token ids 0 .. N-1 (BPE merge order ≈ frequency). Rounded up to 64 on the v4 layout. | Reduced-vocab draft experiments. | experimental |
-| `G9_MTP_GAP` | unset | g9-gen and g9-server `--mtp D`: adaptive depth. Draft k+1 is made only while draft k's top-1 logit leads its top-2 by ≥ the gap. | Deeper MTP without paying for unconfident drafts. | experimental |
+| `G9_MTP_VOCAB` | unset | g9-gen and g9-server `--mtp` (as `--draft-vocab N`): the draft head scores only token ids 0 .. N-1 (BPE merge order ≈ frequency). Rounded up to 64 on the v4 layout. A flag wins over it; it wins over a head file's `ruby.mtp.draft_vocab` ([mtp-head.md](mtp-head.md)). | Reduced-vocab draft experiments. | experimental |
+| `G9_MTP_GAP` | unset | g9-gen and g9-server `--mtp D` (as `--mtp-gap G`): adaptive depth. Draft k+1 is made only while draft k's top-1 logit leads its top-2 by ≥ the gap. A flag wins over it; it wins over a head file's `ruby.mtp.gap`. | Deeper MTP without paying for unconfident drafts. | experimental |
 | `G9_WARMUP` | 1 | g9-server (Qwen models): a dummy prefill at load, so the first request pays no one-time kernel loading. `0` skips it. | Faster load. | user |
 | `G9_SSE_PING` | 15 | g9-server, streamed replies: seconds of silence (a long prompt being read, or waiting behind another request) before an SSE comment line is sent, so clients do not time out. `0` off. | A client that dislikes comment lines. | user |
 | `G9_NO_SMTP` | unset | g9-server: no sampled MTP when temperature > 0 (plain sampling instead). | A/B. | debug |
