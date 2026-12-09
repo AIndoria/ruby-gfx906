@@ -47,8 +47,8 @@ The server runs one model. The `model` field of a request is not checked: any na
 | `response_format`: `text`, `json_object`, `json_schema` | Yes, enforced by the grammar. See [Structured output](#structured-output). |
 | Thinking: `chat_template_kwargs.enable_thinking`, `enable_thinking`, `reasoning_effort` (Inkling) | Yes. Reasoning comes back in `reasoning_content`. |
 | Images (`image_url` parts with base64 `data:` URLs) | With `--mmproj` |
+| `logprobs`, `top_logprobs` (0 .. 20) | Yes. See [Logprobs](#logprobs). |
 | `n` > 1, `logit_bias`, penalties, `user`, `metadata` | Ignored |
-| `logprobs`, `top_logprobs` | Not supported yet |
 
 Errors: `{"error": {"message", "type", "code"}}` with status 400 (bad request), 401, 404, or 500.
 
@@ -63,7 +63,28 @@ use. `json_object` allows any JSON object. Ollama's `format` (`"json"` or a sche
   `items`, `minItems` / `maxItems`, string `pattern` and `format` (subset), `anyOf` / `oneOf`, `$ref` within the schema.
   A schema it cannot turn into a grammar gets 400.
 - A reply cut off by `max_tokens` is incomplete JSON (`finish_reason: "length"`).
-- Not with `tools` in the same request (400). Not on Inkling models (400).
+- Not with `tools` in the same request (400).
+- Inkling: its answer is a `<|content_text|>` block after its thinking blocks, so the grammar starts at that block
+  and ends with it; the thinking blocks are free.
+
+### Logprobs
+
+`"logprobs": true` adds `choices[0].logprobs.content`: one entry for each generated token, with `token`, `logprob`,
+`bytes`, and the `top_logprobs` most likely alternatives.
+
+- The values are the model's own log-probabilities: a log-softmax of the raw logits at temperature 1, before the
+  sampler settings and before any grammar. At temperature 0 the chosen token is the first of `top_logprobs`, unless
+  a grammar (tool call, `response_format`) refused it.
+- Every generated token is listed, reasoning and tool-call tokens included, in order, so the list matches
+  `usage.completion_tokens`. A token cut by a stop string is still listed.
+- Streamed, the list comes in one chunk just before the final one, because the stream's deltas are parsed text,
+  not tokens.
+- With MTP (`--mtp`), only accepted tokens are listed. Each value comes from the verify pass of the main model
+  (the same logits that accepted the draft), never from the draft head. Greedy output and its log-probabilities are
+  then the same as without MTP, up to rounding.
+- A token holding part of a UTF-8 character shows U+FFFD in `token`; `bytes` has the exact bytes.
+- It costs one copy of the logits row to the host for each token, only on requests that ask for it.
+- Ollama's and Anthropic's endpoints do not return log-probabilities.
 
 ## Ollama: `/api/chat`, `/api/generate`
 

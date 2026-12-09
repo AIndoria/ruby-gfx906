@@ -70,6 +70,7 @@ struct ImgSpan {
 struct GenReq {
     SamplerParams sp;
     int max_tokens = 4096;
+    int logprobs = -1;           // >= 0: record each generated token's log-probability and this many alternatives
     std::vector<std::string> stop;
     std::vector<ImgSpan> imgs;   // in order
     std::vector<int32_t> keep;   // sorted: control tokens printed into the reply (the template's preserved tokens)
@@ -91,7 +92,13 @@ static std::string b64_decode(const std::string & s) {
     }
     return out;
 }
+struct TokLogprob {
+    int32_t id = 0;
+    float lp = 0.f;
+    std::vector<std::pair<int32_t, float>> top;   // the most likely tokens, best first
+};
 struct GenOut {
+    std::vector<TokLogprob> lps;   // GenReq::logprobs >= 0: one a generated token
     std::string text, finish = "stop";
     std::string stop_word;   // the request's stop string that ended the reply, if one did
     int n_prompt = 0, n_gen = 0, n_reused = 0, cycles = 0, accepted = 0;
@@ -123,6 +130,26 @@ static std::vector<std::pair<int32_t, float>> sample_dist(const int32_t * ids, c
     soft(std::max(1e-6, (double) sp.temp));
     std::vector<std::pair<int32_t, float>> r(n);
     for (int i = 0; i < n; ++i) r[i] = {ids[i], (float) p[i]};
+    return r;
+}
+// logprobs: token t's log-probability under the model's raw logits (log-softmax, temperature 1, before any sampler or
+// grammar), and the n most likely tokens with theirs
+static TokLogprob token_logprob(const float * lg, int V, int32_t t, int n) {
+    double mx = lg[0];
+    for (int i = 1; i < V; ++i) mx = std::max(mx, (double) lg[i]);
+    double s = 0;
+    for (int i = 0; i < V; ++i) s += std::exp((double) lg[i] - mx);
+    const double lse = mx + std::log(s);
+    TokLogprob r;
+    r.id = t;
+    r.lp = (float) (lg[t] - lse);
+    n = std::min(n, V);
+    if (n > 0) {
+        std::vector<int32_t> ix(V);
+        for (int i = 0; i < V; ++i) ix[i] = i;
+        std::partial_sort(ix.begin(), ix.begin() + n, ix.end(), [lg](int32_t a, int32_t b) { return lg[a] > lg[b]; });
+        for (int i = 0; i < n; ++i) r.top.push_back({ix[i], (float) (lg[ix[i]] - lse)});
+    }
     return r;
 }
 static int32_t draw(const std::vector<std::pair<int32_t, float>> & d, std::mt19937 & rng, int32_t skip = -1) {
@@ -301,13 +328,18 @@ private:
         j.cv.notify_one();
     }
 
-    // emit token t for slot S; false: the request is done
-    bool emit(Slot & S, int32_t t) {
+    // emit token t for slot S; false: the request is done. row: the logits t was picked from (device), for logprobs
+    bool emit(Slot & S, int32_t t, const float * row = nullptr) {
         Job & j = *S.job;
         GenOut & out = j.out;
         if (S.done) return false;
         if (j.cancel) { out.finish = "cancelled"; S.done = true; return false; }
         if (tx->is_eog(t)) { out.finish = "stop"; S.done = true; return false; }
+        if (row && j.r.logprobs >= 0) {   // only when the request asks: the row to the host, then its log-softmax
+            std::vector<float> lg(m_->n_vocab());
+            G9_CK(hipMemcpy(lg.data(), row, lg.size() * 4, hipMemcpyDeviceToHost));
+            out.lps.push_back(token_logprob(lg.data(), (int) lg.size(), t, j.r.logprobs));
+        }
         out.text += tx->piece(t, std::binary_search(j.r.keep.begin(), j.r.keep.end(), t));
         ++out.n_gen;
         for (auto & s : j.r.stop) {
@@ -488,7 +520,7 @@ private:
         }
         S.pt.assign(1, y);
         S.y = y;
-        emit(S, y);
+        emit(S, y, row);
     }
 
     // one MTP cycle for slot s (greedy: mode 1, sampled: mode 2), the only active slot
@@ -555,9 +587,9 @@ private:
         for (int k = 0; k < a; ++k) S.cur.push_back(d[k]);
         S.mtp_n = S.cur.size();
         ++out.cycles; out.accepted += a;
-        for (int k = 0; k < a; ++k) if (!emit(S, d[k])) break;
+        for (int k = 0; k < a; ++k) if (!emit(S, d[k], m.logits_n(0) + (size_t) k * V)) break;
         S.y = nxt;
-        if (!S.done) emit(S, nxt);
+        if (!S.done) emit(S, nxt, m.logits_n(0) + (size_t) a * V);
         S.ph = m.h_n(0);
         S.pt.assign(d.begin(), d.begin() + a); S.pt.push_back(nxt);
     }
@@ -598,7 +630,7 @@ private:
                 S.cur.push_back(S.y);
                 S.mtp_live = false;
                 S.y = nt[b];
-                if (emit(S, nt[b]) && (int) S.cur.size() + 1 >= n_ctx_) { S.job->out.finish = "length"; S.done = true; }
+                if (emit(S, nt[b], rows + (size_t) b * V) && (int) S.cur.size() + 1 >= n_ctx_) { S.job->out.finish = "length"; S.done = true; }
             }
             if (prof_) {
                 const auto c3t = clk::now();
@@ -743,6 +775,7 @@ public:
             if ((int) L < N - 1) { feed((int) L, N - 1); ck_->save(std::vector<int32_t>(T.begin(), T.end() - 1), m.stream()); }
             feed(std::max((int) L, N - 1), N);
             Sampler smp(r.sp, m.n_vocab());
+            if (r.grammar) smp.set_tool_grammar(*tx, *r.grammar);   // response_format (a lazy grammar from <|content_text|>)
             std::vector<float> lg(m.n_vocab());
             m.logits_to_host(lg.data());
             auto t1 = clk::now();
@@ -752,9 +785,15 @@ public:
             for (auto & x : r.stop) maxstop = std::max(maxstop, x.size());
             out.finish = "length";
             while (out.n_gen < max_new) {
-                const int32_t y = smp.sample(lg.data());
+                int32_t y = smp.sample(lg.data());
+                if (!smp.allowed(y)) {   // the grammar refuses it: the sampler's pick among the allowed tokens
+                    int32_t ki[64]; float kv[64];
+                    const int n = smp.topk_allowed(lg.data(), 64, ki, kv);
+                    if (n) y = smp.sample_topk(ki, kv, n);
+                }
                 smp.accept(y);
                 if (tx->is_eog(y)) { out.finish = "stop"; break; }
+                if (r.logprobs >= 0) out.lps.push_back(token_logprob(lg.data(), (int) lg.size(), y, r.logprobs));
                 out.text += tx->piece(y, true);   // Inkling's reply blocks are control tokens (Text::inkling_parse)
                 ++out.n_gen;
                 bool stopped = false;
@@ -1168,14 +1207,33 @@ int main(int argc, char ** argv) {
         // G9_TOOL_GRAMMAR=0: sample tool calls unconstrained (as before)
         if (!ink_chat && cp.grammar_lazy && !cp.grammar.empty() && !(getenv("G9_TOOL_GRAMMAR") && atoi(getenv("G9_TOOL_GRAMMAR")) == 0)) g.grammar = p.cp;
         if (!schema.is_null()) {   // response_format: the answer (after any thinking) is JSON matching the schema
-            if (ink_chat) throw std::invalid_argument("response_format json_object / json_schema is not supported for this model (Inkling)");
             if (!in.tools.empty() && in.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE)
                 throw std::invalid_argument("response_format json_object / json_schema cannot be combined with tools");
             auto gp = std::make_shared<common_chat_params>();
             gp->grammar = json_schema_to_grammar(common_json::parse(schema.dump()));
-            gp->grammar_lazy = false;
-            gp->generation_prompt = cp.generation_prompt;   // the thinking the template opened stays free
+            if (ink_chat) {
+                // Inkling's answer is a block <|content_text|>...<|end_message|> after its thinking blocks: a lazy grammar
+                // from <|content_text|> (grammar literals match a control token's text) to <|end_message|>, then the end
+                std::string & gm = gp->grammar;
+                const size_t r0 = gm.compare(0, 9, "root ::= ") == 0 ? 0 : gm.find("\nroot ::= ");
+                if (r0 == std::string::npos) throw std::runtime_error("internal: the schema grammar has no root rule");
+                gm.replace(r0 == 0 ? 0 : r0 + 1, 4, "json-root");
+                gm = "root ::= \"<|content_text|>\" json-root \"<|end_message|>\"\n" + gm;
+                gp->grammar_lazy = true;
+                common_grammar_trigger tr;
+                tr.type = COMMON_GRAMMAR_TRIGGER_TYPE_WORD;
+                tr.value = "<|content_text|>";
+                gp->grammar_triggers.push_back(tr);
+            } else {
+                gp->grammar_lazy = false;
+                gp->generation_prompt = cp.generation_prompt;   // the thinking the template opened stays free
+            }
             g.grammar = gp;
+        }
+        if (body.value("logprobs", false)) {   // OpenAI: logprobs true, top_logprobs 0 .. 20
+            const int n = body.value("top_logprobs", 0);
+            if (n < 0 || n > 20) throw std::invalid_argument("top_logprobs must be 0 .. 20");
+            g.logprobs = n;
         }
         if (images.empty()) p.toks = tx.prompt_tokens(cp);
         else {   // text tokens + image rows (encoded here, outside the engine thread)
@@ -1252,18 +1310,40 @@ int main(int argc, char ** argv) {
             if (o.cycles) t["draft_accepted_per_cycle"] = (double) o.accepted / o.cycles;
             return t;
         };
+        // logprobs (asked for): every generated token, reasoning and tool-call tokens included, as OpenAI's content list
+        const bool want_lp = p.g.logprobs >= 0;
+        auto lp_json = [&tx](const GenOut & o) {
+            auto one = [&tx](int32_t id, float lp) {
+                const std::string t = tx.piece(id, true);
+                json b = json::array();
+                for (unsigned char c : t) b.push_back((int) c);
+                // a token can hold part of a UTF-8 character: the text gets U+FFFD there, bytes has the exact bytes
+                const std::string tt = json::parse(json(t).dump(-1, ' ', false, json::error_handler_t::replace)).get<std::string>();
+                return json{{"token", tt}, {"logprob", lp}, {"bytes", b}};
+            };
+            json c = json::array();
+            for (const TokLogprob & x : o.lps) {
+                json e = one(x.id, x.lp), top = json::array();
+                for (auto & a : x.top) top.push_back(one(a.first, a.second));
+                e["top_logprobs"] = top;
+                c.push_back(e);
+            }
+            return json{{"content", c}};
+        };
         if (!p.stream) {
             Reply r;
             try { r = run_whole(eng, p); } catch (const std::exception & e) { oai_err(res, 500, e.what(), "server_error"); return; }
             const std::string fin = !r.msg.tool_calls.empty() ? "tool_calls" : r.o.finish;
+            json ch = {{"index", 0}, {"message", oai_message(r.msg)}, {"finish_reason", fin}};
+            if (want_lp) ch["logprobs"] = lp_json(r.o);
             json j = {{"id", id}, {"object", "chat.completion"}, {"created", created}, {"model", alias},
-                      {"choices", json::array({json{{"index", 0}, {"message", oai_message(r.msg)}, {"finish_reason", fin}}})},
+                      {"choices", json::array({ch})},
                       {"usage", usage(r.o)}, {"timings", timings(r.o)}};
             res.set_content(j.dump(), "application/json");
             return;
         }
         res.set_header("Cache-Control", "no-cache");
-        res.set_chunked_content_provider("text/event-stream", [&eng, p, id, created, alias, usage, timings](size_t, httplib::DataSink & sink) {
+        res.set_chunked_content_provider("text/event-stream", [&eng, p, id, created, alias, usage, timings, want_lp, lp_json](size_t, httplib::DataSink & sink) {
             // G9_SSE_PING: seconds of silence before a keep-alive comment (default 15, 0 off)
             const int ping = getenv("G9_SSE_PING") ? atoi(getenv("G9_SSE_PING")) : 15;
             KeepAlive ka([&sink](const char * b, size_t n) { return sink.write(b, n); }, std::chrono::seconds(ping));
@@ -1306,6 +1386,11 @@ int main(int argc, char ** argv) {
                 ka.stop();
                 sink.done();
                 return true;
+            }
+            if (want_lp) {   // the token log-probabilities in one chunk at the end (the deltas are parsed text, not tokens)
+                json c = chunk(json::object(), nullptr);
+                c["choices"][0]["logprobs"] = lp_json(o);
+                send(c);
             }
             json last = chunk(json::object(), any_tool ? std::string("tool_calls") : o.finish);
             last["usage"] = usage(o); last["timings"] = timings(o);

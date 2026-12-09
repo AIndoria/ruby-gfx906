@@ -4,8 +4,8 @@ Prints one line a check: PASS|FAIL C.NAME.api.check detail. Exact checks, temper
 - Ollama (/api/chat, /api/generate, /api/tags, /api/show, /api/ps, /api/version) and Anthropic Messages (/v1/messages,
   /v1/messages/count_tokens): the reply equal to the OpenAI endpoint's for the same chat, streamed equal to not
   streamed, a tool round trip (call, then the answer after the tool result), each API's own error format;
-- OpenAI extras: response_format json_schema (the reply must validate) and json_object, a stop sequence,
-  tool_choice naming a function, /tokenize and /detokenize."""
+- OpenAI extras: response_format json_schema (the reply must validate, Inkling too) and json_object, logprobs, a stop
+  sequence, tool_choice naming a function, /tokenize and /detokenize."""
 import http.client, json, sys
 
 port, name = int(sys.argv[1]), sys.argv[2]
@@ -167,8 +167,6 @@ def ol_tools():
 
 
 def ol_format():
-    if INK:
-        return
     a, _ = ollama("/api/chat", {"model": "m", "messages": [{"role": "user", "content": SCHEMA_Q}], "stream": False, "think": False,
                                 "format": SCHEMA, "options": {"temperature": 0, "num_predict": 300}})
     v = json.loads(a["message"]["content"])
@@ -354,11 +352,6 @@ for c, f in [("anthropic.basic", an_basic), ("anthropic.stops", an_stops), ("ant
 # ------------------------------------------------------------------ OpenAI extras
 def oa_schema():
     rf = {"type": "json_schema", "json_schema": {"name": "person", "schema": SCHEMA, "strict": True}}
-    if INK:   # refused with OpenAI's error format, not ignored
-        st, _, d = req("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": SCHEMA_Q}], "response_format": rf})
-        e = json.loads(d).get("error") if d.startswith(b"{") else None
-        say(st == 400 and isinstance(e, dict) and "response_format" in e.get("message", ""), "openai.json-schema-refused", f"HTTP {st} {d[:100]!r}")
-        return
     a, fa = oai([{"role": "user", "content": SCHEMA_Q}], max_tokens=300, response_format=rf)
     v = json.loads(a["content"])
     say(valid(v, SCHEMA) and fa == "stop", "openai.json-schema", a["content"][:120])
@@ -398,5 +391,34 @@ def oa_tokenize():
     say(st == 400 and json.loads(d).get("error", {}).get("message"), "detokenize-error", f"HTTP {st} {d[:80]!r}")
 
 
-for c, f in [("openai.json-schema", oa_schema), ("openai.stop", oa_stop), ("openai.tool-choice-named", oa_tool_choice), ("tokenize", oa_tokenize)]:
+def oa_logprobs():
+    q = [{"role": "user", "content": "Count from 1 to 5, separated by commas."}]
+    plain, _ = oai(q)
+    body = {"model": "m", "messages": q, "temperature": 0, "max_tokens": 256, "logprobs": True, "top_logprobs": 3,
+            "chat_template_kwargs": {"enable_thinking": False}}
+    st, _, d = req("POST", "/v1/chat/completions", body)
+    j = json.loads(d)
+    ch = j["choices"][0]
+    c = (ch.get("logprobs") or {}).get("content") or []
+    say(ch["message"].get("content") == plain.get("content"), "openai.logprobs-same-reply", repr(ch["message"].get("content")))
+    ok = len(c) == j["usage"]["completion_tokens"] and all(e["logprob"] <= 0 and len(e["top_logprobs"]) == 3 and
+         e["top_logprobs"][0]["logprob"] >= e["top_logprobs"][1]["logprob"] >= e["top_logprobs"][2]["logprob"] for e in c)
+    say(ok, "openai.logprobs-shape", f"{len(c)} entries, {j['usage']['completion_tokens']} tokens")
+    greedy = all(abs(e["top_logprobs"][0]["logprob"] - e["logprob"]) < 1e-6 and e["top_logprobs"][0]["token"] == e["token"] for e in c)
+    say(c and greedy, "openai.logprobs-greedy-is-top", "at temperature 0 each token is the most likely one")
+    text = "".join(e["token"] for e in c)
+    say(plain.get("content", "") in text and bytes(b for e in c for b in e["bytes"]).decode("utf-8", "replace") == text, "openai.logprobs-tokens-spell-reply", repr(text[:80]))
+    st, _, d2 = req("POST", "/v1/chat/completions", dict(body, stream=True))
+    sc = []
+    for line in d2.split(b"\n"):
+        if line.startswith(b"data: {"):
+            for chn in json.loads(line[6:]).get("choices") or []:
+                sc += (chn.get("logprobs") or {}).get("content") or []
+    say([(e["token"], round(e["logprob"], 4)) for e in sc] == [(e["token"], round(e["logprob"], 4)) for e in c], "openai.logprobs-stream-equal", f"{len(sc)} entries")
+    st, _, d3 = req("POST", "/v1/chat/completions", dict(body, top_logprobs=99))
+    say(st == 400, "openai.logprobs-error-top", f"HTTP {st}")
+    say("logprobs" not in json.loads(req("POST", "/v1/chat/completions", dict(body, logprobs=False))[2])["choices"][0], "openai.logprobs-absent-when-off", "")
+
+
+for c, f in [("openai.json-schema", oa_schema), ("openai.logprobs", oa_logprobs), ("openai.stop", oa_stop), ("openai.tool-choice-named", oa_tool_choice), ("tokenize", oa_tokenize)]:
     run(c, f)

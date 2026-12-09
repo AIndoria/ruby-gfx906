@@ -82,7 +82,8 @@ What the server supports:
 | Images (`image_url` content parts, data URLs) | Yes, when the server is started with `--mmproj` |
 | Fields sent as `null`, and fields Ruby doesn't use (`n`, `user`, `logit_bias`, penalties, `metadata`) | Ignored safely |
 | `response_format` (`json_object`, `json_schema`) | Yes, enforced by the grammar ([docs/api.md](api.md#structured-output)) |
-| `logprobs`, `n` > 1 | Not supported |
+| `logprobs`, `top_logprobs` | Yes ([docs/api.md](api.md#logprobs)) |
+| `n` > 1 | Not supported |
 | `/v1/completions` (legacy text completion) | Not supported: use chat completions |
 
 Each response also carries a `timings` object (prompt and decode speed, MTP drafts accepted a cycle).
