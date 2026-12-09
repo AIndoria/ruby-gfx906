@@ -158,6 +158,10 @@ struct GenEngine {
 // - a request that has run alone since its prompt uses MTP (greedy, or sampled MTP when temperature > 0). Once it
 //   shares a step with another slot it decodes plainly to the end (its MTP state is no longer current). MTP is lossless,
 //   so greedy output is the same either way.
+// --draft-vocab N (or G9_MTP_VOCAB): the MTP draft lm_head scores only ids 0 .. N - 1 (BPE merge order: the common ones);
+// the verify scores the full vocabulary, so the output is the same, only the acceptance changes. 0: the full vocabulary.
+static int draft_vocab = getenv("G9_MTP_VOCAB") ? atoi(getenv("G9_MTP_VOCAB")) : 0;
+
 class Engine : public GenEngine {
 public:
     bool kv_host() const override { return m_->kv_host(); }
@@ -172,6 +176,7 @@ public:
         QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_q8; o.n_slots = n_slots;
         m_ = std::make_unique<Qwen35>(f_, mc_.qwen, o);
         if (mtp_d_ > 0 && !m_->has_mtp()) { fprintf(stderr, "g9-server: no MTP head: --mtp off\n"); mtp_d_ = 0; }
+        if (draft_vocab > 0) m_->mtp_vocab = draft_vocab;   // the draft lm_head scores only ids 0 .. N - 1 (the verify is exact)
         S_.resize(n_slots);
         const int nv = std::max(1, 4 / n_slots);   // checkpoints a slot kept in VRAM (~160 MB each); the rest go to host RAM
         for (int s = 0; s < n_slots; ++s) {        // each slot's state buffers keep their addresses, so a store per slot
@@ -486,10 +491,10 @@ private:
         std::vector<float> vs(NM);
         const int np = (int) S.pt.size();
         const float * lgd = m.mtp(S.ph, S.pt.data(), np, m.n_past() - np + 1, true);
-        m.topk_rows(lgd, 0, 1, 1, &d[0], &vs[0]);
+        m.topk_rows(lgd, 0, 1, 1, &d[0], &vs[0], m.mtp_nlog());
         for (int k = 1; k < D; ++k) {
             lgd = m.mtp(m.mtp_h(), &d[k - 1], 1, m.n_past() + k, true);
-            m.topk_rows(lgd, 0, 1, 1, &d[k], &vs[0]);
+            m.topk_rows(lgd, 0, 1, 1, &d[k], &vs[0], m.mtp_nlog());
         }
         in[0] = S.y;
         for (int k = 0; k < D; ++k) in[k + 1] = d[k];
@@ -653,6 +658,29 @@ public:
         if (getenv("G9_INK_UB")) o.n_ubatch = atoi(getenv("G9_INK_UB"));
         m_ = std::make_unique<Inkling>(f_, mc_.ink, o);
         ck_ = std::make_unique<CheckpointStore>(m_->state_regions(), 4, (size_t) 4 << 30);
+        warmup();
+    }
+    // G9_WARMUP (default 1; --no-warmup): at load, a dummy prompt of one ubatch + 160 tokens through forward, its last
+    // token's logits and one decode step, then reset (no state kept: the first request starts as before). The first
+    // request paid the one-time costs (measured, Inkling-2-Mini UD-Q4_K_XL, 5848-token prompt: 7.09 s cold vs 6.16 s).
+    void warmup() {
+        if (getenv("G9_WARMUP") && atoi(getenv("G9_WARMUP")) == 0) return;
+        const auto t0 = clk::now();
+        Inkling & m = *m_;
+        const int n = std::min(m.n_ubatch() + 160, n_ctx_ - 64);
+        if (n < 2) return;
+        std::vector<int32_t> w(n);
+        for (int i = 0; i < n; ++i) w[i] = 1000 + (int32_t) ((int64_t) i * 7 % 997);
+        m.reset();
+        for (int a = 0; a < n - 1;) { const int k = std::min(m.n_ubatch(), n - 1 - a); m.forward(&w[a], k, false); a += k; }
+        m.forward(&w[n - 1], 1, false);
+        std::vector<float> lg(m.n_vocab());
+        m.logits_to_host(lg.data());
+        m.decode(w[0]);
+        m.logits_to_host(lg.data());
+        G9_CK(hipStreamSynchronize(m.stream()));
+        m.reset();
+        fprintf(stderr, "g9-server: warm-up %.2f s (--no-warmup skips)\n", std::chrono::duration<double>(clk::now() - t0).count());
     }
     int n_slots() const override { return 1; }
     int n_embd() const override { return mc_.ink.n_embd; }
@@ -770,7 +798,8 @@ static std::string rand_id(const char * pre) {
 int main(int argc, char ** argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: g9-server MODEL.gguf [--host H] [--port P] [--ctx N] [--mtp D] [--mtp-file F] [--alias NAME] [--no-think]\n"
-                        "                 [--kv q8_0] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]\n");
+                        "                 [--kv q8_0] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]\n"
+                        "                 [--draft-vocab N]\n");
         return 1;
     }
     std::string host = "127.0.0.1", alias, mtp_file, api_key, mmproj;
@@ -797,6 +826,8 @@ int main(int argc, char ** argv) {
         else if (a == "--ctx") { n_ctx = std::stoi(next()); ctx_given = true; }
         else if (a == "--mtp") mtp_d = std::stoi(next());
         else if (a == "--mtp-file") mtp_file = next();
+        else if (a == "--draft-vocab") draft_vocab = std::max(0, std::stoi(next()));
+        else if (a == "--no-warmup") setenv("G9_WARMUP", "0", 1);   // no load-time warm-up (Engine / InkEngine warmup)
         else if (a == "--alias") alias = next();
         else if (a == "--no-think") think_default = false;
         else if (a == "--kv") kv_q8 = next() == "q8_0";
