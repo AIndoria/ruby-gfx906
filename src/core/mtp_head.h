@@ -16,6 +16,7 @@ struct MtpHead {
     bool autop = false;  // found next to the model
     int depth = 0;       // recommended draft depth (0: the file recommends none)
     float gap = 0;       // recommended G9_MTP_GAP
+    float def_gap = 0;   // the model's default gap at depth >= 3 when nothing else sets one (Qwen3.8-27B: 2)
     int vocab = 0;       // recommended draft vocab
     std::string note;    // what was found or skipped, for the log (may be empty)
 };
@@ -23,7 +24,7 @@ struct MtpHead {
 // throws std::runtime_error when an explicit --mtp-file does not match the model
 MtpHead resolve_mtp_head(const std::string & model_path, const GGUFFile & f, const QwenConfig & c, const std::string & arg);
 
-// the effective draft settings: explicit flag > environment > head file > default. Returns the log line.
+// the effective draft settings: explicit flag > environment > head file > the model's default > off. Returns the log line.
 struct MtpSettings { int depth; float gap; int vocab; };
 std::string mtp_settings(const MtpHead & h, bool has_head, int depth_arg, float gap_arg, int vocab_arg, bool greedy_only,
                          bool greedy, MtpSettings & s);

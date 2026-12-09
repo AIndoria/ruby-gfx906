@@ -311,13 +311,15 @@ static bool row_type(ggml_type t) {
 #define C(T) case T: return RowOk<T>::ok;
         C(GGML_TYPE_Q4_K) C(GGML_TYPE_Q5_K) C(GGML_TYPE_IQ4_XS) C(GGML_TYPE_Q6_K) C(GGML_TYPE_IQ4_NL) C(GGML_TYPE_Q3_K)
         C(GGML_TYPE_IQ3_S) C(GGML_TYPE_Q1_0) C(GGML_TYPE_Q2_0) C(GGML_TYPE_IQ2_S) C(GGML_TYPE_IQ3_XXS) C(GGML_TYPE_IQ2_XXS)
-        C(GGML_TYPE_IQ2_XS) C(GGML_TYPE_Q2_K)
+        C(GGML_TYPE_IQ2_XS) C(GGML_TYPE_Q2_K) C(GGML_TYPE_IQ1_S)
 #undef C
         default: return false;
     }
 }
 
 bool row_possible(ggml_type t, int64_t K, int64_t n_mat) {
+    static const bool iq1 = !getenv("G9_ROW_IQ1") || atoi(getenv("G9_ROW_IQ1")) != 0;
+    if (t == GGML_TYPE_IQ1_S && !iq1) return false;
     return row_type(t) && n_mat == 1 && K % 256 == 0 && K <= 32768;   // the fork's rules (no expert ids yet)
 }
 
@@ -349,6 +351,19 @@ V4Layout pick_layout(ggml_type t, int64_t K, int64_t N, int64_t n_mat) {
     }
     if (env && !strcmp(env, "v4")) row = false;
     if (env && !strcmp(env, "row")) row = can;
+    // (ruby, g9-mvtest on every UD-IQ3_XXS shape at 1-4 columns, 2026-12-08, scratch/q27p/mvt) the IQ2 / IQ3 / IQ4_XS
+    // ffn_down (K >= 2N) is faster on v4 at every column count (IQ3_S 17408x5120: 473 / 422 / 367 GB/s at 1 / 2 / 3
+    // columns vs ROW 415 / 281 / 164; IQ4_XS 586 / 555 / 437 vs 524 / 376 / 218). Multi-column use (MTP verify):
+    // IQ4_XS on v4 at every N > 1024 (5120x17408 2 / 3 columns 656 / 591 vs 530 / 363), and the IQ3 / IQ2_XXS
+    // 17408-row gate / up (IQ3_XXS 469 / 412 vs 388 / 403). G9_LAYOUT_V4RULE=0: off.
+    static const bool v4rule = !getenv("G9_LAYOUT_V4RULE") || atoi(getenv("G9_LAYOUT_V4RULE")) != 0;
+    const bool iq = t == GGML_TYPE_IQ2_XXS || t == GGML_TYPE_IQ2_XS || t == GGML_TYPE_IQ2_S || t == GGML_TYPE_IQ3_XXS ||
+                    t == GGML_TYPE_IQ3_S || t == GGML_TYPE_IQ4_XS;
+    if (v4rule && can && iq && N > 1024 && n_mat == 1 && !(env0 && (!strcmp(env0, "row") || !strcmp(env0, "v4")))) {
+        if (K >= 2 * N) return v4_layout(t, K, N, n_mat);
+        if (g_multi && (t == GGML_TYPE_IQ4_XS || (N == 17408 && (t == GGML_TYPE_IQ3_XXS || t == GGML_TYPE_IQ3_S || t == GGML_TYPE_IQ2_XXS))))
+            return v4_layout(t, K, N, n_mat);
+    }
     // R4 (ruby): lossless 4-bit repack (repack.h) of the IQ3 / IQ2 matrices where it measured faster than both ROW and v4
     // (g9-mvtest on the 4 Qwen files, baseline/r4-20261130-0039 and r4iq2-20261130-0112). Never ffn_down (K >= 2N:
     // x0.75-1.0). IQ3_XXS / IQ3_S: every other shape. IQ2_XXS: not 6144 / 5120 rows (tie / x0.95). IQ2_XS / IQ2_S: not
@@ -425,7 +440,7 @@ static void dispatch_row(const DevMat & W, int64_t m, const void * y, int64_t ys
 #define C(T) case T: ran = row_launch<T, NC>(W.mat(m), (const block_q8_1 *) y, out, (int) L.K, (int) L.N, L.row_bytes, ys, os, s); break;
         C(GGML_TYPE_Q4_K) C(GGML_TYPE_Q5_K) C(GGML_TYPE_IQ4_XS) C(GGML_TYPE_Q6_K) C(GGML_TYPE_IQ4_NL) C(GGML_TYPE_Q3_K)
         C(GGML_TYPE_IQ3_S) C(GGML_TYPE_Q1_0) C(GGML_TYPE_Q2_0) C(GGML_TYPE_IQ2_S) C(GGML_TYPE_IQ3_XXS) C(GGML_TYPE_IQ2_XXS)
-        C(GGML_TYPE_IQ2_XS) C(GGML_TYPE_Q2_K) C(G9_R4X) C(G9_R4S) C(G9_R42) C(G9_R42H)
+        C(GGML_TYPE_IQ2_XS) C(GGML_TYPE_Q2_K) C(G9_R4X) C(G9_R4S) C(G9_R42) C(G9_R42H) C(GGML_TYPE_IQ1_S)
 #undef C
         default: break;
     }
@@ -440,7 +455,7 @@ bool mv_q8_glu_ok(const DevMat & up, const DevMat & gate) {
     switch (r4_ptype(L)) {
         case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_IQ4_XS: case GGML_TYPE_Q6_K: case GGML_TYPE_IQ4_NL: case GGML_TYPE_Q3_K:
         case GGML_TYPE_IQ3_S: case GGML_TYPE_Q1_0: case GGML_TYPE_Q2_0: case GGML_TYPE_IQ2_S: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ2_XXS:
-        case GGML_TYPE_IQ2_XS: case GGML_TYPE_Q2_K: case G9_R4X: case G9_R4S: case G9_R42: case G9_R42H: return true;
+        case GGML_TYPE_IQ2_XS: case GGML_TYPE_Q2_K: case G9_R4X: case G9_R4S: case G9_R42: case G9_R42H: case GGML_TYPE_IQ1_S: return true;
         default: return false;
     }
 }
@@ -453,7 +468,7 @@ bool mv_q8_glu(const DevMat & up, const DevMat & gate, const void * y, float * o
 #define C(T) case T: return row_launch_glu<T>(up.mat(0), gate.mat(0), (const block_q8_1 *) y, out, (int) L.K, (int) L.N, L.row_bytes, s);
         C(GGML_TYPE_Q4_K) C(GGML_TYPE_Q5_K) C(GGML_TYPE_IQ4_XS) C(GGML_TYPE_Q6_K) C(GGML_TYPE_IQ4_NL) C(GGML_TYPE_Q3_K)
         C(GGML_TYPE_IQ3_S) C(GGML_TYPE_Q1_0) C(GGML_TYPE_Q2_0) C(GGML_TYPE_IQ2_S) C(GGML_TYPE_IQ3_XXS) C(GGML_TYPE_IQ2_XXS)
-        C(GGML_TYPE_IQ2_XS) C(GGML_TYPE_Q2_K) C(G9_R4X) C(G9_R4S) C(G9_R42) C(G9_R42H)
+        C(GGML_TYPE_IQ2_XS) C(GGML_TYPE_Q2_K) C(G9_R4X) C(G9_R4S) C(G9_R42) C(G9_R42H) C(GGML_TYPE_IQ1_S)
 #undef C
         default: return false;
     }

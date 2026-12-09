@@ -31,6 +31,7 @@ int main(int argc, char ** argv) {
         if (!strcmp(argv[i], "--all")) all = true;
         else if (!strcmp(argv[i], "--nt")) NT = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--match")) match = argv[++i];
+        else if (!strcmp(argv[i], "--multi")) mv_set_multi(true);   // pick_layout as with MTP on (the "pick" column)
     }
     GGUFFile f;
     f.open(argv[1]);
@@ -207,8 +208,9 @@ int main(int argc, char ** argv) {
         char rs[128] = "";
         if (rowp) snprintf(rs, sizeof rs, "  row %7.1f GB/s (nmse %.1e)", rgbs, rq);
         if (r4gbs > 0) snprintf(rs + strlen(rs), sizeof rs - strlen(rs), "  r4 %7.1f GB/s (nmse %.1e)", r4gbs, r4q);
-        printf("%-40s %-8s %14s %10.2e %10.2e %8.1f %8.1f  generic %7.1f GB/s%s  %s%s\n", t.name.c_str(), type_name(t.type), shape, nq, nf, us, gbs,
-               (double) (rb * N) / (usg * 1e-6) / 1e9, rs, diff ? "NOT BIT-IDENTICAL " : "", ok ? "" : "<-- FAIL");
+        const V4Layout LP = pick_layout(t.type, K, N, nmat);   // the layout the engine loads this matrix in
+        printf("%-40s %-8s %14s %10.2e %10.2e %8.1f %8.1f  generic %7.1f GB/s%s  pick %s  %s%s\n", t.name.c_str(), type_name(t.type), shape, nq, nf, us, gbs,
+               (double) (rb * N) / (usg * 1e-6) / 1e9, rs, LP.row ? (LP.r4 ? "r4" : "row") : "v4", diff ? "NOT BIT-IDENTICAL " : "", ok ? "" : "<-- FAIL");
         fflush(stdout);
     }
     printf("MVTEST %s (%d tensors, %d failed)\n", bad ? "FAIL" : "PASS", n, bad);
