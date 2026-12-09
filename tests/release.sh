@@ -35,6 +35,9 @@ if [ -n "${G9_SKIP_BUILD:-}" ] || bash scripts/build.sh $UNIT > "$OUT/A-build.lo
     rc=$?; [ $rc = 0 ] && res A.$u PASS "$(tail -1 "$OUT/A-$u.log" | cut -c1-100)" || res A.$u FAIL "exit $rc (A-$u.log)"
   done
 else res A.build FAIL "build failed (A-build.log)"; fi
+timeout 900 python3 -I "$T/harness_unit.py" > "$OUT/A-harness.txt" 2>&1   # Ruby-Harness against stub servers (no GPU)
+grep -qE "^(PASS|FAIL) " "$OUT/A-harness.txt" || res A.harness FAIL "no result (A-harness.txt)"
+while read -r st c detail; do res "$c" "$st" "$detail"; done < <(grep -E "^(PASS|FAIL) " "$OUT/A-harness.txt")
 
 # ---- B. image contents
 layer B "image contents"

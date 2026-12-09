@@ -1,7 +1,8 @@
 # tests/full.sh: layers D-I of tests/release.sh (sourced). Every comparison is with --prev on this machine, this
 # session: the same request, the same model, the two images one after the other.
 #   D. tool calls: tools.py (287 requests: schemas, values, multi-turn loops), agent.py, the OpenAI SDK checks,
-#      chatdemo.py (examples/chat.py -p: a read-only tool, then the answer; write / run refused)
+#      chatdemo.py (Ruby-Harness end to end: tools, refusals, speed line, /v1/diag, n_ctx, edit, AGENTS.md, modules,
+#      prompt files, sessions, /model, --root, /issue; its image check runs in E)
 #   E. vision: four fixed image requests (vision.py), replies equal to the previous release's
 #   G. numerics: greedy text equal to the previous release's, --check-n, short KLD under gate.conf's bound
 #   H. speed (cool GPU): pp512, decode at MTP 0 and 1; -5 % or worse than the previous release is a FAIL
@@ -71,10 +72,12 @@ while read -r name dir file env; do
       IMG=$SRV_IMG_SAVE; [ $w = prev ] && IMG=$PREV
       if ! SRV_VOL="-v $(models_dir):/all:ro" srv_start "$name-E-$w" "$(dirname "$M")" "$(basename "$M")" $env MMPROJ="/all/$mp"; then res E.$name.start-$w FAIL "server did not come up"; srv_stop "$name-E-$w"; continue; fi
       timeout 1800 python3 -I "$T/vision.py" $PORT "$OUT/E-$name-$w.json" "$T/img" > "$OUT/E-$name-$w.txt" 2>&1
+      timeout 900 python3 -I "$T/chatdemo.py" $PORT "$OUT" "E-$name-chat-$w" image > "$OUT/E-$name-chat-$w.txt" 2>&1
       srv_stop "$name-E-$w"; gpu_clean "after $name E $w" || break 2
     done
     IMG=$SRV_IMG_SAVE
     while read -r st c detail; do res "${c/E./E.$name.}" "$st" "$detail"; done < <(grep -E '^(PASS|FAIL) ' "$OUT/E-$name-cur.txt")
+    while read -r st c detail; do res "${c/D.chat./E.$name.chat-}" "$st" "$detail"; done < <(grep -E '^(PASS|FAIL) ' "$OUT/E-$name-chat-cur.txt")
     read -r st c detail < <(cmpjson E.$name.same-as-prev "$OUT/E-$name-cur.json" "$OUT/E-$name-prev.json"); res "$c" "$st" "$detail"
   fi
 

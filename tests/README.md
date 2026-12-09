@@ -9,11 +9,11 @@ non-zero if anything failed. No tag without a green SUMMARY in the release notes
 
 | Layer | What |
 |---|---|
-| A | the CPU test programs (`g9-*-test`, `g9-q4fuzz`), built from this tree |
-| B | what is in the image: binaries, every `tune/*.tune` of the tree, entrypoint, `chat`, labels |
+| A | the CPU test programs (`g9-*-test`, `g9-q4fuzz`), built from this tree; `harness_unit.py` (Ruby-Harness, built as a `.pyz`, against stub servers: every `/v1/models` shape, Ollama-like and Anthropic servers, modules and hooks, config and trust, redaction of `/issue` reports) |
+| B | what is in the image: binaries, every `tune/*.tune` of the tree, entrypoint, `ruby-harness` and `chat`, labels |
 | C | per model (`tests/models.conf`): golden replies at temperature 0, streamed = non-streamed, no special tokens or tool markup, finish reason, usage, thinking on, `/`, `/health`, `/v1/models`, `/metrics`, error format, keep-alive, a client hanging up mid-stream |
 | F | the server log: the tune table loaded when the tree has one, no errors or warnings |
-| D | per model, image and `--prev` one after the other: `tools.py` (287 tool-call requests: schemas, values, agent loops; no more failures than the last release), `agent.py` (answer, streamed call, answer after the tool result), `sdk.mjs` (the OpenAI JS SDK pi uses), `chatdemo.py` (`examples/chat.py -p`: a read-only tool call, then the answer; `write_file` / `run_command` refused) |
+| D | per model, image and `--prev` one after the other: `tools.py` (287 tool-call requests: schemas, values, agent loops; no more failures than the last release), `agent.py` (answer, streamed call, answer after the tool result), `sdk.mjs` (the OpenAI JS SDK pi uses), `chatdemo.py` (Ruby-Harness end to end: a read-only tool then the answer, write / run refused, the speed line, `n_ctx` on `/v1/models`, `/v1/diag`, `edit_file`, `AGENTS.md`, a tool from a module, a prompt file, `--continue`, `/model`, `--root`, `/issue`; its image check runs in E) |
 | E | per model with a projector (`tests/gate.conf`): one image, two images, image after and before a long text; replies equal to the last release |
 | G | greedy text equal to the last release, `--check-n`, short KLD under the bound in `gate.conf` |
 | H | pp512 and decode at MTP 0 and 1 on a cool GPU, best of two each; 5 % or more below the last release fails |
