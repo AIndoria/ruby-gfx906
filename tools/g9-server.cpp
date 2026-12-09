@@ -658,6 +658,29 @@ public:
         if (getenv("G9_INK_UB")) o.n_ubatch = atoi(getenv("G9_INK_UB"));
         m_ = std::make_unique<Inkling>(f_, mc_.ink, o);
         ck_ = std::make_unique<CheckpointStore>(m_->state_regions(), 4, (size_t) 4 << 30);
+        warmup();
+    }
+    // G9_WARMUP (default 1; --no-warmup): at load, a dummy prompt of one ubatch + 160 tokens through forward, its last
+    // token's logits and one decode step, then reset (no state kept: the first request starts as before). The first
+    // request paid the one-time costs (measured, Inkling-2-Mini UD-Q4_K_XL, 5848-token prompt: 7.09 s cold vs 6.16 s).
+    void warmup() {
+        if (getenv("G9_WARMUP") && atoi(getenv("G9_WARMUP")) == 0) return;
+        const auto t0 = clk::now();
+        Inkling & m = *m_;
+        const int n = std::min(m.n_ubatch() + 160, n_ctx_ - 64);
+        if (n < 2) return;
+        std::vector<int32_t> w(n);
+        for (int i = 0; i < n; ++i) w[i] = 1000 + (int32_t) ((int64_t) i * 7 % 997);
+        m.reset();
+        for (int a = 0; a < n - 1;) { const int k = std::min(m.n_ubatch(), n - 1 - a); m.forward(&w[a], k, false); a += k; }
+        m.forward(&w[n - 1], 1, false);
+        std::vector<float> lg(m.n_vocab());
+        m.logits_to_host(lg.data());
+        m.decode(w[0]);
+        m.logits_to_host(lg.data());
+        G9_CK(hipStreamSynchronize(m.stream()));
+        m.reset();
+        fprintf(stderr, "g9-server: warm-up %.2f s (--no-warmup skips)\n", std::chrono::duration<double>(clk::now() - t0).count());
     }
     int n_slots() const override { return 1; }
     int n_embd() const override { return mc_.ink.n_embd; }
@@ -804,6 +827,7 @@ int main(int argc, char ** argv) {
         else if (a == "--mtp") mtp_d = std::stoi(next());
         else if (a == "--mtp-file") mtp_file = next();
         else if (a == "--draft-vocab") draft_vocab = std::max(0, std::stoi(next()));
+        else if (a == "--no-warmup") setenv("G9_WARMUP", "0", 1);   // no load-time warm-up (Engine / InkEngine warmup)
         else if (a == "--alias") alias = next();
         else if (a == "--no-think") think_default = false;
         else if (a == "--kv") kv_q8 = next() == "q8_0";
