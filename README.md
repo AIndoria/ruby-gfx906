@@ -164,7 +164,7 @@ docker run --rm -it --device=/dev/kfd --device=/dev/dri --group-add video \
 ```
 
 Then, in a second terminal, chat with it, tools included: `docker exec -it ruby ruby-harness` (or `chat`). Ruby-Harness
-also runs on its own against any OpenAI-compatible server or Anthropic's API ([examples/ruby_harness](examples/ruby_harness/README.md)).
+also runs on its own against any OpenAI-compatible server or Anthropic's API ([harness/](harness/README.md)).
 
 For Qwen4-35B-A3B, put both parts of the file in `~/models` and set `MODEL` to the first
 (`Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf`); it needs about 12 GB of free system RAM besides the GPU.

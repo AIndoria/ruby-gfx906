@@ -50,7 +50,7 @@ RUN cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
 COPY tune /usr/local/tune
 COPY docker/entrypoint.sh /usr/local/bin/ruby-entrypoint
 # Ruby-Harness, the terminal chat: docker exec -it <container> ruby-harness (or chat)
-COPY examples/ruby_harness /tmp/ruby_harness
+COPY harness /tmp/ruby_harness
 RUN python3 /tmp/ruby_harness/build_pyz.py /usr/local/share/ruby/ruby-harness.pyz && rm -rf /tmp/ruby_harness \
     && chmod +x /usr/local/bin/ruby-entrypoint \
     && ln -s ruby-entrypoint /usr/local/bin/ruby-harness && ln -s ruby-entrypoint /usr/local/bin/chat

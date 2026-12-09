@@ -7,6 +7,6 @@
 !tools
 !tune
 !docker/entrypoint.sh
-!examples/ruby_harness
-examples/ruby_harness/dist
+!harness
+harness/dist
 **/__pycache__
