@@ -208,6 +208,10 @@ private:
         int pcp = 0;
         std::vector<int32_t> ptok;
         std::vector<DevBuf> ik, ip;
+        // qwen4 host KV: the pinned host rows and their device views, the VRAM block cache tables, rows already on the host
+        std::vector<uint8_t *> hk, hv, hik, hkd, hvd;
+        std::vector<DevBuf> kmap, krev, kstamp;
+        int hc = 0;
     };
     std::vector<SlotState> park_;          // n_slots entries; park_[slot_] is empty while slot_ is current
     int slot_ = 0;
@@ -302,6 +306,8 @@ private:
     void qsa_bench_depth(int n);
     bool kvh_get(int il, int a, int n);
     void kvh_reset();
+    size_t kvh_alloc(int n_ctx);           // host rows + cache tables of one slot into hk_ .. kstamp_; returns host bytes
+    void kvh_swap(SlotState & S);
     void kvh_flush();
     void kvh_rewind(int n);
     static bool qsa_kv_host_env();

@@ -2292,7 +2292,6 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         if (pemb_t_ && (pemb_t_->ne[0] != c.ple_dim || !ggml_get_type_traits(pemb_t_->type)->to_float))
             throw std::runtime_error("qwen4: per_layer_token_embd row width / type");
         if (pemb_t_) fprintf(stderr, "qwen4: n-gram table %s, %.2f GB (host mmap)\n", pf_ ? pf_->path().c_str() : f.path().c_str(), pemb_t_->nbytes / 1e9);
-        if (o.n_slots > 1 && (o.kv_host || qsa_kv_host_env())) throw std::runtime_error("qwen4: host KV (--kv-host, G9_KV_HOST) with more than one slot is not supported");
     }
     const int hd = c.head_dim;
     kvq8_ = o.kv_q8 || (getenv("G9_KV") && !strcmp(getenv("G9_KV"), "q8_0"));
@@ -2445,6 +2444,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
             S.ptok.assign(std::max(0, c.ple_ngram - 1), -1);
             same(ik_, S.ik); same(ip_, S.ip);
         }
+        if (kvh_) { kvh_swap(S); (void) kvh_alloc(o.n_ctx); kvh_swap(S); }   // host KV: each slot its own rows and cache tables
         if (split_) {   // each card's layers in its own table, with that card's scratch
             build_commit_table(S.ssm, S.conv, S.cl, split_, c.n_layer);
             go_far(); build_commit_table(S.ssm, S.conv, S.alt_cl, 0, split_); go_home();
@@ -2537,6 +2537,7 @@ void Qwen35::use_slot(int s) {
         std::swap(alt_cl_, S.alt_cl);
         std::swap(pconv_, S.pconv); std::swap(pcp_, S.pcp); std::swap(ptok_, S.ptok); std::swap(ik_, S.ik); std::swap(ip_, S.ip);
         std::swap(q4_pool_pos_, S.pool_pos); std::swap(q4_pool_pos_alt_, S.pool_pos_alt);
+        if (kvh_) kvh_swap(S);
     };
     if (far_) std::swap(q4_pool_pos_, q4_pool_pos_alt_);   // park and fetch in the home card's order
     swap_in(park_[slot_]);   // park the current slot

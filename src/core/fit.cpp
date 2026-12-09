@@ -68,6 +68,7 @@ FitPlan fit_qwen_part(const GGUFFile & f, const QwenConfig & c, bool load_mtp, b
     const size_t rb = kv_q8 ? 16 + c.head_dim : 2 * c.head_dim;
     p.per_token = (size_t) n_attn * 2 * c.n_head_kv * rb;
     p.per_token_all = (size_t) c.n_head * 4;
+    size_t host_slot = 0;
     if (c.qwen4 && c.idx_pool > 0) {   // QSA (qwen4_qsa.inc): pooled indexer keys, scores; raw keys (n_ctx rows, host KV: a ring)
         const char * kh = getenv("G9_KV_HOST");
         const bool host = kh && atoi(kh) != 0;
@@ -78,13 +79,13 @@ FitPlan fit_qwen_part(const GGUFFile & f, const QwenConfig & c, bool load_mtp, b
         p.fixed += (size_t) 65 * QG * c.n_head * (c.head_dim + 2) * 4;   // attention partials
         if (host) {
             p.per_token -= (size_t) n_attn * 2 * c.n_head_kv * rb;   // K / V rows in host RAM
-            p.fixed += (size_t) n_attn * ((2 * H + P * S) * 2 * c.n_head_kv * rb + 2 * H * DI * 2);   // ring + cache, raw-key ring
+            host_slot = (size_t) n_attn * ((2 * H + P * S) * 2 * c.n_head_kv * rb + 2 * H * DI * 2);   // ring + cache, raw-key ring (a slot)
         }
     }
     const int n_recr_all = c.n_layer - c.n_attn_layers();
     const size_t state = (n_recr_all > 0 ? c.gdn_state_bytes() / n_recr_all * n_recr : 0) +
                          (size_t) n_recr * c.conv_dim() * (c.ssm_conv - 1) * 4;  // conv ping-pong
-    p.per_slot = state * (1 + std::max(0, ckpt_per_slot));
+    p.per_slot = state * (1 + std::max(0, ckpt_per_slot)) + host_slot;
     // prefill chunk buffers, as sized in the Qwen35 constructor
     const size_t E = c.n_embd, F = c.n_ff, hd = c.head_dim;
     const size_t row = 4 * (6 * E + c.conv_dim() + 2 * c.ssm_inner + 5 * c.n_head * hd + 2 * c.n_head_kv * hd + 3 * F +

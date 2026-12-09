@@ -40,7 +40,6 @@ const float * Qwen35::q4_decode_batch(const int * slots, const int32_t * toks, i
     const int E = c.n_embd, HW = c.hcw();
     if (B < 1 || B > BMAX) throw std::runtime_error("qwen4: decode_batch 1..BMAX slots");
     if (last_n_) throw std::runtime_error("qwen4: decode_batch between forward_n and commit");
-    if (kvh_) throw std::runtime_error("qwen4: decode_batch with host KV");
     const int lim = c.idx_pool > 0 ? c.idx_topk + c.idx_pool - 1 : o_.n_ctx;
     for (int b = 0; b < B; ++b) {
         if (slots[b] < 0 || slots[b] >= (int) park_.size()) throw std::runtime_error("qwen4: decode_batch: no such slot");
@@ -105,6 +104,7 @@ const float * Qwen35::q4_decode_batch(const int * slots, const int32_t * toks, i
         use_slot(slots[b]);
         if (c.ple_layer >= 0) ple_commit(&toks[b], 1, b);
         ++n_past_;
+        kvh_flush();   // as decode(): without it the ring wraps over rows that never reached host RAM
     }
     use_slot(keep);
     return logits_.as<float>();
