@@ -8,6 +8,8 @@
 #include <cstddef>
 #include <vector>
 #include <list>
+#include <string>
+#include <functional>
 #include <hip/hip_runtime.h>
 #include "device.h"
 
@@ -23,16 +25,21 @@ public:
     ~CheckpointStore();
     size_t bytes_per_checkpoint() const { return per_; }
 
-    // snapshot the regions as the state after `prefix` (all tokens fed so far)
-    void save(const std::vector<int32_t> & prefix, hipStream_t s);
-    // restore the longest checkpoint whose prefix is a prefix of `tokens` (strictly shorter or equal);
-    // returns its length, 0 if none (state untouched then)
+    // snapshot the regions as the state after `prefix` (all tokens fed so far). `ident`: what else the state depends
+    // on beyond the tokens (Inkling: the image spans below the prefix, by full identity); it stays with the bytes
+    // through refresh, host spill and eviction. A checkpoint is the same one only if prefix and ident both match.
+    void save(const std::vector<int32_t> & prefix, hipStream_t s, const std::string & ident = {});
+    // restore the longest checkpoint with an empty ident whose prefix is a prefix of `tokens` (strictly shorter or
+    // equal); returns its length, 0 if none (state untouched then)
     size_t restore_longest(const std::vector<int32_t> & tokens, hipStream_t s);
+    // the same among the checkpoints `accept` takes (its prefix and ident)
+    size_t restore_longest(const std::vector<int32_t> & tokens, hipStream_t s,
+                           const std::function<bool(const std::vector<int32_t> &, const std::string &)> & accept);
     void clear();
     size_t count() const { return items_.size(); }
 
 private:
-    struct Item { std::vector<int32_t> prefix; void * vram = nullptr; void * host = nullptr; };
+    struct Item { std::vector<int32_t> prefix; std::string ident; void * vram = nullptr; void * host = nullptr; };
     void * alloc_host();
     void copy_out(void * dst, hipMemcpyKind k, hipStream_t s);
     void copy_in(const void * src, hipMemcpyKind k, hipStream_t s);

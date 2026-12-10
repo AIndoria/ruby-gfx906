@@ -133,9 +133,9 @@ Ruby has no CPU or system RAM offload: the weights, the KV cache and the work bu
 - Cause: the download is incomplete or the file is damaged.
 - Fix: download it again and compare the size (or the SHA256 on the Hugging Face page).
 
-**`Inkling: no --slots > 1 or --mmproj`**
+**Inkling slot count and projector**
 
-- Inkling 2 Mini runs one slot and text only in v1.0. Remove `--slots` / `SLOTS` and `--mmproj` / `MMPROJ`.
+- Inkling 2 Mini uses one slot. For still images, set `--mmproj` / `MMPROJ` to its matching `inkling2v` projector.
 
 ## Model file not found: NAS, symlinks, spaces
 

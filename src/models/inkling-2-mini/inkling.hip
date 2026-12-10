@@ -1951,7 +1951,10 @@ const float * Inkling::forward(const int * toks, int nt, bool all) {
     const int E = c.n_embd;
     if (nt < 1 || nt > T_) throw std::runtime_error("inkling: forward of 1 .. n_ubatch tokens");
     if (n_past_ + nt > o_.n_ctx) throw std::runtime_error("inkling: context full");
-    for (int t = 0; t < nt; ++t) embed_row(f_, *emb_, toks[t], hrow_.data() + (size_t) t * E);
+    for (int t = 0; t < nt; ++t) {
+        if (img_rows_ && img_rows_[t]) std::memcpy(hrow_.data() + (size_t) t * E, img_rows_[t], (size_t) E * 4);
+        else embed_row(f_, *emb_, toks[t], hrow_.data() + (size_t) t * E);
+    }
     // decode: one graph launch (captured on the first decode). G9_INK_GRAPH=0: the kernels one by one (A/B)
     static const bool use_graph = (!getenv("G9_INK_GRAPH") || atoi(getenv("G9_INK_GRAPH")) != 0) && !getenv("G9_INK_CHECK");
     asplit_ = nt == 1 && !all && att_sp_ > 1 && n_past_ + 1 > att_smin_;
@@ -1960,7 +1963,7 @@ const float * Inkling::forward(const int * toks, int nt, bool all) {
     static const bool da = !getenv("G9_INK_DA") || atoi(getenv("G9_INK_DA")) != 0;
     static const int damin = getenv("G9_INK_DA_MIN") ? atoi(getenv("G9_INK_DA_MIN")) : 384;
     dsl_ = nt == 1 && !all && da && kvq_ == 0 && c.head_dim == 128 && n_past_ + 1 > damin;
-    if (nt == 1 && !all && use_graph) {
+    if (nt == 1 && !all && use_graph && !img_rows_) {
         std::memcpy(hrow_.data() + E, &n_past_, sizeof(int));
         G9_CK(hipMemcpyAsync(stg_.p, hrow_.data(), (size_t) (E + 1) * 4, hipMemcpyHostToDevice, st_));
         const int gi = dsl_ ? 2 : asplit_ ? 1 : 0;
@@ -1982,6 +1985,13 @@ const float * Inkling::forward(const int * toks, int nt, bool all) {
     return logit_.as<float>();
 }
 
+const float * Inkling::forward_rows(const int * toks, const float * const * rows, int nt) {
+    img_rows_ = rows;
+    try { forward(toks, nt, false); } catch (...) { img_rows_ = nullptr; throw; }
+    img_rows_ = nullptr;
+    return logit_.as<float>();
+}
+
 void Inkling::run(const float * in, int nt, bool all) {
     const InklingConfig & c = c_;
     const int E = c.n_embd;
@@ -1989,6 +1999,14 @@ void Inkling::run(const float * in, int nt, bool all) {
     pool_n_ = 0;
     float * h0 = pool_new();
     k_rms<<<nt, 256, 0, st_>>>(in, V("token_embd_norm.weight"), h0, E, c.eps);
+    // forward_rows: image rows bypass the input norm (llama.cpp inkling2: build_norm only when ubatch.token)
+    for (int t = 0; img_rows_ && t < nt;) {
+        if (!img_rows_[t]) { ++t; continue; }
+        int e = t;
+        while (e < nt && img_rows_[e]) ++e;
+        G9_CK(hipMemcpyAsync(h0 + (size_t) t * E, in + (size_t) t * E, (size_t) (e - t) * E * 4, hipMemcpyDeviceToDevice, st_));
+        t = e;
+    }
     curp_ = h0;
     std::vector<const float *> & blocks = blocks_;
     blocks.clear();

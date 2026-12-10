@@ -4,7 +4,9 @@
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "hash/hash.h"
+#include "gguf.h"
 #include <chrono>
+#include <cmath>
 #include <memory>
 #include <stdexcept>
 #include <thread>
@@ -25,7 +27,26 @@ Vision::Vision(const std::string & mmproj, llama_model * model, int n_threads) {
     if (!ctx_) throw std::runtime_error("Vision: could not load " + mmproj);
     if (!mtmd_support_vision(ctx_)) throw std::runtime_error("Vision: " + mmproj + " has no vision encoder");
     video_ = video_supported(ctx_);
+    // the projector's real output width, from its last projection tensor (what mtmd's encoder writes a row of:
+    // mtmd-model.cpp n_mmproj_embd, inkling2v: mm.2.weight ne[1]); the header's projection_dim must agree if present
+    gguf_init_params gp = {true, nullptr};
+    if (gguf_context * g = gguf_init_from_file(mmproj.c_str(), gp)) {
+        for (const char * key : {"clip.vision.projector_type", "clip.projector_type"}) {
+            const int64_t k = gguf_find_key(g, key);
+            if (k >= 0 && gguf_get_kv_type(g, k) == GGUF_TYPE_STRING) { proj_type = gguf_get_val_str(g, k); break; }
+        }
+        if (proj_type == "inkling2v") {
+            const int64_t w = gguf_find_tensor(g, "mm.2.weight"), b = gguf_find_tensor(g, "mm.2.bias");
+            if (w >= 0) proj_width = (int) gguf_get_tensor_ne(g, w)[1];
+            if (b >= 0 && gguf_get_tensor_ne(g, b)[0] != proj_width) proj_width = -1;
+            const int64_t k = gguf_find_key(g, "clip.vision.projection_dim");
+            if (k >= 0 && (int) gguf_get_val_u32(g, k) != proj_width) proj_width = -1;
+        }
+        gguf_free(g);
+    }
 }
+
+bool Vision::sequential() const { return !mtmd_decode_use_mrope(ctx_); }
 
 Vision::~Vision() { if (ctx_) mtmd_free(ctx_); }
 
@@ -120,6 +141,12 @@ std::vector<VisionSeg> Vision::segments(const common_chat_params & p, const std:
 
 std::vector<VisionSeg> Vision::segments(const common_chat_params & p, const std::vector<VisionMedia> & media, int n_embd) {
     struct ChFree { void operator()(mtmd_input_chunks * c) const { mtmd_input_chunks_free(c); } };
+    // sequential image rows (Inkling): only the projector whose layout is checked here (inkling2v: one row a 2x2
+    // patch group, raster order, proj_width floats), and only at the decoder's width; refused before anything is
+    // encoded, cached or handed to the decoder
+    if (sequential() && (proj_type != "inkling2v" || proj_width != n_embd))
+        throw std::runtime_error("image input: projector " + (proj_type.empty() ? std::string("?") : proj_type) + " output width " +
+                                 std::to_string(proj_width) + " does not fit this decoder (inkling2v, width " + std::to_string(n_embd) + ")");
     std::unique_ptr<mtmd_input_chunks, ChFree> ch(chunks(p, media));
     std::vector<VisionSeg> out;
     encode_ms = 0;
@@ -140,18 +167,27 @@ std::vector<VisionSeg> Vision::segments(const common_chat_params & p, const std:
         VisionSeg s;
         s.image = true;
         s.id = mtmd_input_chunk_get_id(c) ? mtmd_input_chunk_get_id(c) : "";
-        // the grid from llama.cpp's own decoder positions (pos_0 = 0): x = col, y = row; check the layout is the
-        // M-RoPE one Qwen35::prefill_embd builds (t = p, row, col, 0; n_pos = max(nx, ny))
-        for (size_t k = 0; k < n; ++k) {
+        if (sequential()) {
+            // sequential positions (a decoder without M-RoPE, e.g. Inkling): row k at pos_0 + k in every dimension,
+            // n_pos = rows. The decoder advances one ordinary position a row.
+            bool ok = mtmd_image_tokens_get_n_pos(im) == (llama_pos) n && n > 0;
+            for (size_t k = 0; ok && k < n; ++k) {
+                const mtmd_decoder_pos q = mtmd_image_tokens_get_decoder_pos(im, 0, k);
+                ok = q.t == (llama_pos) k && q.x == (llama_pos) k && q.y == (llama_pos) k;
+            }
+            if (!ok) throw std::runtime_error("this mmproj's image positions are not sequential");
+            s.seq = true; s.nx = (int) n; s.ny = 1;
+        }
+        for (size_t k = 0; !s.seq && k < n; ++k) {
             const mtmd_decoder_pos q = mtmd_image_tokens_get_decoder_pos(im, 0, k);
             s.nx = std::max(s.nx, (int) q.x + 1); s.ny = std::max(s.ny, (int) q.y + 1);
         }
-        bool ok = (size_t) s.nx * s.ny == n && mtmd_image_tokens_get_n_pos(im) == std::max(s.nx, s.ny);
-        for (size_t k = 0; ok && k < n; ++k) {
+        bool ok = s.seq || ((size_t) s.nx * s.ny == n && mtmd_image_tokens_get_n_pos(im) == std::max(s.nx, s.ny));
+        for (size_t k = 0; !s.seq && ok && k < n; ++k) {
             const mtmd_decoder_pos q = mtmd_image_tokens_get_decoder_pos(im, 0, k);
             ok = q.t == 0 && q.x == (int) (k % s.nx) && q.y == (int) (k / s.nx) && q.z == 0;
         }
-        if (!ok) throw std::runtime_error("this mmproj's image positions are not supported (M-RoPE grid only)");
+        if (!s.seq && !ok) throw std::runtime_error("this mmproj's image positions are not supported (M-RoPE grid only)");
         // the encoder cache: the id is the SHA-256 of the image file (mtmd), so a repeated image skips the encoder
         const size_t ne = n * (size_t) n_embd;
         auto hit = cache_.begin();
@@ -166,6 +202,10 @@ std::vector<VisionSeg> Vision::segments(const common_chat_params & p, const std:
             encode_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             const float * e = mtmd_get_output_embd(ctx_);
             s.embd.assign(e, e + ne);
+            if (s.seq) {   // the rows the decoder will take: finite, and an identity for prefix reuse
+                for (float v : s.embd) if (!std::isfinite(v)) throw std::runtime_error("image encoding produced non-finite rows");
+                if (s.id.empty()) throw std::runtime_error("internal: an image without its identity");
+            }
             if (!s.id.empty() && ne * sizeof(float) <= cache_max) {
                 cache_.emplace_front(s.id, s.embd);
                 cache_bytes_ += ne * sizeof(float);

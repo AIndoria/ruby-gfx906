@@ -44,6 +44,10 @@ public:
     // nt <= n_ubatch tokens at n_past ..: device logits, softcapped, of the last token, or (all) of each token
     // ([nt] rows of n_vocab_padded floats)
     const float * forward(const int * toks, int nt, bool all);
+    // a prefill chunk with image rows: rows[t] non-null is token t's raw projected image row (n_embd floats, host),
+    // which enters the stream after token_embd_norm (the reference normalizes token embeddings only); toks[t] is
+    // ignored there. Never the captured one-token graph. Last token's logits, as forward(toks, nt, false).
+    const float * forward_rows(const int * toks, const float * const * rows, int nt);
     int n_vocab_padded() const { return c_.n_vocab; }
     void logits_to_host(float * out) const;                // the last forward's last token: n_vocab() floats, synchronous
     void logits_to_host(float * out, int t) const;         // token t of the last forward(all): n_vocab() floats
@@ -59,6 +63,7 @@ private:
         DevBuf conv;          // fp32 [3 taps][k | v | attn out | ffn out channels]
     };
     void layer(int vi, const float * const * msgs);
+    const float * const * img_rows_ = nullptr;   // forward_rows: this chunk's image rows (null: text only)
     void flush();                                           // launch a pending post conv (pend_)
     void run(const float * in, int nt, bool all);           // the forward pass on the embedded rows in (device), n_past_ unchanged        // curp_ <- visit vi on curp_ (msgs: 4 messages or null)
     float * pool_new();                                    // fresh [T][n_embd] rows for this chunk (stream / block states)

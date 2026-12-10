@@ -98,6 +98,10 @@ g9_tool(g9-server g9text cpp-httplib)
 if (TARGET g9-server)
     target_include_directories(g9-server PRIVATE ${LCPP}/vendor ${LCPP}/vendor/cpp-httplib)
 endif()
+# Image identity regression on the device and host checkpoint stores.
+add_executable(g9-ckpt-image-test EXCLUDE_FROM_ALL tools/g9-ckpt-image-test.cpp)
+target_link_libraries(g9-ckpt-image-test PRIVATE g9core)
+set_target_properties(g9-ckpt-image-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 # CPU only (no GPU, no weights): Text::inkling_parse tool calls + the Inkling template's tool rendering
 add_executable(g9-inktools-test EXCLUDE_FROM_ALL tools/g9-inktools-test.cpp src/text/text.cpp)
 target_link_libraries(g9-inktools-test PRIVATE llama-common)

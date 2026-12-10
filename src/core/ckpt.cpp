@@ -54,12 +54,13 @@ void * CheckpointStore::alloc_host() {
     return p;
 }
 
-void CheckpointStore::save(const std::vector<int32_t> & prefix, hipStream_t s) {
-    // the same prefix again: refresh it
+void CheckpointStore::save(const std::vector<int32_t> & prefix, hipStream_t s, const std::string & ident) {
+    // the same prefix and ident again: refresh it (same tokens with another ident is another checkpoint)
     for (auto it = items_.begin(); it != items_.end(); ++it)
-        if (it->prefix == prefix) { items_.splice(items_.begin(), items_, it); return; }
+        if (it->prefix == prefix && it->ident == ident) { items_.splice(items_.begin(), items_, it); return; }
     Item item;
     item.prefix = prefix;
+    item.ident = ident;
     if (free_vram_.empty() && !items_.empty()) {
         // demote the least recently used VRAM checkpoint to host (or drop it when the host budget is spent)
         for (auto it = items_.rbegin(); it != items_.rend(); ++it) {
@@ -91,11 +92,16 @@ void CheckpointStore::save(const std::vector<int32_t> & prefix, hipStream_t s) {
 }
 
 size_t CheckpointStore::restore_longest(const std::vector<int32_t> & tokens, hipStream_t s) {
+    return restore_longest(tokens, s, [](const std::vector<int32_t> &, const std::string & id) { return id.empty(); });
+}
+
+size_t CheckpointStore::restore_longest(const std::vector<int32_t> & tokens, hipStream_t s,
+                                        const std::function<bool(const std::vector<int32_t> &, const std::string &)> & accept) {
     auto best = items_.end();
     for (auto it = items_.begin(); it != items_.end(); ++it) {
         const auto & p = it->prefix;
         if (p.size() > tokens.size() || (best != items_.end() && p.size() <= best->prefix.size())) continue;
-        if (std::equal(p.begin(), p.end(), tokens.begin())) best = it;
+        if (std::equal(p.begin(), p.end(), tokens.begin()) && accept(p, it->ident)) best = it;
     }
     if (best == items_.end()) return 0;
     if (best->vram) copy_in(best->vram, hipMemcpyDeviceToDevice, s);

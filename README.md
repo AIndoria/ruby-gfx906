@@ -148,7 +148,7 @@ The 1.x releases are in [CHANGELOG.md](CHANGELOG.md).
 Everything Ruby does:
 
 - **Models:** Qwen4-35B-A3B (text, images, video, MTP; 7 UD quants), Qwen3.8-27B (text, images, video, MTP) and
-  Inkling 2 Mini (text), plus [7 tested fine-tunes](docs/fine-tunes.md)
+  Inkling 2 Mini (text and still images), plus [7 tested fine-tunes](docs/fine-tunes.md)
 - **GPUs:** one or two gfx906 cards ([docs/multi-gpu.md](docs/multi-gpu.md))
 - **Speculative decoding:** MTP, lossless (the output is what the model would pick anyway)
 - **Server:** OpenAI, Ollama and Anthropic APIs, streaming, tool calls, thinking, structured output, embeddings,
@@ -184,7 +184,7 @@ than one card); a fix is planned for 2.0.1. Numbers and settings: [docs/multi-gp
 Qwen4-35B-A3B and Qwen3.8-27B read pictures (`image_url`) and video (`video_url`) when started with their vision
 projector (`MMPROJ` / `--mmproj`). Video is sampled by frame rate and a frame budget, with each frame's time kept;
 the vision encoder runs on the CPU by default, on the GPU with `G9_VISION_GPU=1` (2-9x faster per image). See [docs/qwen4-vision.md](docs/qwen4-vision.md) and
-[docs/video.md](docs/video.md). Inkling 2 Mini is text only.
+[docs/video.md](docs/video.md). For still images on Inkling 2 Mini, load the matching `inkling2v` projector (for example, `--mmproj mmproj-BF16.gguf`) and pass an `image_url` in the chat request.
 
 ## Model management
 
