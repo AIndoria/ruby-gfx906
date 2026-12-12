@@ -332,6 +332,8 @@ private:
         uint64_t used = 0;                        // last use (least recently used goes first)
         // the request's decoding state
         int mode = 0;                             // 0 plain sampling, 1 greedy MTP, 2 sampled MTP
+        std::array<int, VerifyBatch::max_drafts> verify_depths{};
+        int verify_lookup = 0, verify_accepted = 0;
         DevBuf saved_h; // per-slot verifier residuals for the next MTP head call
         bool mtp_live = false;                    // MTP state current: ran alone since the prompt
         size_t mtp_n = 0;                         // leading tokens of cur whose MTP state (MTP KV, pending h) is current
@@ -386,6 +388,9 @@ private:
                 s, o.n_prompt, o.n_reused, o.n_gen, o.finish.c_str(), o.t_gen > 0 ? o.n_gen / o.t_gen : 0.0,
                 S.mode == 0 ? "plain" : S.mode == 1 ? "greedy" : "sampled", S.mode && !o.cycles ? " (MTP off: shared)" : "");
         if (o.cycles) fprintf(stderr, ", %d MTP cycles (%.2f drafts accepted a cycle)", o.cycles, (double) o.accepted / o.cycles);
+        if (batch_verify_)
+            fprintf(stderr, "; overlap verifies d1/d2/d3 %d/%d/%d, lookup %d, accepted %d",
+                S.verify_depths[0], S.verify_depths[1], S.verify_depths[2], S.verify_lookup, S.verify_accepted);
         if (prof_ && pf_steps_) fprintf(stderr, "; engine since last: %d plain steps (mean width %.2f), decode %.1f ms, pick %.1f ms, emit %.1f ms a step",
                                         pf_steps_, (double) pf_cols_ / pf_steps_, pf_dec_ / pf_steps_, pf_pick_ / pf_steps_, pf_emit_ / pf_steps_);
         fprintf(stderr, "\n");
@@ -442,6 +447,8 @@ private:
         S.maxstop = 0;
         for (auto & x : j.r.stop) S.maxstop = std::max(S.maxstop, x.size());
         S.done = false;
+        S.verify_depths = {};
+        S.verify_lookup = S.verify_accepted = 0;
         Qwen35 & m = *m_;
         m.use_slot(s);
         const hipStream_t st = m.stream();
@@ -738,7 +745,11 @@ private:
         m.commit_verify(keep.data());
         for (int i = 0; i < batch.count; ++i) {
             const auto &l = batch.lanes[i];
-            finish_proposal(S_[l.slot], proposals[i], keep[i] - 1, next[i], m.logits_n(l.first), m.h_n(l.first));
+            Slot &S = S_[l.slot];
+            ++S.verify_depths[proposals[i].depth - 1];
+            S.verify_lookup += proposals[i].ng > 0;
+            S.verify_accepted += keep[i] - 1;
+            finish_proposal(S, proposals[i], keep[i] - 1, next[i], m.logits_n(l.first), m.h_n(l.first));
         }
         return true;
     }
