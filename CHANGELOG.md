@@ -2,6 +2,22 @@
 
 Ruby 2.1: see the [release notes](https://github.com/G0ldd1/ruby-gfx906/releases) and the README.
 
+## Next
+
+**Agents on one card:** a reply goes on while another slot reads its prompt, with MTP. Before, every other slot waited
+for the whole prompt and MTP stayed off while requests shared the card.
+- One MI50, Qwen4-35B-A3B UD-Q4_K_XL, a long reply in one slot and an agent doing 12 short read/write turns in the
+  other (`bench/agent_slots.py`), both slots together: 42 -> 84 tok/s with a 90K-token chat and `--kv-host`, 16 -> 93
+  with short chats in VRAM. The long reply alone: 22 -> 72 and 9 -> 80 tok/s; its longest pause 12 s -> 0.3 s and
+  4.7 s -> 0.6 s. The agent's turns get longer (3.0 -> 5.0 s and 2.2 -> 4.9 s): the reply no longer stops for them.
+  `G9_DECODE_SHARE` (default 0.5) sets the split.
+- A short question sent while a 100K-token prompt is read: 97 s -> 1.0 s.
+- Every reply equals the same request run alone, greedy and seeded. In 2.1 a later turn of a chat could differ after a
+  turn that had shared the card.
+- **Fixed:** with `--kv-host`, going back to a checkpoint after a long reply could read wrong KV rows and change the
+  text.
+- `G9_SLOT_SCHED=0` brings back 2.1's scheduling.
+
 ## 2.1
 
 **v2.1.0:** several chats at once get faster and exact, seeds become reliable, and going back to a chat is instant.

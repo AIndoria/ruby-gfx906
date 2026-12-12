@@ -2,6 +2,7 @@
 // (QwenConfig::moe): the same blocks with layer_moe as the FFN.
 // Blocks (attention, gated delta net, MLP, MTP) are separate functions so a new release can reuse what matches.
 #pragma once
+#include <functional>
 #include <memory>
 #include <initializer_list>
 #include <string>
@@ -116,6 +117,17 @@ public:
     // last h in hpend(). all_logits (host, n x n_vocab floats, optional): every token's logits. Returns the last
     // token's device logits.
     int pchunk() const { return pm_; }
+    // g9-server's slots: prefill() calls yield_fn while it runs, so the other slots' decode steps go in between and the
+    // prefill's chunks (its arithmetic) stay as they are. yield_fn(false): before a chunk (not the first); any call is
+    // allowed, another slot's prefill too. yield_fn(true): between two layers of a chunk, only when yield_want() is true
+    // (one card, no image rows): decode / decode_batch / forward_n + commit / mtp of at most NMAX pairs on other slots,
+    // no prefill. It must leave this prefill's slot current. Not called with a tensor split.
+    std::function<void(bool)> yield_fn;
+    std::function<bool()> yield_want;
+    const float * h_dec(int b) const { return (c_.qwen4 ? hbuf_ : xn_).as<float>() + (size_t) b * h_width(); }   // after decode / decode_batch, before any other call: column b's MTP h row
+    const float * h_pipe(int g, int b) const { return gh_[g].as<float>() + (size_t) b * h_width(); }   // the same for group g's last step, until its next begin
+    int rows_to_flush() const;             // host KV: tokens until commit / decode copies ring rows to the host (INT_MAX without)
+    void drop_n() { last_n_ = 0; }         // after an error between forward_n and commit: forget the forward_n
     const float * prefill(const int32_t * toks, int n, bool mtp_pairs, float * all_logits = nullptr);
     // an image: n = nx * ny embedding rows (host, n_embd floats each, row-major over the grid) at KV rows n_past ..
     // n_past + n - 1, M-RoPE positions (p, p + row, p + col, 0) with p = n_past + pos_off; then pos_off += max(nx, ny)
@@ -136,6 +148,8 @@ private:
     const float * ts_h(const float * h, size_t n);   // the MTP head's input: rank 0's rows, on both ranks
     DevBuf ts_hin_;
 
+    void pf_yield(bool in_chunk);          // prefill(): yield_fn, with the chunk's live rows set aside
+    DevBuf yb_[5];                         // the rows the other slots' steps use meanwhile
     void layer_gdn(int il);
     void layer_gdn_n(int il, int nt);              // forward_n: no state write, saves k / v / gates for commit
     void layer_gdn_pf(int il, int nt);             // prefill: the chunk's tokens, state committed
@@ -185,7 +199,7 @@ private:
     DevBuf xn_, q8_, t_, qkv_, z_, beta_, alpha_, co_, g_, b_, go_, gn_, qg_, kk_, vv_, q_, gate_, ao_, fg_, fu_, fh_, logits_, scores_;
     std::vector<float> hrow_;
     // decode_batch_begin / _end: per group its logits rows, pinned top-K (512 values, 512 ids) and input rows, its event
-    DevBuf glog_[2];
+    DevBuf glog_[2], gh_[2];               // gh_: its MTP h rows
     float * gtk_[2] = {nullptr, nullptr}, * gin_[2] = {nullptr, nullptr};
     hipEvent_t gev_[2] = {nullptr, nullptr};
     int gB_[2] = {0, 0}, gK_[2] = {0, 0}, gq_ = -1;   // gq_: the group being queued (its input rows go through gin_)

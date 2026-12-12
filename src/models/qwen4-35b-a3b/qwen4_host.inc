@@ -307,6 +307,7 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode) {
     // each block's combine (R += out 2 sigmoid(inject)) runs inside the next mixer's norm (hc_pre bo); PLE needs it first
     const float * pend = nullptr;
     for (int il = 0; il < c.n_layer; ++il) {
+        if (il && mode == 2) pf_yield(true);
         if (il == c.ple_layer) { if (pend) hc_post(nt); pend = nullptr; ple_apply(nt); }
         if (split_ && il == split_) {   // the combine first (as for PLE), then the hc residual crosses
             if (pend) hc_post(nt);
@@ -406,6 +407,7 @@ const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, fl
     int P = 0;
     const int nch = (n + pm_ - 1) / pm_;
     for (int s = 0, ci = 0; s < n; s += P, ++ci) {
+        if (ci) pf_yield(false);
         P = (n - s + nch - ci - 1) / (nch - ci);
         go_far();
         gemm_->begin();

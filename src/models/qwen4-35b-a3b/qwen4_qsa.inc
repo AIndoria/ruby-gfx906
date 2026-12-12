@@ -522,6 +522,8 @@ void Qwen35::kvh_flush() {
 
 // host KV: the sequence was cut back to n rows (set_n_past / bench_depth): rows from hc_new = n rounded down to H
 // come from the ring again (copied back from host RAM where the ring has moved on); cached blocks >= hc_new dropped
+int Qwen35::rows_to_flush() const { return kvh_ ? hc_ + qsa_H_ + QSA_LAG - n_past_ : INT_MAX; }
+
 void Qwen35::kvh_rewind(int n) {
     if (!kvh_) return;
     const int hn = std::max(0, (n - QSA_LAG) / qsa_H_ * qsa_H_);
@@ -531,7 +533,8 @@ void Qwen35::kvh_rewind(int n) {
         if (!hk_[il]) continue;
         hipStream_t s = lst((int) il);
         DevScope ds(split_ ? owner((int) il) : -1);   // the kernel launches on the layer's card
-        for (int r0 = hn; r0 < hc_; r0 += qsa_H_) {   // H divides W: a segment never wraps
+        // H divides W: a segment never wraps. Two segments at most (n < hn + H + LAG): a third would land on the first one's rows
+        for (int r0 = hn; r0 < std::min(hc_, hn + qsa_W_); r0 += qsa_H_) {
             const size_t r = (size_t) (r0 % qsa_W_);
             G9_CK(hipMemcpyAsync((uint8_t *) kv_k_[il].p + r * rowb, hk_[il] + (size_t) r0 * rowb, (size_t) qsa_H_ * rowb, hipMemcpyHostToDevice, s));
             G9_CK(hipMemcpyAsync((uint8_t *) kv_v_[il].p + r * rowb, hv_[il] + (size_t) r0 * rowb, (size_t) qsa_H_ * rowb, hipMemcpyHostToDevice, s));

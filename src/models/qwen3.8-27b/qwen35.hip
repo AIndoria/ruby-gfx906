@@ -1,3 +1,4 @@
+#include <climits>
 // Qwen3.8 plain decode graph. Small ops follow ggml-cuda's formulas (rms_norm rsqrtf, softplus log1pf with the
 // 20 threshold, silu x / (1 + exp(-x)), rope powf(theta_scale, i)) so the KLD gate measures our kernels, not formula
 // drift. Order of a layer, from llama.cpp src/models/qwen35.cpp:
@@ -3268,6 +3269,29 @@ void Qwen35::layer_gdn_pf(int il, int nt) {
     mv(L(il, "ssm_out.weight"), gn_.as<float>(), c.ssm_inner, t_.as<float>(), nt);
 }
 
+// prefill(): let g9-server run other slots' steps here. Between layers the chunk's live values are the residual, the FFN
+// output not yet added (t_) and, qwen4, the latest inject half, the PLE conv input (ple_commit reads it after the chunk)
+// and the n-gram window still to be gathered; every other scratch buffer is written before it is read in each layer. The
+// live buffers are exchanged for small ones (rows of a decode step), so nothing is copied.
+void Qwen35::pf_yield(bool in_chunk) {
+    if (!yield_fn || ts_ || comm_) return;
+    if (!in_chunk) { yield_fn(false); return; }
+    if (split_ || img_pos_ || !yield_want || !yield_want()) return;
+    const size_t R = std::max<int>(NMAX, BMAX), E = c_.n_embd, HW = h_width();
+    DevBuf * live[5] = {&t_, c_.qwen4 ? &hres_ : &xres_[0], c_.qwen4 ? &hinj_ : &xres_[1], c_.qwen4 && pn_.n ? &pn_ : nullptr, nullptr};
+    const size_t need[5] = {R * E * 4, R * HW * 4, c_.qwen4 ? 2 * R * c_.hc * 4 : R * E * 4, R * HW * 4, 0};
+    for (int i = 0; i < 4; ++i) if (live[i] && !yb_[i].n) yb_[i].alloc(need[i]);
+    std::vector<int64_t> ple = ple_all_;
+    struct Aside {
+        Qwen35 & m; DevBuf ** live; std::vector<int64_t> & ple;
+        const int cur = m.cur_, inj = m.hinj_p_, pn = m.ple_n_, pb = m.ple_B_;
+        void swap() { for (int i = 0; i < 4; ++i) if (live[i]) std::swap(*live[i], m.yb_[i]); }
+        Aside(Qwen35 & m_, DevBuf ** l, std::vector<int64_t> & p) : m(m_), live(l), ple(p) { swap(); m.cur_ = 0; m.hinj_p_ = 0; m.ple_n_ = m.ple_B_ = 0; m.q8_src_ = nullptr; }
+        ~Aside() { swap(); m.cur_ = cur; m.hinj_p_ = inj; m.ple_n_ = pn; m.ple_B_ = pb; m.ple_all_ = ple; m.q8_src_ = nullptr; }
+    } aside(*this, live, ple);
+    yield_fn(true);
+}
+
 const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float * all_logits) {
     if (ts_fan()) return ts_run([=](Qwen35 & r) { return r.prefill(toks, n, mtp_pairs, all_logits); });
     const QwenConfig & c = c_;
@@ -3299,6 +3323,7 @@ const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float
     const auto tp0 = std::chrono::steady_clock::now();
     const int nch = (n + pm_ - 1) / pm_;   // equal chunks (each pays a dequant of every matrix)
     for (int s = 0, ci = 0; s < n; s += P, ++ci) {
+        if (ci) pf_yield(false);
         P = (n - s + nch - ci - 1) / (nch - ci);
         go_far();
         gemm_->begin();   // weights of the next matmul dequantise while this one runs
@@ -3308,6 +3333,7 @@ const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float
         int pos4[4] = {pp0, pp0, pp0, pp0};
         const float * pend = nullptr;
         for (int il = 0; il < c.n_layer; ++il) {
+            if (il) pf_yield(true);
             if (split_ && il == split_) { hop_x(pend, P); pend = nullptr; gemm_->begin(); }
             norm_q8(pend, Vv(L(il, "attn_norm.weight")), P);
             if (c.is_recr[il]) layer_gdn_pf(il, P); else layer_attn(il, pos4, P, n_past_);
@@ -3776,6 +3802,10 @@ void Qwen35::decode_batch_begin(int g, const int * slots, const int32_t * toks, 
         const float * rows;
         if (B == 1) { use_slot(slots[0]); rows = decode(toks[0]); }
         else rows = decode_batch(slots, toks, B);
+        if (mtp_on_) {   // the other group's step reuses the model's h rows
+            if (!gh_[g].n) gh_[g].alloc((size_t) BMAX * h_width() * 4);
+            G9_CK(hipMemcpyAsync(gh_[g].p, h_dec(0), (size_t) B * h_width() * 4, hipMemcpyDeviceToDevice, st_));
+        }
         topk_enqueue(rows, c_.n_vocab, B, K, gtk_[g]);
     } catch (...) { gq_ = -1; std::swap(logits_, glog_[g]); throw; }
     gq_ = -1;
