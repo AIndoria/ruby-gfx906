@@ -3027,8 +3027,9 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     const bool a2 = attn2_on() && c.n_head / c.n_head_kv == 6;   // k_attn_split2 (decode, multi-query, prefill groups)
     const uint8_t * Kp = (const uint8_t *) kv_k_[il].p, * Vp = (const uint8_t *) kv_v_[il].p;
     static const bool pertok = getenv("G9_ATTN_PERTOK") != nullptr;
+    constexpr int AQN = 5;   // query tokens a launch of the kernels below (their local memory: 8 do not fit)
     static const bool aq8 = getenv("G9_ATTNQ_Q8") != nullptr;   // q8_0 multi-query: compute-bound, +3 % at 32K, -4 % at 258K: opt-in
-    if (nt > 1 && nt <= NMAX && !attn_old_ && !pertok && (!kvq8_ || aq8) && c.n_head / c.n_head_kv == 6 && chf(pbase + 1) == chf(pbase + nt)) {
+    if (nt > 1 && nt <= AQN && !attn_old_ && !pertok && (!kvq8_ || aq8) && c.n_head / c.n_head_kv == 6 && chf(pbase + 1) == chf(pbase + nt)) {
         const int n0 = pbase + 1, CH = chf(pbase + nt), nch = (pbase + nt + CH - 1) / CH;
         const dim3 gr(c.n_head_kv, nch);
 #define G9_AQ(NQ) if (a2) { if (kvq8_) k_attn_split2<6, true, 1, NQ><<<gr, 256, 0, st_>>>(q_.as<float>(), Kp, Vp, attn_part_.as<float>(), n0, c.n_head_kv, CH, c.attn_scale, c.n_head); \
@@ -3048,9 +3049,10 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
         out_attn(il, nt);
         return;
     }
-    if (nt > NMAX && !attn_old_ && c.n_head / c.n_head_kv == 6) {   // prefill chunk: groups of NMAX query tokens
-        for (int g0 = 0; g0 < nt; g0 += NMAX) {
-            const int nq = std::min(NMAX, nt - g0), nk = pbase + g0 + nq;
+    const bool wide = nt > AQN && nt <= NMAX && !pertok && (!kvq8_ || aq8) && chf(pbase + 1) == chf(pbase + nt);   // a check of 6 to 8 tokens: two groups
+    if ((nt > NMAX || wide) && !attn_old_ && c.n_head / c.n_head_kv == 6) {   // prefill chunk: groups of AQN query tokens
+        for (int g0 = 0, st = wide ? (nt + 1) / 2 : AQN; g0 < nt; g0 += st) {
+            const int nq = std::min(st, nt - g0), nk = pbase + g0 + nq;
             const int n0 = pbase + g0 + 1, CH = chf(nk), nch = (nk + CH - 1) / CH;
             const dim3 gr(c.n_head_kv, nch);
             const float * qp = q_.as<float>() + (size_t) g0 * c.n_head * hd;
