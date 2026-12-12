@@ -86,6 +86,9 @@ MtpHead resolve_mtp_head(const std::string & model_path, const GGUFFile & f, con
     // Qwen4: --mtp auto is depth 2 with spec_ctl.h's controller (depth 1 or 2 by acceptance, plus prompt lookup); measured
     // vs fixed depth 1 on 6 workloads (scratch/q4brink/spec s4): -0.3 % (chat with thinking) to +27 % (proofreading)
     if (c.qwen4) h.def_depth = 2;
+    // the 12-07 head's recorded depth 3 was picked when a 5-column pass cost a second launch over the dense matrices
+    // (mv.hip mv_wide); with one launch depth 4 is faster: a replayed agent session 187 -> 193 tok/s, 5 texts 192 -> 201
+    if (c.qwen4 && h.depth == 3 && (!getenv("G9_MV_NC6") || atoi(getenv("G9_MV_NC6")) != 0)) { h.depth = 4; h.depth_up = true; }
     return h;
 }
 
@@ -95,9 +98,9 @@ std::string mtp_settings(const MtpHead & h, bool has_head, int depth_arg, float 
     const char * ds;
     if (depth_arg >= 0) { s.depth = depth_arg; ds = "--mtp"; }
     else if (depth_arg == -2) {   // --mtp auto
-        if (rec && h.depth > 0) { s.depth = h.depth; s.spec = false; ds = "auto: the head file's"; }
+        if (rec && h.depth > 0) { s.depth = h.depth; s.spec = false; ds = h.depth_up ? "auto: the head file's 3, raised" : "auto: the head file's"; }
         else { s.depth = has_head ? (h.def_depth > 0 ? h.def_depth : 1) : 0; ds = has_head ? "auto" : "auto: no head"; }
-    } else if (rec && h.depth > 0 && (!greedy_only || greedy)) { s.depth = h.depth; s.spec = false; ds = "the head file's"; }
+    } else if (rec && h.depth > 0 && (!greedy_only || greedy)) { s.depth = h.depth; s.spec = false; ds = h.depth_up ? "the head file's 3, raised" : "the head file's"; }
     else if (rec && h.depth > 0) { s.depth = 0; ds = "off: MTP here is greedy, pass --temp 0 or --mtp"; }
     else { s.depth = 0; ds = "default"; }
     if (!has_head) s.depth = 0;

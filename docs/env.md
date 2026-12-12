@@ -25,6 +25,7 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | `G9_ROW_RNC_LOG` | unset | Prints the auto rows choice (type, columns, K, VGPRs) the first time each kernel runs. | Check what the auto rule picked. | debug |
 | `G9_ROW_PERSIST` | `0` | `>0`: ROW grid capped at 60 × n blocks. `<0`: the persistent-loop kernel with 60 × \|n\| blocks. | Launch-shape experiments. | experimental |
 | `G9_FASTN_V` | `2` | Variant of the 2-4 column v4 fast kernel. `0`: per-column decode. `1`: decode-once with scalar loads. `2`: decode-once, scalar loads, scheduling barrier. `3` / `4`: vector loads (slower). | A/B kernel variants. | debug |
+| `G9_MV_NC6` | `1` | 5 and 6 columns of a Q8_0 matrix or a Q6_K lm head in one launch (Qwen4: MTP depth 4, two slots with two drafts each, 5 or 6 slots). `0`: split into 4 + 1 and 4 + 2, and `--mtp auto` keeps the head file's depth 3. Same output. | A/B. | debug |
 | `G9_FASTN_OLD` | unset | Runs 2-8 columns in the one-column 4-wave kernel instead of the 2-wave multi-column one. | A/B. | debug |
 | `G9_V4_NT1` | unset | v4 matrices take one column a launch (no multi-column batching). | A/B multi-column against N single launches. | debug |
 | `G9_V4_SPILL` | `256` | Types without a fast v4 kernel (Q4_K, Q5_K, Q6_K, Q3_K and others): a 2/3/4/8-column launch is used only when its kernel's scratch (register spill) is at most this many bytes over the one-column kernel's. The rest split into smaller launches (Q4_K / Q5_K: 3 columns become 2 + 1). `-1`: never split. | A/B the split rule. | debug |

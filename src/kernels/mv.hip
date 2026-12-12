@@ -532,8 +532,24 @@ static void dispatch_f(const DevMat & W, int64_t m, const float * x, int64_t xs,
     }
 }
 
+// 5 and 6 columns in one launch (Qwen4's dense Q8_0 and its Q6_K lm head: MTP verify past depth 3, 5 / 6 batched columns);
+// 4 + 1 and 4 + 2 cost a second pass over the weights. G9_MV_NC6=0: split as before.
+template <int NT>
+static bool mv_wide(const DevMat & W, int64_t m, const block_q8_1 * y, int64_t ys, float * out, int64_t os, hipStream_t s, int ks, int64_t ps) {
+    static const bool on = !getenv("G9_MV_NC6") || atoi(getenv("G9_MV_NC6")) != 0;
+    const V4Layout & L = W.L;
+    if (!on || g_generic) return false;
+    if (L.row) return L.type == GGML_TYPE_Q6_K && !L.r4 && (L.K / 32 + 255) / 256 == 1 &&
+                      row_launch<GGML_TYPE_Q6_K, NT>(W.mat(m), y, out, (int) L.K, (int) L.N, L.row_bytes, ys, os, s);
+    if (L.type != GGML_TYPE_Q8_0) return false;
+    launch_q8<GGML_TYPE_Q8_0, NT>(W, m, y, ys, out, os, ks, ps, s);
+    return true;
+}
+
 void mv_q8(const DevMat & W, int64_t m, const void * y, int64_t ys, float * out, int64_t os, int nt, hipStream_t s, int ks, int64_t ps) {
     const block_q8_1 * yb = (const block_q8_1 *) y;
+    if (nt == 5 && mv_wide<5>(W, m, yb, ys, out, os, s, ks, ps)) return;
+    if (nt == 6 && mv_wide<6>(W, m, yb, ys, out, os, s, ks, ps)) return;
     if (W.L.row) {   // ks is always 1 here (mv_splits)
         const int cmax = (W.L.K / 32 + 255) / 256 <= 2 ? 4 : 2;   // row_launch1: chunks a thread x columns <= 8
         while (nt > 0) {

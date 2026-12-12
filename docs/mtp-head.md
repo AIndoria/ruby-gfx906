@@ -31,7 +31,7 @@ Nothing else changes: start the container (or `g9-server`) as before. The load l
 with which settings:
 
 ```
-g9-server: MTP head: /models/mtp-Qwen4-35B-A3B-1207-Q8_0.gguf (found next to the model) | depth 3 (auto: the head file's), gap 4 (the head file's), draft vocab 65536 (the head file's)
+g9-server: MTP head: /models/mtp-Qwen4-35B-A3B-1207-Q8_0.gguf (found next to the model) | depth 4 (auto: the head file's 3, raised), gap 4 (the head file's), draft vocab 65536 (the head file's)
 ```
 
 - **Auto-pickup.** g9-server and g9-gen look for `mtp-*.gguf` in the model's folder. A file is used when its
