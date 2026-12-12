@@ -5,6 +5,7 @@
 //   x += mixer(rms(x) * attn_norm); x += mlp(rms(x) * post_attention_norm); logits = output(rms(x) * output_norm)
 #include "qwen35.h"
 #include "gemm.h"
+#include "../qwen4-35b-a3b/dflash2.h"
 #include <cstdio>
 #include <cstdlib>
 #include "device.h"
@@ -2608,6 +2609,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
             go_far(); build_commit_table(S.ssm, S.conv, S.alt_cl, 0, split_); go_home();
         } else build_commit_table(S.ssm, S.conv, S.cl);
     }
+    if (!o.dflash_path.empty()) dfl_init(o.share ? o.share->dfl_.get() : nullptr);
     if (comm_) ts_hin_.alloc((size_t) std::max<int>(NMAX, pm_) * h_width() * 4);
     if (ts_) {
         const TsRankArg arg{comm_, 1, ts_->comm.dev[1]};
@@ -2703,6 +2705,7 @@ void Qwen35::swap_state(SlotState & S) {
         std::swap(pconv_, S.pconv); std::swap(pcp_, S.pcp); std::swap(ptok_, S.ptok); std::swap(ik_, S.ik); std::swap(ip_, S.ip);
         std::swap(q4_pool_pos_, S.pool_pos); std::swap(q4_pool_pos_alt_, S.pool_pos_alt);
         if (kvh_) kvh_swap(S);
+        std::swap(dst_, S.dst);
 }
 
 void Qwen35::lend(int s, Qwen35 & r) {
@@ -2732,6 +2735,7 @@ void Qwen35::set_cus(int n) {
     }
     G9_CK(hipStreamSynchronize(st_));
     st_ = s; cus_ = n;
+    if (dfl_) dfl_->set_stream(s);
     if (gemm_) gemm_->set_stream(s);
 }
 
@@ -2794,6 +2798,7 @@ void Qwen35::reset() {
     pcp_ = 0;
     ptok_.assign(std::max(0, c_.ple_ngram - 1), -1);
     n_past_ = 0; pos_off_ = 0;
+    if (dst_) dst_->clear();
     kvh_reset();
     G9_CK(hipStreamSynchronize(st_));
 }
@@ -3323,14 +3328,14 @@ void Qwen35::pf_yield(bool in_chunk) {
     if (!in_chunk) { yield_fn(false); return; }
     if (split_ || img_pos_ || !yield_want || !yield_want()) return;
     const size_t R = std::max<int>(NMAX, BMAX), E = c_.n_embd, HW = h_width();
-    DevBuf * live[5] = {&t_, c_.qwen4 ? &hres_ : &xres_[0], c_.qwen4 ? &hinj_ : &xres_[1], c_.qwen4 && pn_.n ? &pn_ : nullptr, nullptr};
-    const size_t need[5] = {R * E * 4, R * HW * 4, c_.qwen4 ? 2 * R * c_.hc * 4 : R * E * 4, R * HW * 4, 0};
-    for (int i = 0; i < 4; ++i) if (live[i] && !yb_[i].n) yb_[i].alloc(need[i]);
+    DevBuf * live[5] = {&t_, c_.qwen4 ? &hres_ : &xres_[0], c_.qwen4 ? &hinj_ : &xres_[1], c_.qwen4 && pn_.n ? &pn_ : nullptr, dfl_ ? &dtap_ : nullptr};
+    const size_t need[5] = {R * E * 4, R * HW * 4, c_.qwen4 ? 2 * R * c_.hc * 4 : R * E * 4, R * HW * 4, dfl_ ? R * DFlash2::TW * 4 : 0};
+    for (int i = 0; i < 5; ++i) if (live[i] && !yb_[i].n) yb_[i].alloc(need[i]);
     std::vector<int64_t> ple = ple_all_;
     struct Aside {
         Qwen35 & m; DevBuf ** live; std::vector<int64_t> & ple;
         const int cur = m.cur_, inj = m.hinj_p_, pn = m.ple_n_, pb = m.ple_B_;
-        void swap() { for (int i = 0; i < 4; ++i) if (live[i]) std::swap(*live[i], m.yb_[i]); }
+        void swap() { for (int i = 0; i < 5; ++i) if (live[i]) std::swap(*live[i], m.yb_[i]); }
         Aside(Qwen35 & m_, DevBuf ** l, std::vector<int64_t> & p) : m(m_), live(l), ple(p) { swap(); m.cur_ = 0; m.hinj_p_ = 0; m.ple_n_ = m.ple_B_ = 0; m.q8_src_ = nullptr; }
         ~Aside() { swap(); m.cur_ = cur; m.hinj_p_ = inj; m.ple_n_ = pn; m.ple_B_ = pb; m.ple_all_ = ple; m.q8_src_ = nullptr; }
     } aside(*this, live, ple);
@@ -3699,6 +3704,7 @@ void Qwen35::commit_col(int s, int col, int a) {
     k_gdn_commit<128><<<dim3(c.ssm_v_heads, nr_home_), 512, 0, st_>>>((const GdnCommitL *) cl.p, a, c.conv_dim(), c.ssm_conv, c.key_dim(),
         (int64_t) c.conv_dim() * (c.ssm_conv - 1), n_past_ & 1, (n_past_ + a) & 1, c.ssm_k_heads, c.ssm_v_heads, qst_);
     if (c.ple_layer >= 0) ple_commit(vtoks_.data() + col, a, col);
+    dfl_feed(col, a, n_past_);
     n_past_ += a;
     kvh_flush();
 }
@@ -3716,6 +3722,7 @@ void Qwen35::commit(int a) {
     if (split_) { go_far(); run(alt_cl_, nr_far_); go_home(); }
     run(cl_, nr_home_);
     if (c.qwen4 && c.ple_layer >= 0) ple_commit(fwd_toks_.data(), a);
+    dfl_feed(0, a, n_past_);
     n_past_ += a;
     last_n_ = 0;
     kvh_flush();
@@ -3903,5 +3910,6 @@ void Qwen35::logits_to_host(float * out) const {
 #include "qwen4_batch.inc"
 #include "qwen4_vision.inc"
 #include "qwen4_ple_checkpoint.inc"
+#include "qwen4_dflash.inc"
 
 } // namespace g9

@@ -9,6 +9,7 @@
 #include "fit.h"
 #include "mtp_head.h"
 #include "spec_ctl.h"
+#include "dfl_ctl.h"
 #include "vision.h"
 #include "chat.h"
 #include <fstream>
@@ -64,7 +65,7 @@ int main(int argc, char ** argv) {
     bool check_n = false, check_pf_ = false;
     float mtp_gap = -1;
     int draft_vocab = -1;
-    std::string mtp_file, image, mmproj;
+    std::string mtp_file, image, mmproj, dflash;
     int depth = 0, pp = 0, batch = 0;
     bool pipe = false;
     bool kv_q8 = false, kv_host = false, pfile = false;
@@ -92,6 +93,7 @@ int main(int argc, char ** argv) {
         else if (a == "--pp") pp = std::stoi(next());   // bench: prefill of pp random tokens (warm-up + 2 timed runs), then exit
         else if (a == "--kv") kv_q8 = next() == "q8_0";            // KV cache type: f16 (default) or q8_0   // bench: start at KV depth N (zero rows), tg at depth
         else if (a == "--mtp-file") mtp_file = next();       // MTP head from another GGUF; "none": no auto-pickup (mtp_head.h)            // forward_n / commit vs decode(), logits bit for bit
+        else if (a == "--dflash") dflash = next();   // Qwen4, greedy: drafts from a DFlash2 GGUF
         else if (a == "--ctx") n_ctx = std::stoi(next());
         else if (a == "--image") image = next();     // with --mmproj: the prompt is a user turn with this image before it
         else if (a == "--mmproj") mmproj = next();
@@ -220,6 +222,7 @@ int main(int argc, char ** argv) {
     } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
     QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_q8;
     if (batch > 0) o.n_slots = batch;
+    o.dflash_path = dflash;
     Qwen35 m(f, mc.qwen, o);
     print_vram_use("g9-gen");
     if (!image.empty()) {   // image + text prompt: vision encoder (mtmd, CPU), our prefill_embd, plain decode
@@ -374,6 +377,60 @@ int main(int argc, char ** argv) {
         }
         printf("check-n: %d of %d columns differ from decode() (max |diff| %.3g) -> %s\n", bad, cols, md, bad ? "FAIL" : "PASS");
         return bad ? 1 : 0;
+    }
+    if (!dflash.empty()) {   // greedy: a DFlash2 block of drafts a cycle, verified in one forward_n
+        if (sp.temp > 0) fprintf(stderr, "g9-gen: --dflash decodes greedy (temp ignored)\n");
+        auto ms_of = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+        const int P = (int) toks.size(), DP = DflCtl::P;
+        const int dv = draft_vocab >= 0 ? draft_vocab : 98304;
+        auto t0 = clk::now();
+        m.prefill(toks.data(), P, false);
+        int32_t y; float yv;
+        m.topk_rows(m.logits_n(0), 0, 1, 1, &y, &yv);
+        auto t1 = clk::now();
+        if (!chat && !pfile) printf("%s", prompt.c_str());
+        int n_out = 0; bool done = false;
+        auto emit = [&](int32_t t) {
+            if (done) return;
+            if (tx.is_eog(t) || n_out >= n_gen) { done = true; return; }
+            printf("%s", tx.piece(t).c_str()); fflush(stdout); ++n_out;
+        };
+        emit(y);
+        DflCtl ctl;
+        int32_t d[8], in[8], ys[8]; float conf[8], vs[8];
+        const int s0 = 0;
+        double msd = 0, msv = 0;
+        while (!done && m.n_past() + NM < n_ctx) {
+            const auto a0 = clk::now();
+            m.dfl_draft(&s0, &y, 1, d, conf, dv);
+            const auto a1 = clk::now();
+            const int w = ctl.pick(conf);
+            in[0] = y; std::copy(d, d + w, in + 1);
+            m.forward_n(in, w + 1);
+            m.topk_rows(m.logits_n(0), V, w + 1, 1, ys, vs);
+            int a = 0;
+            while (a < w && d[a] == ys[a]) ++a;
+            m.commit(a + 1);
+            const auto a2 = clk::now();
+            msd += ms_of(a0, a1); msv += ms_of(a1, a2);
+            ctl.time(w + 1, (float) ms_of(a0, a1), (float) ms_of(a1, a2));
+            ctl.seen(conf, w, a);
+            for (int k = 0; k < a; ++k) emit(d[k]);
+            y = ys[a]; emit(y);
+        }
+        auto t2 = clk::now();
+        const double tp = ms_of(t0, t1) / 1e3, tg = ms_of(t1, t2) / 1e3;
+        fprintf(stderr, "\n\nprefill %d tokens %.2f s (%.1f tok/s)   decode %d tokens %.2f s (%.1f tok/s)\n", P, tp, P / tp, n_out, tg, n_out / tg);
+        const double cy = std::max(1L, ctl.n_cyc);
+        fprintf(stderr, "dflash: %ld cycles, %.2f drafts and %.2f accepted a cycle; draft %.2f ms, verify %.2f ms a cycle; confidence scale %.2f\naccepted:", ctl.n_cyc,
+                ctl.n_dr / cy, ctl.n_acc / cy, msd / cy, msv / cy, ctl.cal);
+        for (int k = 0; k <= DP; ++k) fprintf(stderr, " %ld", ctl.hist[k]);
+        fprintf(stderr, "\nby place (tried, held, mean confidence):");
+        for (int k = 0; k < DP; ++k) fprintf(stderr, " %ld %.2f %.2f |", ctl.tried[k], ctl.ok[k] / std::max(1.0, (double) ctl.tried[k]), ctl.cs[k] / std::max(1.0, (double) ctl.tried[k]));
+        fprintf(stderr, "\nverify ms by columns:");
+        for (int k = 1; k <= DP + 1; ++k) fprintf(stderr, " %.1f", ctl.tv[k]);
+        fprintf(stderr, "\n");
+        return 0;
     }
     Sampler smp(sp, m.n_vocab());
     std::vector<float> lg(m.n_vocab());

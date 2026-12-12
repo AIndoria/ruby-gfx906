@@ -103,11 +103,16 @@ FitPlan fit_qwen_part(const GGUFFile & f, const QwenConfig & c, bool load_mtp, b
     return p;
 }
 
+size_t fit_extra = 0;
 int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
                  int n_ctx, bool ctx_given, int n_slots, const std::string & model_path) {
     const char * sp = getenv("G9_SPLIT");
     if (!sp || !*sp || (getenv("G9_TSPLIT") && *getenv("G9_TSPLIT")))
-        return fit_ctx(fit_qwen(f, c, load_mtp, kv_q8, ckpt_per_slot, mtp_path), n_ctx, ctx_given, n_slots, model_path);
+    {
+        auto p = fit_qwen(f, c, load_mtp, kv_q8, ckpt_per_slot, mtp_path);
+        p.weights += fit_extra;
+        return fit_ctx(p, n_ctx, ctx_given, n_slots, model_path);
+    }
     // layer split: layers [0, K) on card far, the rest and the head on card home. Checkpoints are kept in host RAM
     // (a VRAM copy would cross cards), so none in VRAM. No K: the K that fits the most context (ties: the most even weights).
     int a = -1, b = -1, k = 0, nd = 0;

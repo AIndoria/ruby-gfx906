@@ -17,10 +17,14 @@
 
 namespace g9 {
 
+class DFlash2;
+struct DflState;
+
 struct QwenOptions {
     int n_ctx = 4096;
     bool load_mtp = true;
     std::string mtp_path;   // a GGUF holding blk.<n_layer> (nextn), for files without one
+    std::string dflash_path;   // Qwen4 on one card: a DFlash2 drafter GGUF (dflash2.h)
     bool kv_q8 = false;     // q8_0 KV cache (272-byte rows; G9_KV=q8_0 also turns it on)
     bool kv_host = false;   // qwen4exp: K / V in pinned host RAM, a VRAM cache of the selected blocks (G9_KV_HOST=1 also)
     int prefill_chunk = 1024;  // batched GEMM prefill: tokens a chunk, halved until it fits in memory (0: off; G9_PCHUNK sets it exactly)
@@ -107,6 +111,12 @@ public:
     // last pair's device logits (nullptr unless want_logits).
     const float * mtp(const float * h, const int32_t * toks, int n, int pos0, bool want_logits, const float * embd = nullptr);   // embd (host): input rows instead of toks
     const float * mtp_h() const { return mtph_.as<float>(); }
+    // ---- the DFlash2 drafter (Qwen4, one card; dflash2.h): its context rows follow every commit by themselves
+    bool has_dflash() const { return dfl_ != nullptr; }
+    bool dfl_ready(int s);                 // slot s has context rows up to its n_past
+    // 7 drafts and the drafter's confidence in each ([Z][7]) after the last token of each of Z (1..4) slots (not yet fed to
+    // the model); nv > 0: only ids below nv. Synchronous. Like mtp(): not between a forward_n and its commit
+    void dfl_draft(const int * slots, const int32_t * last, int Z, int32_t * out, float * conf, int nv);
     hipEvent_t prof_lm = nullptr;                   // G9_MTP_PROF (g9-gen): recorded before the lm_head of forward_n / mtp
     int mtp_vocab = 0;                              // > 0: the draft lm_head scores only ids 0 .. mtp_vocab - 1 (BPE merge order)
     int mtp_nlog() const { return mtp_nlog_; }      // logits the last mtp() call wrote (n_vocab, or the reduced count)
@@ -165,6 +175,15 @@ private:
     void ts_sum(float * x, size_t n);      // the two ranks' partial block outputs, added (no-op without tensor split)
     const float * ts_h(const float * h, size_t n);   // the MTP head's input: rank 0's rows, on both ranks
     DevBuf ts_hin_;
+
+    std::unique_ptr<DFlash2> dfl_;
+    std::unique_ptr<DflState> dst_;        // the current slot's drafter context
+    DevBuf dtap_, dlog_;                   // the last pass's tap rows; draft logits
+    float * dtk_ = nullptr;                // pinned: top-16 of the 7 draft rows of 4 blocks
+    std::vector<float> dmask_;
+    void dfl_init(const DFlash2 * share);
+    void dfl_tap(int il, int nt);
+    void dfl_feed(int row, int n, int pos);   // tap rows row .. of the last pass: the current slot's tokens at pos ..
 
     void pf_yield(bool in_chunk);          // prefill(): yield_fn, with the chunk's live rows set aside
     DevBuf yb_[5];                         // the rows the other slots' steps use meanwhile
@@ -270,6 +289,8 @@ private:
         std::vector<uint8_t *> hk, hv, hik, hkd, hvd;
         std::vector<DevBuf> kmap, krev, kstamp;
         int hc = 0;
+        std::unique_ptr<DflState> dst;
+        SlotState(); SlotState(SlotState &&) noexcept; ~SlotState();   // DflState is complete in qwen35.hip only
     };
     std::vector<SlotState> park_;          // n_slots entries; park_[slot_] is empty while slot_ is current
     int slot_ = 0;

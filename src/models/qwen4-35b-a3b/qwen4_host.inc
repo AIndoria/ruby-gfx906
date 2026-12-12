@@ -316,6 +316,7 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode) {
             if (mode == 2 && gemm_) gemm_->begin();
         }
         hc_pre(L(il, "hc_attn_"), hres_.as<float>(), nt, true, pend);
+        dfl_tap(il, nt);
         if (c.is_recr[il]) {
             if (mode == 0) layer_gdn(il); else if (mode == 1) layer_gdn_n(il, nt); else layer_gdn_pf(il, nt);
         } else {
@@ -351,6 +352,7 @@ const float * Qwen35::q4_decode(int token, const float * embd, const int * pos4i
     q4_body(1, pos4, n_past_, 0);
     mv(q4_lm(f_), xn_.as<float>(), E, logits_.as<float>());
     if (c.ple_layer >= 0) ple_commit(&tk, 1);
+    dfl_feed(0, 1, n_past_);
     ++n_past_;
     kvh_flush();
     return logits_.as<float>();
@@ -427,6 +429,7 @@ const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, fl
             }
         if (s + P == n) mv(q4_lm(f_), xn_.as<float>() + (size_t) (P - 1) * E, E, logits_.as<float>(), 1);   // before the MTP pass reuses xn_
         if (mtp_on_ && mtp_pairs) pairs(hbuf_.as<float>(), P, toks + s, n_past_);
+        if (n - s - P < 2048) dfl_feed(0, P, n_past_);   // a chunk whose rows all leave the drafter's window: skipped
         n_past_ += P;
         kvh_flush();
     }

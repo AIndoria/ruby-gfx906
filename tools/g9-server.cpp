@@ -44,6 +44,8 @@
 #include "fit.h"
 #include "mtp_head.h"
 #include "spec_ctl.h"
+#include "dfl_ctl.h"
+#include "../src/models/qwen4-35b-a3b/dflash2.h"
 #include <hip/hip_runtime.h>
 #include <algorithm>
 #include <cctype>
@@ -198,6 +200,9 @@ struct GenEngine {
 static int draft_vocab = 0;
 static bool spec_on = true;   // MtpSettings::spec: off when the depth is a head file's
 static float mtp_gap = 0;
+// --dflash FILE (or G9_DFLASH), default off: a DFlash2 drafter GGUF for Qwen4-35B-A3B on one card (or --cards): up to 7 drafts
+// a pass beside the MTP head's; the verify is the same, so the text is too. Needs --mtp on.
+static std::string dflash_path;
 // --edit-checkpoint (or G9_EDIT_CHECKPOINT=1), default off: a prompt's prefill also keeps a checkpoint 128 .. 255 tokens before
 // its end (CheckpointStore::prefill), so an edit to the last message re-prefills only the tail. It adds a prefill boundary,
 // which changes Qwen4's greedy output against an unsplit prefill; off, the prefill boundaries are the release's.
@@ -226,7 +231,7 @@ public:
         mc_ = load_config(f_);
         if (mc_.arch != Arch::QWEN35) throw std::runtime_error("g9-server: only qwen35 so far");
         if (n_slots < 1) n_slots = 1;
-        QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_q8; o.n_slots = n_slots;
+        QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_q8; o.n_slots = n_slots; o.dflash_path = dflash_path;
         m_ = std::make_unique<Qwen35>(f_, mc_.qwen, o);
         if (mtp_d_ > 0 && !m_->has_mtp()) { fprintf(stderr, "g9-server: no MTP head: --mtp off\n"); mtp_d_ = 0; }
         if (draft_vocab > 0) m_->mtp_vocab = draft_vocab;   // the draft lm_head scores only ids 0 .. N - 1 (the verify is exact)
@@ -357,6 +362,9 @@ private:
         int32_t y = -1;                           // the last token emitted, not yet fed
         const float * ph = nullptr;               // MTP: the hidden state the next draft starts from
         std::vector<int32_t> pt;                  // MTP: tokens since ph (pair i: row i of ph, pt[i]); the last is y
+        DraftSwitch sw; bool in_sw = false;       // which drafter, per cycle
+        DflCtl dc;                                // DFlash2: drafts to verify
+        bool keep_pairs = false;                  // settle: append the cycle's pairs to hb
         SpecCtl ctl;                              // MTP: depth and lookup drafts (spec_ctl.h)
         std::unique_ptr<Sampler> smp;
         int max_new = 0;
@@ -589,6 +597,9 @@ private:
         if (j.r.grammar) S.smp->set_tool_grammar(*tx, *j.r.grammar);
         S.bl_ok = mtp_d_ > 0;
         S.ctl = SpecCtl();
+        if (getenv("G9_DFLASH_LOG") && S.sw.n[0] + S.sw.n[1])   // the slot's last reply
+            fprintf(stderr, "g9-server: drafts: mtp %ld cycles %.0f tok/s, dflash2 %ld cycles %.0f tok/s, %ld switches\n", S.sw.n[0], 1e3 * S.sw.rate(0), S.sw.n[1], 1e3 * S.sw.rate(1), S.sw.n_sw);
+        S.sw = DraftSwitch();
         S.ctl.init(mtp_d_, m.cfg().qwen4 && spec_on, draft_vocab);
         S.ctl.toks(T.begin(), T.end());
         S.ph = m.hpend();
@@ -628,6 +639,15 @@ private:
     // one MTP cycle for slot s (greedy: mode 1, sampled: mode 2), the only active slot
     void mtp_cycle(int s) {
         Slot & S = S_[s];
+        if (!S.in_sw && m_->has_dflash() && (int) S.cur.size() + 10 < n_ctx_ && m_->dfl_ready(s)) {   // DraftSwitch picks the drafter
+            struct R { bool & b; ~R() { b = false; } } r{S.in_sw};
+            S.in_sw = true;
+            const auto t0 = clk::now();
+            const long a0 = S.job->out.accepted;
+            if (S.sw.dflash()) dfl_cycle(s); else mtp_cycle(s);
+            S.sw.seen((int) (S.job->out.accepted - a0) + 1, std::chrono::duration<double, std::milli>(clk::now() - t0).count());
+            return;
+        }
         Job & j = *S.job;
         GenOut & out = j.out;
         Qwen35 & m = *m_;
@@ -670,6 +690,41 @@ private:
         for (int k = 0; k < D; ++k) in[k + 1] = d[k];
         m.forward_n(in.data(), D + 1);
         settle(s, d, D, md0, ng, -1);
+    }
+    // one cycle on a DFlash2 block: the w of its 7 drafts that promise the most tokens a ms (dfl_ctl.h), or the lookup's
+    // drafts when they start like the block and go further. The MTP pairs are kept for the head (as plain steps do).
+    void dfl_cycle(int s) {
+        Slot & S = S_[s];
+        Qwen35 & m = *m_;
+        constexpr int P = DflCtl::P;
+        make_room({s}, P + 1);   // MTP pairs to the slot's own rows
+        own(S);
+        m.use_slot(s);
+        const auto t0 = clk::now();
+        std::vector<int32_t> d(P + 1), nd(P + 1), in(P + 2);
+        float conf[P];
+        m.dfl_draft(&s, &S.y, 1, d.data(), conf, S.ctl.draft_vocab());
+        const auto t1 = clk::now();
+        int w = S.dc.pick(conf), ng = 0;
+        const int nh = (int) S.cur.size() + 1;
+        static const bool lk = !getenv("G9_DFLASH_LOOKUP") || atoi(getenv("G9_DFLASH_LOOKUP")) != 0;
+        if (lk) {
+            ng = S.ctl.lookup([&](int i) { return i < nh - 1 ? S.cur[i] : S.y; }, nh, nd.data(), P);
+            ng = S.ctl.take(ng, nd.data(), d[0]);
+            if (ng > w) { std::copy(nd.begin(), nd.begin() + ng, d.begin()); w = ng; } else ng = 0;
+        }
+        const int32_t d0 = d[0];
+        in[0] = S.y;
+        for (int k = 0; k < w; ++k) in[k + 1] = d[k];
+        m.forward_n(in.data(), w + 1);
+        S.keep_pairs = true;
+        struct R { bool & b; ~R() { b = false; } } r{S.keep_pairs};
+        const long acc0 = S.job->out.accepted;
+        settle(s, d, w, d0, ng, -1);
+        const int a = (int) (S.job->out.accepted - acc0);
+        auto ms = [](clk::time_point a, clk::time_point b) { return (float) std::chrono::duration<double, std::milli>(b - a).count(); };
+        S.dc.time(w + 1, ms(t0, t1), ms(t1, clk::now()));
+        if (!ng) S.dc.seen(conf, w, a);
     }
     // after the verify of y, d[0 .. D): how many drafts hold, the next token, the commit. col: verify_batch's first column
     // of the slot (-1: a forward_n)
@@ -730,9 +785,15 @@ private:
         ctl.tok(nxt);
         S.cur.push_back(S.y);
         for (int k = 0; k < a; ++k) S.cur.push_back(d[k]);
-        S.mtp_n = sched_ ? S.cur.size() - a : S.cur.size();
+        if (!S.keep_pairs) S.mtp_n = sched_ ? S.cur.size() - a : S.cur.size();
         ++out.cycles; out.accepted += acc;
         S.y = nxt;
+        if (S.keep_pairs) {   // appended to the slot's own rows
+            const size_t HW = m.h_width();
+            G9_CK(hipMemcpyAsync(S.hb.as<float>() + S.pt.size() * HW, m.h_n(c0), (size_t) (a + 1) * HW * 4, hipMemcpyDeviceToDevice, m.stream()));
+            S.pt.insert(S.pt.end(), d.begin(), d.begin() + a); S.pt.push_back(nxt);
+            return;
+        }
         S.ph = m.h_n(c0); S.in_model = true;
         S.pt.assign(d.begin(), d.begin() + a); S.pt.push_back(nxt);
     }
@@ -1994,6 +2055,7 @@ int main(int argc, char ** argv) {
                         "       g9-server --embed EMB.gguf [--rerank RERANK.gguf] [--host H] [--port P] ...   (embeddings / reranking only)\n");
         return 1;
     }
+    if (const char * e = getenv("G9_DFLASH")) dflash_path = e;
     std::string host = "127.0.0.1", alias, mtp_file, api_key, mmproj, video_dir;
     VideoOpts video_def;
     int port = 8080, n_ctx = 32768, mtp_d = -1, n_slots = 1, bmax = 4;   // mtp_d -1: not given (the head file's depth, else off); -2: auto
@@ -2024,6 +2086,7 @@ int main(int argc, char ** argv) {
         else if (a == "--mtp") { const std::string v = next(); mtp_d = v == "auto" ? -2 : std::stoi(v); }
         else if (a == "--mtp-gap") gap_arg = std::stof(next());
         else if (a == "--mtp-file") mtp_file = next();
+        else if (a == "--dflash") dflash_path = next();
         else if (a == "--draft-vocab") vocab_arg = std::max(0, std::stoi(next()));
         else if (a == "--edit-checkpoint") edit_checkpoint = true;
         else if (a == "--sys-checkpoint") sys_checkpoint = true;
@@ -2104,6 +2167,8 @@ int main(int argc, char ** argv) {
             const int per = (n_slots + (int) cards.size() - 1) / (int) cards.size();
             for (size_t i = cards.size(); i-- > 0;) {   // the context every card has room for
                 if (cards.size() > 1 || cards[0]) G9_CK(hipSetDevice(cards[i]));
+                struct stat sd;
+                if (!dflash_path.empty() && stat(dflash_path.c_str(), &sd) == 0) fit_extra = DFlash2::vram_bytes((size_t) sd.st_size, per);
                 n_ctx = fit_qwen_ctx(ff, mc.qwen, mtp_d > 0, kv_q8, std::max(1, 4 / per), mtp_file, n_ctx, ctx_given, per, argv[1]);
             }
         }

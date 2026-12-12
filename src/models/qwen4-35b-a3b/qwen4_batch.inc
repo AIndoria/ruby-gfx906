@@ -95,6 +95,7 @@ const float * Qwen35::q4_decode_batch(const int * slots, const int32_t * toks, i
             hop(hres_, (size_t) B * HW * 4);
         }
         hc_pre(L(il, "hc_attn_"), hres_.as<float>(), B, true, pend);
+        dfl_tap(il, B);
         if (c.is_recr[il]) q4_gdn_b(il, slots, B);
         else q4_attn_b(il, slots, B);
         hc_pre(L(il, "hc_ffn_"), hres_.as<float>(), B, true, t_.as<float>());
@@ -107,6 +108,7 @@ const float * Qwen35::q4_decode_batch(const int * slots, const int32_t * toks, i
     for (int b = 0; vc_ == 1 && b < B; ++b) {   // verify_batch: commit_col
         use_slot(slots[b]);
         if (c.ple_layer >= 0) ple_commit(&toks[b], 1, b);
+        dfl_feed(b, 1, n_past_);
         ++n_past_;
         kvh_flush();   // as decode(): without it the ring wraps over rows that never reached host RAM
     }
