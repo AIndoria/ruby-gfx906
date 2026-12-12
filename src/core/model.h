@@ -12,7 +12,7 @@ namespace g9 {
 
 // half of a tensor for the two-card tensor split: every `chunk` consecutive rows (dim 1) or row elements (dim 0) are cut
 // in two and one half kept. dim -1: the whole tensor.
-struct TensorSlice { int dim = -1; int64_t chunk = 0; };
+struct TensorSlice { int dim = -1; int64_t chunk = 0; bool same = false; };   // same: sums in the whole matrix's order (V4Layout::cut)
 
 class Weights {
 public:

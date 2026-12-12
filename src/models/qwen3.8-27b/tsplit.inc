@@ -51,11 +51,20 @@ struct TsComm {
     int * derr[2] = {};
     unsigned long long limit[2] = {};
     uint32_t seq[2] = {0, 0};
+    // the row split's FFN kernel (qwen4_rsplit.inc): its own buffers, flags and sequence. [card of rank r][buffer of rank q]
+    static constexpr size_t RS_INTS = (size_t) 1 << 18, RS_FLAGS = (size_t) 2 * 64 * TS_FS;
+    int * rbuf[2] = {}, * rflg[2] = {}, * rb[2][2] = {}, * rf[2][2] = {};
+    uint32_t seq2[2] = {0, 0};
     static constexpr size_t FLAG_INTS = (size_t) 2 * 2 * TS_NB * TS_FS;
 
     TsComm(int a, int b) {
         dev[0] = a; dev[1] = b;
         const unsigned fl = hipHostMallocCoherent | hipHostMallocPortable | hipHostMallocMapped;
+        for (int r = 0; r < 2; ++r) {
+            G9_CK(hipHostMalloc((void **) &rbuf[r], RS_INTS * 4, fl));
+            G9_CK(hipHostMalloc((void **) &rflg[r], RS_FLAGS * 4, fl));
+            memset(rflg[r], 0, RS_FLAGS * 4);
+        }
         for (int r = 0; r < 2; ++r) G9_CK(hipHostMalloc((void **) &buf[r], 2 * TS_FLOATS * 4, fl));
         G9_CK(hipHostMalloc((void **) &flags, FLAG_INTS * 4, fl));
         G9_CK(hipHostMalloc((void **) &err, 64, fl));
@@ -64,6 +73,10 @@ struct TsComm {
         for (int r = 0; r < 2; ++r) {
             G9_CK(hipSetDevice(dev[r]));
             for (int q = 0; q < 2; ++q) G9_CK(hipHostGetDevicePointer((void **) &dbuf[r][q], buf[q], 0));
+            for (int q = 0; q < 2; ++q) {
+                G9_CK(hipHostGetDevicePointer((void **) &rb[r][q], rbuf[q], 0));
+                G9_CK(hipHostGetDevicePointer((void **) &rf[r][q], rflg[q], 0));
+            }
             G9_CK(hipHostGetDevicePointer((void **) &dflags[r], flags, 0));
             G9_CK(hipHostGetDevicePointer((void **) &derr[r], err, 0));
             int khz = 0;
@@ -74,6 +87,7 @@ struct TsComm {
     }
     ~TsComm() {
         for (int r = 0; r < 2; ++r) if (buf[r]) (void) hipHostFree(buf[r]);
+        for (int r = 0; r < 2; ++r) { if (rbuf[r]) (void) hipHostFree(rbuf[r]); if (rflg[r]) (void) hipHostFree(rflg[r]); }
         if (flags) (void) hipHostFree(flags);
         if (err) (void) hipHostFree(err);
     }
@@ -90,6 +104,7 @@ struct TsComm {
                                         derr[r], limit[r]);
         }
     }
+    void join(int r, const void * src, int64_t ss, void * dst, int64_t ds, int w, int n, hipStream_t s);   // qwen4_rsplit.inc
     void check() const {
         if (*(volatile int *) err) {
             fprintf(stderr, "g9: tensor split: an all-reduce waited 30 s for the other card (sum %d): the two ranks diverged\n", *err);
@@ -148,6 +163,21 @@ private:
     std::thread th_;   // last: starts after the members above exist
 };
 
+// the row split's cut (G9_RSPLIT): the heads' input rows, the trunk's routed experts' and the lm head's output rows
+static TensorSlice ts_slice(const QwenConfig & c, const TensorInfo & t);
+static TensorSlice rs_slice(const QwenConfig & c, const TensorInfo & t) {
+    TensorSlice s;
+    auto has = [&](const char * n) { return t.name.find(n) != std::string::npos; };
+    if (t.name == "output.weight" || t.name == "token_embd.weight") s = {1, t.ne[1]};
+    else if (t.name.rfind("blk.", 0) != 0) return {};
+    else if (has(".attn_q.weight") || has(".attn_k.weight") || has(".attn_v.weight")) s = ts_slice(c, t);   // the MTP block's too
+    else if (std::stoi(t.name.substr(4)) >= c.n_layer || has(".attn_output.weight") || has(".ssm_out.weight")) return {};   // these two read whole rows of heads
+    else if (has(".ffn_gate_exps.weight") || has(".ffn_up_exps.weight") || has(".ffn_down_exps.weight")) s = {1, t.ne[1]};
+    else if (has(".attn_") || has(".ssm_")) s = ts_slice(c, t);
+    s.same = true;
+    return s;
+}
+
 // what rank 0 owns
 struct TsGroup {
     TsComm comm;
@@ -156,6 +186,16 @@ struct TsGroup {
     bool inside = false;   // a fanned-out call is running: its inner calls (prefill -> forward_n -> ..) stay local
     TsGroup(int a, int b) : comm(a, b) {}
 };
+
+// the row split's config of a rank: half the attention and GDN heads (each with its own KV rows and state), the rest whole
+static QwenConfig rs_config(const QwenConfig & c0) {
+    QwenConfig c = c0;
+    for (int * v : {&c.n_head, &c.n_head_kv, &c.ssm_k_heads, &c.ssm_v_heads, &c.ssm_inner}) {
+        if (*v % 2) throw std::runtime_error("row split: an odd head count");
+        *v /= 2;
+    }
+    return c;
+}
 
 // the half-width config of a rank; throws when a dimension does not halve
 static QwenConfig ts_config(const QwenConfig & c0) {

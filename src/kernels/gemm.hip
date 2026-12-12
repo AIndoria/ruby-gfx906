@@ -1381,10 +1381,13 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
         static const int ks_env = getenv("G9_GEMM_KS") ? atoi(getenv("G9_GEMM_KS")) : -1;
         static int slots = 0;
         if (!slots) { int dev = 0, cu = 60; (void) hipGetDevice(&dev); (void) hipDeviceGetAttribute(&cu, hipDeviceAttributeMultiprocessorCount, dev); slots = 2 * cu; }
-        const int nsl = (int) (K / 128), tk = tune_get(TUNE_GKS, g.w[0]->L.type, N, K);
+        int64_t Nf = 0;   // the whole matrices' rows (row split: a cut one sums in the same order)
+        for (int j = 0; j < g.n; ++j) Nf += g.w[j]->L.Nf();
+        const int64_t gf = (Nf + 127) / 128;
+        const int nsl = (int) (K / 128), tk = tune_get(TUNE_GKS, g.w[0]->L.type, Nf, K);
         if (tk >= 1) ks = tk;
         else if (ks_env >= 1) ks = ks_env;
-        else while ((int64_t) gx * gy * ks < 2 * slots && ks < 16 && nsl / (2 * ks) >= 2) ks *= 2;
+        else while (gf * gy * ks < 2 * slots && ks < 16 && nsl / (2 * ks) >= 2) ks *= 2;
         ks = std::max(1, std::min(ks, std::min(nsl, 16)));
         if (ks > 1) { const int spl = (nsl + ks - 1) / ks; kc = spl * 128; ks = (nsl + spl - 1) / spl; }
     }

@@ -111,6 +111,10 @@ int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool k
     {
         auto p = fit_qwen(f, c, load_mtp, kv_q8, ckpt_per_slot, mtp_path);
         p.weights += fit_extra;
+        if (const char * rs = getenv("G9_RSPLIT"); rs && *rs)   // row split: each card holds half the rows of the trunk's routed experts and of the head
+            for (auto & t : f.tensors())
+                if (t.name == "output.weight" || (t.name.rfind("blk.", 0) == 0 && std::stoi(t.name.substr(4)) < c.n_layer && t.name.find("_exps.weight") != std::string::npos))
+                    p.weights -= mat_bytes(t) / 2;
         return fit_ctx(p, n_ctx, ctx_given, n_slots, model_path);
     }
     // layer split: layers [0, K) on card far, the rest and the head on card home. Checkpoints are kept in host RAM

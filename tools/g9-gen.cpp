@@ -252,7 +252,7 @@ int main(int argc, char ** argv) {
         for (; n < n_gen; ++n) {
             int32_t t;
             if (sp.temp <= 0) { float v; m.topk_rows(lg, 0, 1, 1, &t, &v); }
-            else { G9_CK(hipMemcpy(row.data(), lg, row.size() * 4, hipMemcpyDeviceToHost)); t = smp.sample(row.data()); smp.accept(t); }
+            else { m.row_to_host(lg, row.data()); t = smp.sample(row.data()); smp.accept(t); }
             if (tx.is_eog(t)) break;
             const std::string pc = tx.piece(t);
             out += pc; fputs(pc.c_str(), stdout); fflush(stdout);
@@ -366,7 +366,7 @@ int main(int argc, char ** argv) {
             m.forward_n(&toks[s], n);
             G9_CK(hipStreamSynchronize(m.stream()));
             for (int i = 0; i < n; ++i) {
-                G9_CK(hipMemcpy(row.data(), m.logits_n(i), (size_t) V * 4, hipMemcpyDeviceToHost));
+                m.row_to_host(m.logits_n(i), row.data());
                 int nb = 0;
                 for (int v = 0; v < V; ++v) if (row[v] != la[s + i][v]) { ++nb; md = std::max(md, (double) std::fabs(row[v] - la[s + i][v])); }
                 bad += nb != 0; ++cols;

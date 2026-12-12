@@ -386,7 +386,7 @@ private:
         if (tx->is_eog(t)) { out.finish = "stop"; S.done = true; return false; }
         if (row && j.r.logprobs >= 0) {   // only when the request asks: the row to the host, then its log-softmax
             std::vector<float> lg(m_->n_vocab());
-            G9_CK(hipMemcpy(lg.data(), row, lg.size() * 4, hipMemcpyDeviceToHost));
+            m_->row_to_host(row, lg.data());
             out.lps.push_back(token_logprob(lg.data(), (int) lg.size(), t, j.r.logprobs));
         }
         out.text += tx->piece(t, std::binary_search(j.r.keep.begin(), j.r.keep.end(), t));
@@ -425,7 +425,7 @@ private:
     // the 64 best tokens of logits row `row` (device) that the tool-call grammar allows
     int allowed_row(Slot & S, const float * row, std::vector<int32_t> & ki, std::vector<float> & kv) {
         std::vector<float> lg(m_->n_vocab());
-        G9_CK(hipMemcpy(lg.data(), row, lg.size() * 4, hipMemcpyDeviceToHost));
+        m_->row_to_host(row, lg.data());
         ki.resize(64); kv.resize(64);
         return S.smp->topk_allowed(lg.data(), 64, ki.data(), kv.data());
     }
@@ -448,7 +448,7 @@ private:
             t = S.smp->sample_topk(ki.data(), kv.data(), K);
         } else {
             std::vector<float> lg(m.n_vocab());
-            G9_CK(hipMemcpy(lg.data(), row, lg.size() * 4, hipMemcpyDeviceToHost));
+            m.row_to_host(row, lg.data());
             t = S.smp->sample(lg.data());
         }
         t = constrain(S, t, row);
@@ -761,7 +761,7 @@ private:
                 if (K) t = S.smp->sample_topk(&ki[(size_t) r * K], &kv[(size_t) r * K], K);
                 else {
                     lg.resize(V);
-                    G9_CK(hipMemcpy(lg.data(), row, (size_t) V * 4, hipMemcpyDeviceToHost));
+                    m.row_to_host(row, lg.data());
                     t = S.smp->sample(lg.data());
                 }
                 return constrain(S, t, row);

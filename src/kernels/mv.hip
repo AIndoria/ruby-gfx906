@@ -298,9 +298,9 @@ std::string tune_dump() {
 
 static int waves_for(const V4Layout & L) {
     static const int64_t target = getenv("G9_WAVES") ? atoi(getenv("G9_WAVES")) : 960;   // total waves per matvec
-    const int64_t want = (target + L.n_rg - 1) / L.n_rg;
+    const int64_t want = (target + L.rgf() - 1) / L.rgf();
     int64_t S = std::min<int64_t>(8, std::max<int64_t>(1, want));
-    const int tv = tune_get(TUNE_MV_S, L.type, L.N, L.K);
+    const int tv = tune_get(TUNE_MV_S, L.type, L.Nf(), L.K);
     if (tv > 0) S = std::min(tv, 8);
     S = std::min<int64_t>(S, std::max<int64_t>(1, L.nsb()));
     return (int) S;
@@ -387,9 +387,9 @@ void mv_set_multi(bool on) {
 int mv_splits(const DevMat & W) {
     const V4Layout & L = W.L;
     if (L.row) return 1;
-    const int tv = tune_get(TUNE_KS, L.type, L.N, L.K);   // callers size the partials from this (<= 16)
+    const int tv = tune_get(TUNE_KS, L.type, L.Nf(), L.K);   // callers size the partials from this (<= 16)
     if (tv > 0) return std::min(tv, 16);
-    if (L.n_rg >= 30) return 1;                       // enough row groups to fill the card
+    if (L.rgf() >= 30) return 1;                       // enough row groups to fill the card
     const int S = waves_for(L);
     return (int) std::max<int64_t>(1, std::min<int64_t>(16, L.nsb() / S));
 }

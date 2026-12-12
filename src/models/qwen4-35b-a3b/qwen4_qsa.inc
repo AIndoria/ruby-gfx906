@@ -647,6 +647,6 @@ bool Qwen35::q4_attn(int il, const int pos4[4], int nt, int pbase) {
         k_qsa_topk<<<ng, 1024, 0, st_>>>(qsc_.as<float>(), qsa_ldsc_, t0, P, qsa_kb_, qsel_.as<int>(), qsa_ldsel_);
         qsa_attn_q(il, s0 + g0, 0, ng);
     }
-    mv(L(il, "attn_output.weight"), ao_.as<float>(), (int64_t) nh * hd, t_.as<float>(), nt);
+    out_attn(il, nt);
     return true;
 }

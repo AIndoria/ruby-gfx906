@@ -63,6 +63,7 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | `G9_DFLASH_W` | unset | With `G9_DFLASH`: always check this many drafts (1 to 7) instead of the number expected to pay. | A/B. | debug |
 | `G9_PLE_PF` | `1` | Qwen4: before each decode step, ask the kernel to read the n-gram table rows the step needs (`madvise(MADV_WILLNEED)`), so a row that has left the page cache is read in parallel. `0` skips the call. Same output. | ZFS hosts, or any host where `madvise` is slow and RAM holds the table (11.5 GB for UD-Q4_K_XL): `0` gave +2 to 5 % decode there (found by wlatic in PR 14). Keep `1` if RAM is tight: a table that has left RAM then costs up to 5 ms a token. | opt-in |
 | `G9_QSA` | `1` | Qwen4: `0` turns off the QSA block selection past 2051 tokens (the old behaviour: long prompts stop with an error). | A/B. | debug |
+| `G9_VERIFY_B` | 1 | Qwen4: a draft check reads the mixer and router weights once for all its columns, as several slots' steps do (same numbers). `0`: once a column. | A/B only. | default |
 | `G9_QSA_QG` | `64` | Qwen4 QSA prefill: query tokens scored and selected per group. | Tuning prefill memory. | debug |
 
 ## Prefill (GEMM path)
@@ -156,6 +157,7 @@ See [multi-gpu.md](multi-gpu.md). With Docker, pass them with `-e`.
 |---|---|---|---|---|
 | `G9_SPLIT` | unset | Layer split: `far,home` or `far,home:K`. Card `far` holds layers 0 to K-1, card `home` the rest and the output head; without `K` Ruby picks it from the free memory of both cards. Replies are identical to one card. Qwen3.8 and Qwen4. | Two cards: a model or context that does not fit one, long prompts, several chats at once. Two 16 GB cards. | opt-in |
 | `G9_TSPLIT` | unset | Tensor split: `a,b`, half of every layer on each card, the halves added after each layer. Qwen3.8-27B only (refused on Qwen4 in 2.0: replies under several slots differed from solo ones, and one slot was slower than one card). No separate MTP head file; at most 4 slots. Excludes `G9_SPLIT`. | Faster single-chat decode on Qwen3.8-27B with two cards. | opt-in |
+| `G9_RSPLIT` | unset | Row split, Qwen4 only: `a,b`, half of the attention and GDN heads, of every expert's rows and of the output head on each card, the halves exchanged whole. Replies are identical to one card. Works with `--mtp-file` and several slots. Not with `G9_SPLIT`, `G9_TSPLIT`, `--cards` or the DFlash2 drafter. | One chat on two cards (docs/multi-gpu.md has the measured figures). | opt-in |
 | `G9_SPLIT_PIPE` | `1` | Layer split with 2 or more active requests: two groups in flight, so both cards work at once. `0`: off. | A/B only. | default |
 | `G9_CARDS` | unset | `a,b`: the whole model on each of these cards, each with its share of the slots; a request runs on one card. Same as `--cards`. Excludes `G9_SPLIT` and `G9_TSPLIT`. | Two cards, several chats or agents at once, a model that fits one card. | opt-in |
 | `G9_CARDS_SHARE` | `3000` | `--cards`: how many prompt tokens a request already running on a card counts for when the next one is placed. Higher: chats move to the free card sooner. | Tuning. | debug |

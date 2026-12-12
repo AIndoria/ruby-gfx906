@@ -63,6 +63,20 @@ enough that reading the prompt again on the other one is faster (`G9_CARDS_SHARE
 - One chat alone runs at one card's speed, and so does reading one long prompt (the layer split reads it faster).
 - Qwen3.8-27B and Qwen4-35B-A3B; only Qwen4 has been tested. Not together with `G9_SPLIT` or `G9_TSPLIT`.
 
+## Row split (`G9_RSPLIT`, opt-in, Qwen4)
+
+```
+docker run ... -e G9_RSPLIT=0,1 ...         # Qwen4-35B-A3B: both cards work on every token
+```
+
+Both cards run every layer together. Each matrix is cut by its output rows and each card keeps half of the attention and
+GDN heads, so every number is computed on one card with the one-card arithmetic and the halves are exchanged whole: the
+replies are the one-card replies, byte for byte. The small hyper-connection mixers, the router, the shared experts and the
+MTP block's experts run on both cards. The exchange goes through host memory, no peer-to-peer copies.
+
+- Qwen4-35B-A3B only; works with the separate MTP head file and with several slots.
+- Not together with `G9_SPLIT`, `G9_TSPLIT`, `--cards` or the DFlash2 drafter.
+
 ## Tensor split (opt-in)
 
 ```

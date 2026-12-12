@@ -76,6 +76,7 @@ public:
     // pos4: M-RoPE (t, h, w, e) position; nullptr = text (all four = n_past). Returns device logits.
     const float * decode(int token, const float * embd = nullptr, const int * pos4 = nullptr);
     void logits_to_host(float * out) const;         // n_vocab floats, synchronous
+    void row_to_host(const float * row, float * out) const;   // a logits row of decode / forward_n / mtp (n_vocab floats), synchronous
     // the K (1..64) largest logits, ids and values, largest first (equal values: lower id first), synchronous
     void topk_to_host(int K, int32_t * ids, float * vals);
     hipStream_t stream() const { return st_; }
@@ -83,6 +84,7 @@ public:
     int split() const { return split_; }
     // two-card tensor split (G9_TSPLIT=a,b; tsplit.inc): this object is card a's half and drives card b's. 0 / 1 rank
     bool tsplit() const { return ts_ != nullptr; }
+    bool rsplit() const { return rs_; }
 
     // ---- multi-token forward (MTP verify, chunked prefill) and the MTP head (ruby)
     static constexpr int NMAX = 8;                  // tokens a forward_n (MTP draft depth <= 4, DFlash2 7 drafts)
@@ -165,11 +167,22 @@ public:
 
 private:
     // ---- tensor split. ts_ (rank 0 only) holds the other rank; comm_ is set on both
-    struct TsRankArg { TsComm * comm; int rank, dev; };
+    struct TsRankArg { TsComm * comm; int rank, dev; bool rs; };
     Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o, const TsRankArg * peer_of);
     std::unique_ptr<TsGroup> ts_;
     TsComm * comm_ = nullptr;
     int ts_rank_ = 0, ts_dev_ = 0;
+    DevBuf rsj_;                           // row split: both cards' head outputs, joined
+    void out_gdn(int il, int nt);          // ssm_out on the GDN heads' q8_1 output (q8b_) -> t_
+    void out_gdn_f(int il, int nt);        // the same from fp32 (gn_)
+    void out_attn(int il, int nt);         // attn_output on ao_ -> t_
+    bool rs_ = false;                      // row split (G9_RSPLIT; qwen4_rsplit.inc): block outputs are whole on both cards
+    DevBuf rs_bar_;                        // its kernels' grid barrier counter, and the next arrival round
+    unsigned rs_gen_ = 0;
+    bool q4_moe_rs(int il, int nt);
+    // row split: the lm head's rows are cut too; each card has its half of every logits row, at its place in the row
+    void rs_lm(const float * x, float * out, int nt);
+    void rs_row(bool mtp, int64_t off, float * out) const;     // this card's half of a row -> its place in out
     bool ts_fan() const;                   // a public call to run on both ranks
     template <class F> auto ts_run(F f);   // f(rank 1) on the worker thread, f(*this) here
     void ts_sum(float * x, size_t n);      // the two ranks' partial block outputs, added (no-op without tensor split)

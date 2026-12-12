@@ -185,8 +185,7 @@ void Qwen35::q4_gdn_b(int il, const int * slots, int B) {
         kb<<<dim3(H, B), 512, 0, st_>>>(tab, (const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0), E / 32, (int64_t) Wa.L.row_bytes,
             Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkv, qs, Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), zb, zs,
             Vv(L(il, "ssm_norm.weight")), gn_.as<float>(), SI, (block_q8_1 *) q8b_.p, Hk, c.eps, 1.0f / sqrtf((float) SV));
-        const DevMat & Wo = M(L(il, "ssm_out.weight"));
-        mv_q8(Wo, 0, q8b_.p, Wo.L.K / QK8, t_.as<float>(), Wo.L.N, B, st_);
+        out_gdn(il, B);
         return;
     }
     const int keep = slot_;
@@ -201,8 +200,7 @@ void Qwen35::q4_gdn_b(int il, const int * slots, int B) {
             (block_q8_1 *) q8b_.p + (size_t) b * (SI / 32), Hk, c.eps, 1.0f / sqrtf((float) SV));
     }
     use_slot(keep);
-    const DevMat & Wo = M(L(il, "ssm_out.weight"));
-    mv_q8(Wo, 0, q8b_.p, Wo.L.K / QK8, t_.as<float>(), Wo.L.N, B, st_);
+    out_gdn(il, B);
 }
 
 // attention layer il for the B columns: q / k / v (and the indexer's k_proj) over B columns, then per column on its slot
@@ -299,7 +297,7 @@ void Qwen35::q4_attn_b(int il, const int * slots, int B) {
         k_attn_combine<1, 16><<<dim3(B * nh, 4), 1024, 0, st_>>>(qpart_.as<float>(), gate_.as<float>(), ao_.as<float>(), QSA_NCH, B * nh);
     }
     if (dense && !q4_attn_dense_b(il, slots, B)) throw std::runtime_error("qwen4: batched attention");
-    mv(L(il, "attn_output.weight"), ao_.as<float>(), (int64_t) c.n_head * hd, t_.as<float>(), B);
+    out_attn(il, B);
 }
 
 // q4_attn_col's dense path for B columns (prep, split, combine as one launch each)
