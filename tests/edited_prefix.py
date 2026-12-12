@@ -1,4 +1,10 @@
-"""Check one idle, single-slot g9-server with its loaded model. Pass the server's base URL."""
+"""Check one idle, single-slot g9-server with its loaded model. Pass the server's base URL.
+
+A prompt whose last message was edited, sent again, or continued must get the reply a fresh read of it gives.
+Where a prompt is cut into prefill chunks changes the last bits of a batched prefill (Qwen4's greedy text can follow
+them), so each reference is read with the cuts of the warm request: the edited prompt fresh (its own before-the-edit
+checkpoint is where the warm one restores), the continued one after a fresh read of the turn before it.
+--reuse no: the server runs without --edit-checkpoint. The edited prompt is then read from the start."""
 import argparse
 import json
 from urllib.request import Request, urlopen
@@ -7,6 +13,7 @@ from urllib.request import Request, urlopen
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("url")
+    parser.add_argument("--reuse", choices=("yes", "no"), default="yes", help="yes: the server runs with --edit-checkpoint")
     args = parser.parse_args()
     base = args.url.rstrip("/")
     with urlopen(base + "/v1/models", timeout=30) as response:
@@ -26,6 +33,10 @@ def main():
     def user(text):
         return [{"role": "user", "content": text}]
 
+    def edit_cut(count):   # CheckpointStore::prefill's checkpoint before the editable end of a prompt of count tokens
+        end = count - 1
+        return end // 2 if end < 256 else (end // 128 - 1) * 128
+
     def reference(messages):
         # A short intervening request overwrites the live slot. The template may still share its header.
         _, reset_tokens, _ = send(user("Reset."), max_tokens=1)
@@ -42,10 +53,11 @@ def main():
         _, prime_count, _ = send(a)
         warm, _, warm_timing = send(b)
         reused = warm_timing["cache_n"]
-        minimum = max(1, prime_count // 3)
-        if lines == 1024:
-            minimum = min(prime_count, count) - 256
-        assert minimum <= reused < min(prime_count, count), ("edited", reused, minimum)
+        if args.reuse == "yes":
+            assert edit_cut(prime_count) == edit_cut(count), ("the two prompts are cut at different points", prime_count, count)
+            assert reused == edit_cut(count), ("edited", reused, edit_cut(count))
+        else:
+            assert reused < edit_cut(count), ("edited", reused, "reuse without --edit-checkpoint")
         assert warm == control, ("edited reply differs from reference", warm, control)
         same, _, repeat_timing = send(b)
         exact = repeat_timing["cache_n"]
@@ -54,7 +66,9 @@ def main():
         warm_append, _, append_timing = send(follow)
         appended = append_timing["cache_n"]
         assert appended >= count - 1, ("appended", appended, count)
-        control_append, _, _ = reference(follow)
+        reference(b)
+        control_append, _, control_append_timing = send(follow)
+        assert control_append_timing["cache_n"] == appended, ("appended reference", control_append_timing["cache_n"], appended)
         assert warm_append == control_append, ("appended reply differs from reference", warm_append, control_append)
         print(f"{lines} log entries: {reused}/{count} reused after edit, {exact} on repeat, "
               f"{appended} on append. Prefill {control_timing['prompt_ms']:.0f} ms reference, "
