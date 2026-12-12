@@ -101,6 +101,22 @@ while read -r name dir file env; do
   if [ ! -s "$OUT/G-$name-text-cur.txt" ]; then res G.$name.greedy FAIL "no text (G-$name-text-cur.err)"
   elif cmp -s "$OUT/G-$name-text-cur.txt" "$OUT/G-$name-text-prev.txt"; then res G.$name.greedy PASS "128 greedy tokens equal to the previous release"
   else res G.$name.greedy FAIL "greedy text differs from the previous release (G-$name-text-*.txt)"; fi
+  if [[ $name == qwen* ]]; then   # under 26 tokens a prompt is read by the draft-check path, in passes of up to 8 tokens
+    k=0; bad=
+    for q in "The capital of France is" "Water boils at a lower temperature on a mountain because the air" "def fibonacci(n):"; do k=$((k + 1))
+      for w in cur prev; do gen $w "$M" -p "$q" --temp 0 -n 48 --mtp 0 > "$OUT/G-$name-short$k-$w.txt" 2> "$OUT/G-$name-short$k-$w.err"; done
+      [ -s "$OUT/G-$name-short$k-cur.txt" ] && cmp -s "$OUT/G-$name-short$k-cur.txt" "$OUT/G-$name-short$k-prev.txt" || bad="$bad $k"
+    done
+    [ -z "$bad" ] && res G.$name.short-prompts PASS "3 prompts under 26 tokens: 48 greedy tokens equal to the previous release" \
+                  || res G.$name.short-prompts FAIL "text of short prompt$bad differs from the previous release (G-$name-short*.txt)"
+  fi
+  if [ $name = qwen4 ]; then
+    layer G "a prompt read between two parts of another: $name"
+    if srv_start "$name-G-nest" "$(dirname "$M")" "$(basename "$M")" $env G9_OVERLAP=0 SLOTS=4 CTX=16384; then
+      read -r st detail < <(timeout 200 python3 -I "$T/nested_read.py" $PORT "$T/longprompt.txt" 2>&1 | tail -1); [ "$st" = PASS ] || st=FAIL; res G.$name.nested-read $st "$detail"
+    else res G.$name.nested-read FAIL "server did not come up"; fi
+    srv_stop "$name-G-nest"; gpu_clean "after $name G nest"
+  fi
   if [ $name = inkling ]; then res G.$name.check-n PASS "n/a: Inkling decodes one token a step (g9-gen: plain decode and --check-pf only)"; else
   gen cur "$M" -p "$P" --check-n > "$OUT/G-$name-checkn.txt" 2>&1
   r=$(grep -oE 'check-n:.*' "$OUT/G-$name-checkn.txt" | head -1)

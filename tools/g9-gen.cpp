@@ -355,14 +355,14 @@ int main(int argc, char ** argv) {
         m.prefill(toks.data(), (int) toks.size(), false, all.data());
         return check_pf(la, all, V);
     }
-    if (check_n) {   // decode() logits of every prompt position vs forward_n chunks of 4 with alternating partial commits
+    if (check_n) {   // decode() logits of every prompt position vs forward_n chunks of every width 2 .. NMAX with alternating partial commits
         std::vector<std::vector<float>> la;
         std::vector<float> row(V);
         for (int32_t t : toks) { m.decode(t); m.logits_to_host(row.data()); la.push_back(row); }
         m.reset();
         size_t s = 0; int it = 0, bad = 0, cols = 0; double md = 0;
         while (s < toks.size()) {
-            const int n = (int) std::min<size_t>(4, toks.size() - s);
+            const int n = (int) std::min<size_t>(NM - it % (NM - 1), toks.size() - s);   // 8, 7, .. 2, 8, ..
             m.forward_n(&toks[s], n);
             G9_CK(hipStreamSynchronize(m.stream()));
             for (int i = 0; i < n; ++i) {
