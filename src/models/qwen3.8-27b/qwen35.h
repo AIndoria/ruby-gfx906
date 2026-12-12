@@ -82,6 +82,7 @@ public:
 
     // ---- multi-token forward (MTP verify, chunked prefill) and the MTP head (ruby)
     static constexpr int NMAX = 5;                  // tokens a forward_n (draft depth <= 4)
+    static constexpr int VMAX = 6;                  // columns a verify_batch (2 slots x 3); the saved GDN rows hold this many
     // feed n (1..NMAX) tokens at positions n_past .. n_past + n - 1 WITHOUT committing the recurrent state: logits
     // of every token (logits_n(i), device), the output-normed hidden of every token (h_n(i), device); KV rows are
     // written for all n. Per token the arithmetic is decode()'s, so the logits match decode() bit for bit.
@@ -138,7 +139,7 @@ public:
     size_t reader_bytes() const { return scratch_b_ + ((size_t) 1 << 30); }   // what a reader allocates (its buffers + the GEMMs')
     void set_cus(int n);                   // the stream runs on the card's first n CUs (0: all); waits for the old stream
     bool card_shared = false;              // another stream runs kernels: no kernel that needs all its blocks resident at once
-    // MTP verify for S slots in one pass (qwen4, one card): C tokens a slot (toks [S][C]), S * C <= NMAX columns. Column
+    // MTP verify for S slots in one pass (qwen4, one card): C tokens a slot (toks [S][C]), S * C <= VMAX columns. Column
     // g C + i is slots[g]'s token i: logits_n() / h_n() of it are forward_n's. Then one commit_col a slot (a of its C
     // tokens), in any order, before any other step.
     bool can_verify_batch(int S, int C) const;

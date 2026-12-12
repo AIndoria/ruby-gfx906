@@ -2475,7 +2475,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
             conv_[il].alloc((size_t) c.conv_dim() * (c.ssm_conv - 1) * 4 * 2);   // ping-pong halves (k_gdn_head; the old path uses half 0)
         }
     }
-    const size_t E = c.n_embd, F = c.n_ff, NM = NMAX;
+    const size_t E = c.n_embd, F = c.n_ff, NM = std::max((int) NMAX, (int) VMAX);
     size_t free0 = 0, tot0 = 0;
     G9_CK(hipMemGetInfo(&free0, &tot0));
     pm_ = getenv("G9_PCHUNK") ? atoi(getenv("G9_PCHUNK")) : o.prefill_chunk;
@@ -2625,7 +2625,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
 
 int Qwen35::build_commit_table(const std::vector<DevBuf> & ssm, const std::vector<DevBuf> & conv, DevBuf & cl, int lo, int hi) {
     const QwenConfig & c = c_;
-    const size_t SV = c.ssm_state, H = c.ssm_v_heads, Hk = c.ssm_k_heads, NM = NMAX;
+    const size_t SV = c.ssm_state, H = c.ssm_v_heads, Hk = c.ssm_k_heads, NM = std::max((int) NMAX, (int) VMAX);
     std::vector<GdnCommitL> tab;
     int r = 0;
     for (int il = 0; il < c.n_layer; ++il) {
@@ -3211,7 +3211,7 @@ void Qwen35::layer_gdn_n(int il, int nt, const int * slots, int C) {
     // C + inner apart, z after each row's qkv. G9_QKVZ_N=0: two matvecs into qkvs (conv_dim apart) and z_
     static const bool qzn = !getenv("G9_QKVZ_N") || atoi(getenv("G9_QKVZ_N")) != 0;
     const DevMat * Wm = c.qwen4 && qzn ? q4_qkvz_mat(il) : nullptr;
-    if (Wm && qkvs_per_ < (size_t) NMAX * Wm->L.N) Wm = nullptr;
+    if (Wm && qkvs_per_ < (size_t) std::max((int) NMAX, (int) VMAX) * Wm->L.N) Wm = nullptr;
     int64_t qst = c.conv_dim(), zst = (int64_t) H * SV;
     float * zp = z_.as<float>();
     if (Wm) {
@@ -3232,7 +3232,7 @@ void Qwen35::layer_gdn_n(int il, int nt, const int * slots, int C) {
     if (!(fuse_ && Wa.L.row && Wb.L.row && (fq8 || fbf || ff32) && SV == 128 && c.ssm_conv <= 8))
         throw std::runtime_error("qwen35: forward_n needs the fused GDN head (ROW alpha, beta)");
     const size_t half = (size_t) c.conv_dim() * (c.ssm_conv - 1);
-    const int NM = NMAX;
+    const int NM = std::max((int) NMAX, (int) VMAX);
     if (nb && !slots) {
         auto * kb = (ff32 ? k_gdn_head_nb<128, 2, NMAX> : fbf ? k_gdn_head_nb<128, 1, NMAX> : k_gdn_head_nb<128, 0, NMAX>);
         kb<<<H, 512, 0, st_>>>(nt, (const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0), E / 32, (int64_t) Wa.L.row_bytes,
@@ -3684,7 +3684,7 @@ void Qwen35::commit_col(int s, int col, int a) {
     use_slot(s);
     DevBuf & cl = vcl_[{s, col}];
     if (!cl.p) {
-        const size_t SV = c.ssm_state, Hv = c.ssm_v_heads, Hk = c.ssm_k_heads, NM = NMAX;
+        const size_t SV = c.ssm_state, Hv = c.ssm_v_heads, Hk = c.ssm_k_heads, NM = std::max((int) NMAX, (int) VMAX);
         std::vector<GdnCommitL> tab;
         for (int il = 0, r = 0; il < c.n_layer; ++il) {
             if (!c.is_recr[il]) continue;

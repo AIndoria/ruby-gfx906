@@ -116,7 +116,7 @@ const float * Qwen35::q4_decode_batch(const int * slots, const int32_t * toks, i
 
 bool Qwen35::can_verify_batch(int S, int C) const {
     static const bool on = !getenv("G9_MTP_BATCH") || atoi(getenv("G9_MTP_BATCH")) != 0;
-    return on && c_.qwen4 && mtp_on_ && S * C <= NMAX && !split_ && !ts_ && !comm_ && (!kvh_ || qsa_S_ >= C * qsa_kb_);
+    return on && c_.qwen4 && mtp_on_ && S * C <= VMAX && !split_ && !ts_ && !comm_ && (!kvh_ || qsa_S_ >= C * qsa_kb_);
 }
 
 // decode_batch's pass with C columns a slot: every per-column launch takes row n_past + i of its slot (the KV and indexer

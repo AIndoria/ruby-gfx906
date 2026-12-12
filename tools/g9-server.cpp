@@ -736,7 +736,9 @@ private:
         S.pt.assign(d.begin(), d.begin() + a); S.pt.push_back(nxt);
     }
 
-    // one draft for each of 2 slots, both verified in one pass (Qwen35::verify_batch)
+    // 1 or 2 drafts for each of 2 slots, both verified in one pass (Qwen35::verify_batch, 4 or 6 columns). A slot's second
+    // draft is made while its first one's top-1 logit leads the top-2 by G9_PAIR_GAP (< 0: never); the pass has 3 columns a
+    // slot when either has two (the other's third column is a filler that is never accepted)
     bool can_pair(const std::vector<int> & act, const std::vector<int> & mt) {
         if (act.size() != 2 || mt.size() != 2 || !m_->can_verify_batch(2, 2)) return false;
         for (int s : act) if ((int) S_[s].cur.size() + 4 >= n_ctx_) return false;
@@ -746,19 +748,31 @@ private:
         Qwen35 & m = *m_;
         stash();
         std::vector<int32_t> d[2], in;
+        static const float gap2 = getenv("G9_PAIR_GAP") ? (float) atof(getenv("G9_PAIR_GAP")) : 1.0f;
+        const bool deep = gap2 >= 0 && mtp_d_ >= 2 && m.can_verify_batch(2, 3);
         for (int g = 0; g < 2; ++g) {
             Slot & S = S_[sl[g]];
             m.use_slot(sl[g]);
             if ((int) S.pt.size() > Qwen35::NMAX) feed_pairs(sl[g], Qwen35::NMAX);
             const int np = (int) S.pt.size();
             d[g].resize(1);
-            float v;
+            float v[2];
+            int32_t t[2];
             m.mtp_vocab = S.ctl.draft_vocab();
-            m.topk_rows(m.mtp(S.ph, S.pt.data(), np, m.n_past() - np + 1, true), 0, 1, 1, &d[g][0], &v, m.mtp_nlog());
-            in.push_back(S.y); in.push_back(d[g][0]);
+            m.topk_rows(m.mtp(S.ph, S.pt.data(), np, m.n_past() - np + 1, true), 0, 1, 2, t, v, m.mtp_nlog());
+            d[g][0] = t[0];
+            if (deep && v[0] - v[1] >= gap2) {
+                m.topk_rows(m.mtp(m.mtp_h(), t, 1, m.n_past() + 1, true), 0, 1, 1, &t[1], v, m.mtp_nlog());
+                d[g].push_back(t[1]);
+            }
         }
-        m.verify_batch(sl.data(), 2, in.data(), 2);
-        for (int g = 0; g < 2; ++g) settle(sl[g], d[g], 1, d[g][0], 0, 2 * g);
+        const int C = 1 + (int) std::max(d[0].size(), d[1].size());
+        for (int g = 0; g < 2; ++g) {
+            in.push_back(S_[sl[g]].y);
+            for (int k = 0; k + 1 < C; ++k) in.push_back(k < (int) d[g].size() ? d[g][k] : d[g].back());
+        }
+        m.verify_batch(sl.data(), 2, in.data(), C);
+        for (int g = 0; g < 2; ++g) settle(sl[g], d[g], (int) d[g].size(), d[g][0], 0, C * g);
     }
 
     // pairs still in the model's h rows to their slot's own buffer: before any model call for another slot
