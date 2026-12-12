@@ -600,6 +600,9 @@ private:
         if (getenv("G9_DFLASH_LOG") && S.sw.n[0] + S.sw.n[1])   // the slot's last reply
             fprintf(stderr, "g9-server: drafts: mtp %ld cycles %.0f tok/s, dflash2 %ld cycles %.0f tok/s, %ld switches\n", S.sw.n[0], 1e3 * S.sw.rate(0), S.sw.n[1], 1e3 * S.sw.rate(1), S.sw.n_sw);
         S.sw = DraftSwitch();
+        if (getenv("G9_LOOKUP_LOG")) for (int b = 0; b < LookupCtl::NB; ++b)
+            fprintf(stderr, "g9-server: lookup, match length %d: head %ld cycles %.0f tok/s, lookup %ld cycles %.0f tok/s\n", b,
+                    lkc_.arm[b][0].n, 1e3 * lkc_.arm[b][0].rate(), lkc_.arm[b][1].n, 1e3 * lkc_.arm[b][1].rate());
         S.ctl.init(mtp_d_, m.cfg().qwen4 && spec_on, draft_vocab);
         S.ctl.toks(T.begin(), T.end());
         S.ph = m.hpend();
@@ -672,6 +675,13 @@ private:
         // below are unchanged (greedy: plain decode's text; sampled: draft k kept with p(draft), else a draw without it)
         const int nh = (int) S.cur.size() + 1;
         int ng = ctl.lookup([&](int i) { return i < nh - 1 ? S.cur[i] : S.y; }, nh, nd.data(), LKMAX);
+        static const bool lk_on = !getenv("G9_LOOKUP") || atoi(getenv("G9_LOOKUP")) != 0;
+        int lc = 0, lb = -1;   // a long match (LookupCtl): its tokens, its length's bucket
+        const auto lt0 = clk::now();
+        if (lk_on && ng == 0 && ctl.ngk == 0 && m.cfg().qwen4) {
+            const int len = LookupCtl::find([&](int i) { return i < nh - 1 ? S.cur[i] : S.y; }, nh, nd.data(), NM - 1, lc);
+            if (len > 0 && lc > 0 && m.n_past() + lc + 1 < n_ctx_) lb = LookupCtl::bucket(len);
+        }
         if (ng > 0 && m.n_past() + ng + 1 >= n_ctx_) ng = 0;
         const bool d0 = ng == 0 || ctl.mtp_first();
         m.mtp_vocab = ctl.draft_vocab();
@@ -679,6 +689,8 @@ private:
         bool more = d0 ? draft(lgd, 0) : false;
         const int32_t md0 = d0 ? d[0] : -1;
         ng = ctl.take(ng, nd.data(), md0);
+        if (lb >= 0 && nd[0] != md0) lb = -1;   // the head disagrees: no offer
+        if (lb >= 0 && lkc_.pick(lb)) ng = lc;
         if (ng > 0) std::copy(nd.begin(), nd.begin() + ng, d.begin());
         int dd = ng > 0 ? ng : 1;
         for (int k = 1; ng == 0 && k < std::min(Dmax, ctl.mtp_depth()) && more; ++k, ++dd) {
@@ -689,8 +701,11 @@ private:
         in[0] = S.y;
         for (int k = 0; k < D; ++k) in[k + 1] = d[k];
         m.forward_n(in.data(), D + 1);
+        const long acc0 = out.accepted;
         settle(s, d, D, md0, ng, -1);
+        if (lb >= 0) lkc_.seen(lb, ng > 0, (int) (out.accepted - acc0) + 1, std::chrono::duration<double, std::milli>(clk::now() - lt0).count());
     }
+    LookupCtl lkc_;   // lookup or head drafts, by measured rate, over all replies
     // one cycle on a DFlash2 block: the w of its 7 drafts that promise the most tokens a ms (dfl_ctl.h), or the lookup's
     // drafts when they start like the block and go further. The MTP pairs are kept for the head (as plain steps do).
     void dfl_cycle(int s) {

@@ -2,7 +2,25 @@
 
 Ruby 2.1: see the [release notes](https://github.com/G0ldd1/ruby-gfx906/releases) and the README.
 
-## Next
+## 2.1.1
+
+**One chat on two cards** (`G9_RSPLIT=0,1`, opt-in, Qwen4-35B-A3B): both cards work on every token, and one chat is now
+faster on two cards than on one. Each matrix is cut by its output rows and the halves are exchanged whole, so the replies
+are the one-card replies, byte for byte. Prompts are read by both cards too. See [docs/multi-gpu.md](docs/multi-gpu.md).
+
+**The whole model on each card** (`--cards 0,1` / `G9_CARDS=0,1`, opt-in): requests run on separate cards behind one
+server, so they do not slow each other down.
+
+**One chat on one card, faster** (Qwen4 with MTP, same replies):
+- `--mtp auto` drafts up to 4 tokens with the 12-07 head. The model checks them with fewer passes over the weights: the
+  hyper-connection mixer and attention take one launch each, 5 and 6 columns of a matrix one launch, experts shared by
+  several tokens are read once, and the GDN head is spread over more blocks (`G9_HC_FN`, `G9_ATTN_COLS`, `G9_MV_NC6`, `G9_GDN_COLS`).
+- File edits and rewrites: when the reply repeats an earlier stretch of the chat, the next tokens there are the drafts (up to 7),
+  wherever that measures faster than the MTP head's own drafts. `G9_LOOKUP=0`: off.
+- **A DFlash2 drafter** (`--dflash FILE`, opt-in) works beside the MTP head. It was no faster overall than the MTP head in
+  our tests, so it stays off unless you ask for it.
+
+**Fixed:** with 6 to 8 slots on short chats, batched attention wrote past its scratch buffer.
 
 **Agents on one card:** a reply goes on while another slot reads its prompt, with MTP. Before, every other slot waited
 for the whole prompt and MTP stayed off while requests shared the card.
@@ -25,6 +43,9 @@ for the whole prompt and MTP stayed off while requests shared the card.
   takes about 1 GB more VRAM; without room for it prompts are read in turns as before. `G9_OVERLAP=0`: off.
 - Two replies at once share one MTP pass (a draft each, checked together): 197 -> 238 tok/s in total on short chats, 179
   -> 196 at 8K tokens. Four and eight slots are unchanged (293 and 349). `G9_MTP_BATCH=0`: off.
+
+Slots for agents are not finished: more work on one-card slots is under way (drafting with 3 or more chats, shorter waits when
+several chats read prompts).
 
 ## 2.1
 

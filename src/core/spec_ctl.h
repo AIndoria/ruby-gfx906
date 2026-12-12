@@ -100,4 +100,46 @@ struct SpecCtl {
     }
 };
 
+// Long lookups by measured rate (Qwen4, one reply writing; G9_LOOKUP, default on): when the end of the context repeats an
+// earlier stretch of MIN or more tokens, what followed there (up to 7 tokens) can be the drafts. Whether that beats the
+// MTP head's own drafts depends on the text (a file edit: yes, tool calls: often not), so both are timed on just those
+// cycles, by match length, and the faster one is used; the other is tried again every 16th time. The figures are kept
+// for the whole process (a start from a few cycles a reply chose worse: rewrites lost their gain). It only picks drafts: the replies are the same.
+struct LookupCtl {
+    static constexpr int MIN = 6, CAP = 48, NB = 3;
+    struct Arm { double tok = 0, ms = 0; long n = 0; double rate() const { return ms > 0 ? tok / ms : 0; } };
+    Arm arm[NB][2];   // [match length][0 the head's drafts, 1 the lookup's]
+    long offers[NB] = {};
+    static int bucket(int len) { return len < 12 ? 0 : len < 24 ? 1 : 2; }
+    // the longest earlier match of the end of h(0 .. n - 1) (the latest of equals): its length, the tokens after it in out
+    // (c: how many, at most nmax). 0: shorter than MIN
+    template <class H> static int find(const H & h, int n, int32_t * out, int nmax, int & c) {
+        c = 0;
+        if (n < MIN + 1) return 0;
+        const int32_t l0 = h(n - 1), l1 = h(n - 2);
+        int best = 0, at = -1;
+        for (int i = n - 2; i >= MIN - 1 && best < CAP; --i) {
+            if (h(i) != l0 || h(i - 1) != l1) continue;
+            int q = 2;
+            while (q < CAP && q <= i && h(i - q) == h(n - 1 - q)) ++q;
+            if (q > best) { best = q; at = i; }
+        }
+        if (best < MIN) return 0;
+        while (c < nmax && at + 1 + c < n) { out[c] = h(at + 1 + c); ++c; }
+        return best;
+    }
+    // a match is on offer (and the head's first draft agrees with it): take it?
+    bool pick(int b) {
+        const long k = offers[b]++;
+        if (arm[b][1].n < 2) return true;
+        if (arm[b][0].n < 2) return false;
+        const bool lk = arm[b][1].rate() > arm[b][0].rate();
+        return k % 16 == 15 ? !lk : lk;
+    }
+    void seen(int b, bool lk, int tok, double ms) {
+        Arm & a = arm[b][lk ? 1 : 0];
+        a.tok = a.tok * 0.95 + tok; a.ms = a.ms * 0.95 + ms; ++a.n;
+    }
+};
+
 } // namespace g9

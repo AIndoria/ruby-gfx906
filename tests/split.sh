@@ -25,5 +25,16 @@ else
       [[ "$l" == *" 0 failures, 0 text mismatches"* ]] && res S.qwen4.pipe-soak PASS "$l" || res S.qwen4.pipe-soak FAIL "${l:-no result} (S-pipe-soak.txt)"
     else res S.qwen4.pipe.start FAIL "split server with SLOTS=4 did not come up"; fi
     srv_stop qwen4-S-pipe; gpu_clean "after qwen4 S pipe" || true
+    # row split (both cards on every token) and --cards (the whole model on each card): the golden replies, and concurrent = solo
+    for kind in rsplit:G9_RSPLIT cards:G9_CARDS; do
+      k=${kind%%:*}; v=${kind#*:}
+      if srv_start "qwen4-S-$k" "$(dirname "$M")" "$(basename "$M")" $env $v=0,1 CTX=16384 SLOTS=4; then
+        python3 -I "$T/contract.py" $PORT qwen4 "$T/golden/qwen4.json" "$OUT" | while read -r st c detail; do res "${c/C./S.$k.}" "$st" "$detail"; done
+        timeout 3600 python3 -I "$T/soak.py" $PORT "$OUT/S-$k-soak.json" 32 4 > "$OUT/S-$k-soak.txt" 2>&1
+        l=$(grep -E ^soak: "$OUT/S-$k-soak.txt")
+        [[ "$l" == *" 0 failures, 0 text mismatches"* ]] && res S.qwen4.$k-soak PASS "$l" || res S.qwen4.$k-soak FAIL "${l:-no result} (S-$k-soak.txt)"
+      else res S.qwen4.$k.start FAIL "server with $v=0,1 did not come up"; fi
+      srv_stop "qwen4-S-$k"; gpu_clean "after qwen4 S $k" || true
+    done
   fi
 fi

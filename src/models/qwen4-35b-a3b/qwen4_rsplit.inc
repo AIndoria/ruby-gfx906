@@ -52,19 +52,24 @@ constexpr int MR = 12;   // most rounds (items a block) of a phase
 template <ggml_type TG, ggml_type TD>
 __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int seq) {
     const int tid = threadIdx.x, wave = tid / 64, lane = tid % 64, G = gridDim.x, b = blockIdx.x;
-    // ---- router logits: a wave a row of a column
-    for (int i = b * 8 + wave; i < (NE + 1) * C; i += 8 * G) {
-        const int t = i / (NE + 1), n = i % (NE + 1);
-        const float4 * w4 = (const float4 *) (n < NE ? A.Wr + (size_t) n * Q4_E : A.ws), * x4 = (const float4 *) (A.x + (size_t) t * Q4_E);
-        float4 a4[Q4_E / 256], b4[Q4_E / 256];
+    // ---- router logits: a wave a row, all columns (the weights read once)
+    for (int n = b * 8 + wave; n < NE + 1; n += 8 * G) {
+        const float4 * w4 = (const float4 *) (n < NE ? A.Wr + (size_t) n * Q4_E : A.ws);
+        float4 a4[Q4_E / 256];
 #pragma unroll
-        for (int k = 0; k < Q4_E / 256; ++k) { a4[k] = w4[k * 64 + lane]; b4[k] = x4[k * 64 + lane]; }
-        float a = 0.0f;
+        for (int k = 0; k < Q4_E / 256; ++k) a4[k] = w4[k * 64 + lane];
+        for (int t = 0; t < C; ++t) {
+            const float4 * x4 = (const float4 *) (A.x + (size_t) t * Q4_E);
+            float4 b4[Q4_E / 256];
 #pragma unroll
-        for (int k = 0; k < Q4_E / 256; ++k) { a += a4[k].x * b4[k].x; a += a4[k].y * b4[k].y; a += a4[k].z * b4[k].z; a += a4[k].w * b4[k].w; }
+            for (int k = 0; k < Q4_E / 256; ++k) b4[k] = x4[k * 64 + lane];
+            float a = 0.0f;
 #pragma unroll
-        for (int o = 32; o > 0; o >>= 1) a += __shfl_xor(a, o, 64);
-        if (lane == 0) { if (n < NE) A.lg[t * NE + n] = a; else A.sg[t] = 1.0f / (1.0f + expf(-a)); }
+            for (int k = 0; k < Q4_E / 256; ++k) { a += a4[k].x * b4[k].x; a += a4[k].y * b4[k].y; a += a4[k].z * b4[k].z; a += a4[k].w * b4[k].w; }
+#pragma unroll
+            for (int o = 32; o > 0; o >>= 1) a += __shfl_xor(a, o, 64);
+            if (lane == 0) { if (n < NE) A.lg[t * NE + n] = a; else A.sg[t] = 1.0f / (1.0f + expf(-a)); }
+        }
     }
     gbar(A, gen++);
     // ---- route: block t picks column t's experts (k_q4_router's selection)

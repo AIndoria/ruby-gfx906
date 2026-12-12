@@ -745,7 +745,8 @@ __global__ void __launch_bounds__(512) k_gdn_pf_pre(int nt, const block_q8_1 * _
         const uint8_t * __restrict__ wa, const uint8_t * __restrict__ wb, int nbE, int64_t rowb, const float * __restrict__ dt,
         const float * __restrict__ sa, const float * __restrict__ qkv, int conv_dim, const float * __restrict__ sin,
         const float * __restrict__ cw, int KC, int key_dim, float * __restrict__ qs, float * __restrict__ ks, float * __restrict__ vs,
-        float * __restrict__ gs, int Hk, int H, float eps, float * __restrict__ sout) {
+        float * __restrict__ gs, int Hk, int H, float eps, float * __restrict__ sout, int64_t qst = 0) {   // qst: floats between qkv rows (0: conv_dim); sout null: the window is not saved
+    if (qst == 0) qst = conv_dim;
     __shared__ float sq[SV], sk[SV], red[16];
     const int t = threadIdx.x, h = blockIdx.x, tk = blockIdx.y, hk = h % Hk, wv = t / 64;
     const int part = t / SV, j = t % SV;
@@ -794,16 +795,16 @@ __global__ void __launch_bounds__(512) k_gdn_pf_pre(int nt, const block_q8_1 * _
         float win[8];
         for (int i = 0; i < KC; ++i) {
             const int r = tk - (KC - 1) + i;
-            win[i] = r < 0 ? sin[ch * (KC - 1) + KC - 1 + r] : qkv[(int64_t) r * conv_dim + ch];
+            win[i] = r < 0 ? sin[ch * (KC - 1) + KC - 1 + r] : qkv[(int64_t) r * qst + ch];
         }
         float s = 0.0f;
         for (int i = 0; i < KC; ++i) s += win[i] * cw[ch * KC + i];
         const float o = s / (1.0f + expf(-s));
         if (part == 0) sq[j] = o; else if (part == 1) sk[j] = o; else vs[((int64_t) tk * H + h) * SV + j] = o;
-        if (tk == nt - 1 && mine)
+        if (sout && tk == nt - 1 && mine)
             for (int i = 0; i < KC - 1; ++i) {
                 const int r = nt - (KC - 1) + i;
-                sout[ch * (KC - 1) + i] = r < 0 ? sin[ch * (KC - 1) + KC - 1 + r] : qkv[(int64_t) r * conv_dim + ch];
+                sout[ch * (KC - 1) + i] = r < 0 ? sin[ch * (KC - 1) + KC - 1 + r] : qkv[(int64_t) r * qst + ch];
             }
     }
     __syncthreads();
@@ -1075,7 +1076,7 @@ static __device__ __forceinline__ float row16_sum(float v) {
 template <int SV, int TB, int TC, bool DPP>   // DPP: row16_sum for the two 16-lane sums
 __global__ void __launch_bounds__(TB) k_gdn_pf_scan_c(int nt, float * __restrict__ S, const float * __restrict__ qs,
         const float * __restrict__ ks, const float * __restrict__ vs, const float * __restrict__ gs, float * __restrict__ so,
-        int Hk, int H, float scale) {
+        int Hk, int H, float scale, bool save = true) {   // save false: S stays (a draft check; k_gdn_commit advances it)
     constexpr int LPC = 16, RPL = SV / LPC, CPP = TB / LPC, NKQ = TC * SV / TB;
     static_assert(TC * SV % TB == 0 && TC * CPP <= TB && 2 * TC <= TB && LPC == 16, "scan_c staging");
     __shared__ float lk[TC][SV], lq[TC][SV], lv[TC][CPP], lg[TC][2];
@@ -1131,6 +1132,7 @@ __global__ void __launch_bounds__(TB) k_gdn_pf_scan_c(int nt, float * __restrict
             if (lc == 0) so[((int64_t) (c0 + tt) * H + h) * SV + col] = at * scale;
         }
     }
+    if (!save) return;
     float * row = S + ((int64_t) h * SV + col) * SV;
 #pragma unroll
     for (int r = 0; r < RPL; ++r) row[r * LPC + lc] = m[r];
@@ -1139,7 +1141,7 @@ __global__ void __launch_bounds__(TB) k_gdn_pf_scan_c(int nt, float * __restrict
 // post: step 5 of k_gdn_head_n (gated rms norm + q8_1) for block (h, tk); SV threads
 template <int SV>
 __global__ void __launch_bounds__(SV) k_gdn_pf_post(const float * __restrict__ so, const float * __restrict__ z,
-        const float * __restrict__ nw, float * __restrict__ y, block_q8_1 * __restrict__ yq, int H, float eps) {
+        const float * __restrict__ nw, float * __restrict__ y, block_q8_1 * __restrict__ yq, int H, float eps, int64_t zst = 0) {   // zst: floats between z rows (0: H SV)
     __shared__ float red[SV / 64];
     const int t = threadIdx.x, h = blockIdx.x, tk = blockIdx.y, HS = H * SV;
     const int i = tk * HS + h * SV + t;
@@ -1152,7 +1154,7 @@ __global__ void __launch_bounds__(SV) k_gdn_pf_post(const float * __restrict__ s
     float ss = 0.0f;
     for (int k = 0; k < SV / 64; ++k) ss += red[k];
     const float sc = rsqrtf(ss / SV + eps);
-    const float zz = z[i];
+    const float zz = z[zst ? tk * zst + h * SV + t : i];
     const float yi = (sc * v * nw[t]) * gdn_gate(zz);
     y[i] = yi;
     float amax = fabsf(yi);
@@ -2318,7 +2320,6 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     if (rse && *rse) {
         if (tse && *tse) throw std::runtime_error("G9_RSPLIT and G9_TSPLIT exclude each other");
         if (!c0.qwen4) throw std::runtime_error("row split (G9_RSPLIT): Qwen4 only");
-        if (!o.dflash_path.empty()) throw std::runtime_error("row split (G9_RSPLIT): not with the DFlash2 drafter yet");
         rs_ = true; tse = rse;
     }
     if (peer_of) {
@@ -3357,6 +3358,16 @@ void Qwen35::layer_gdn_n(int il, int nt, const int * slots, int C) {
             Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), ssm_[il].as<float>(), zp,
             Vv(L(il, "ssm_norm.weight")), gn_.as<float>(), (block_q8_1 *) q8b_.p, g, g + NM * Hk * SV, g + NM * (Hk * SV + H * SV),
             Hk, H, c.eps, 1.0f / sqrtf((float) SV), qst, zst);
+    } else if (static const int gc = getenv("G9_GDN_COLS") ? atoi(getenv("G9_GDN_COLS")) : 2; !slots && c.qwen4 && gc > 0 && nt >= gc && pm_ > 0) {
+        // k_gdn_head_n's steps spread over more blocks, as a prompt chunk's: 1-3 a block a (head, token), the recurrence 8 blocks a
+        // head, the norm a block a (head, token). Same sums; the state and the conv window stay for k_gdn_commit
+        float * ks = g, * vs = g + NM * Hk * SV, * gs = g + NM * (Hk * SV + H * SV), * qs = gpf_.as<float>(), * so = qs + (size_t) nt * c.key_dim();
+        auto * pre = (ff32 ? k_gdn_pf_pre<128, 2> : fbf ? k_gdn_pf_pre<128, 1> : k_gdn_pf_pre<128, 0>);
+        pre<<<dim3(H, nt), 512, 0, st_>>>(nt, (const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0), E / 32, (int64_t) Wa.L.row_bytes,
+            Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkvs, c.conv_dim(), conv_[il].as<float>() + (n_past_ & 1) * half,
+            Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), qs, ks, vs, gs, Hk, H, c.eps, nullptr, qst);
+        k_gdn_pf_scan_c<128, 256, 8, true><<<dim3(H, 8), 256, 0, st_>>>(nt, ssm_[il].as<float>(), qs, ks, vs, gs, so, Hk, H, 1.0f / sqrtf((float) SV), false);
+        k_gdn_pf_post<128><<<dim3(H, nt), 128, 0, st_>>>(so, zp, Vv(L(il, "ssm_norm.weight")), gn_.as<float>(), (block_q8_1 *) q8b_.p, H, c.eps, zst);
     } else {
     auto * kern = (ff32 ? k_gdn_head_n<128, 2> : fbf ? k_gdn_head_n<128, 1> : k_gdn_head_n<128, 0>);
     for (int o = 0; o < nt; o += slots ? C : nt) {   // verify_batch: a launch a slot on its own state and columns
@@ -3406,7 +3417,7 @@ void Qwen35::layer_gdn_pf(int il, int nt) {
         auto * pre = (ff32 ? k_gdn_pf_pre<128, 2> : fbf ? k_gdn_pf_pre<128, 1> : k_gdn_pf_pre<128, 0>);
         pre<<<dim3(H, nt), 512, 0, st_>>>(nt, (const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0), E / 32,
             (int64_t) Wa.L.row_bytes, Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkv_.as<float>(), c.conv_dim(), cs + pin * half,
-            Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, KD, qs, ks, vs, gs, Hk, H, c.eps, cs + (pin ^ 1) * half);
+            Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, KD, qs, ks, vs, gs, Hk, H, c.eps, cs + (pin ^ 1) * half, 0);
         }
         static const int stb = getenv("G9_GDN_SCAN") ? atoi(getenv("G9_GDN_SCAN")) : 256;   // 0: one block a head
         const float isq = 1.0f / sqrtf((float) SV);
@@ -3839,7 +3850,7 @@ void Qwen35::commit(int a) {
 }
 
 const float * Qwen35::mtp(const float * h, const int32_t * toks, int n, int pos0, bool want_logits, const float * embd) {
-    if (ts_fan()) return ts_run([=](Qwen35 & r) { return r.mtp(h, toks, n, pos0, want_logits, embd); });
+    if (ts_fan()) return ts_run([=, v = mtp_vocab](Qwen35 & r) { r.mtp_vocab = v; return r.mtp(h, toks, n, pos0, want_logits, embd); });
     const QwenConfig & c = c_;
     const int E = c.n_embd, il = c.n_layer;
     if (c.qwen4) return q4_mtp(h, toks, n, pos0, want_logits, embd);
@@ -3931,6 +3942,19 @@ __global__ void __launch_bounds__(1024) k_topk(const float * __restrict__ x, int
 
 void Qwen35::topk_to_host(int K, int32_t * ids, float * vals) { topk_rows(logits_.as<float>(), 0, 1, K, ids, vals); }
 
+// row split: two halves' top-K tables (topk_enqueue's layout, rows' own indices) -> the whole rows' (the larger value first, the lower id on ties)
+void Qwen35::rs_merge(const float * va, const float * vb, int nrows, int K, int32_t * ids, float * vals) {
+    const int32_t * ia = (const int32_t *) (va + 512), * ib = (const int32_t *) (vb + 512);
+    for (int q = 0; q < nrows; ++q)
+        for (int k = 0, a = q * K, b = q * K; k < K; ++k) {
+            const int da = rs_id(0, ia[a]), db = rs_id(1, ib[b]);
+            const bool first = va[a] > vb[b] || (va[a] == vb[b] && da < db);
+            vals[q * K + k] = first ? va[a] : vb[b];
+            ids[q * K + k] = first ? da : db;
+            if (first) ++a; else ++b;
+        }
+}
+
 void Qwen35::topk_rows(const float * src, int64_t stride, int nrows, int K, int32_t * ids, float * vals, int nv) {
     if (ts_fan() && rs_) {   // each card's top K of its half rows, merged (the larger value first, the lower id on ties)
         const bool mtp = src >= mtplog_.as<float>() && src < mtplog_.as<float>() + mtplog_.n / 4;
@@ -3940,16 +3964,7 @@ void Qwen35::topk_rows(const float * src, int64_t stride, int nrows, int K, int3
             r.topk_enqueue((mtp ? r.mtplog_ : r.logits_).as<float>() + off + r.ts_rank_ * h, stride, nrows, K, r.tk_host_, hn);
             G9_CK(hipStreamSynchronize(r.st_));
         });
-        const float * va = tk_host_, * vb = ts_->peer->tk_host_;
-        const int32_t * ia = (const int32_t *) (va + 512), * ib = (const int32_t *) (vb + 512);
-        for (int q = 0; q < nrows; ++q)
-            for (int k = 0, a = q * K, b = q * K; k < K; ++k) {
-                const int da = rs_id(0, ia[a]), db = rs_id(1, ib[b]);
-                const bool first = va[a] > vb[b] || (va[a] == vb[b] && da < db);
-                vals[q * K + k] = first ? va[a] : vb[b];
-                ids[q * K + k] = first ? da : db;
-                if (first) ++a; else ++b;
-            }
+        rs_merge(tk_host_, ts_->peer->tk_host_, nrows, K, ids, vals);
         return;
     }
     topk_enqueue(src, stride, nrows, K, tk_host_, nv);
@@ -4034,7 +4049,7 @@ void Qwen35::rs_lm(const float * x, float * out, int nt, int64_t ids) {
     DevMat W = M(f_.find("output.weight") ? "output.weight" : "token_embd.weight");
     const int64_t V = c_.n_vocab;
     if (nt > mv_cols_ || 2 * W.L.N != V || !W.quant()) throw std::runtime_error("row split: lm head");
-    if (ids > 0 && ids < V && ids % (2 * RS_RUN) == 0 && !W.L.row) { W.L.N = ids / 2; W.L.n_rg = W.L.N / 64; }
+    if (ids > 0 && ids < V && ids % (2 * RS_RUN) == 0) { W.L.N = ids / 2; if (!W.L.row) W.L.n_rg = W.L.N / 64; }
     if (q8_src_ != x) { quantize_q8_1(x, q8_.p, W.L.K, nt, st_); q8_src_ = x; }
     mv_q8(W, 0, q8_.p, W.L.K / QK8, out + ts_rank_ * (V / 2), V, nt, st_);
 }

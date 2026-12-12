@@ -75,7 +75,8 @@ replies are the one-card replies, byte for byte. The small hyper-connection mixe
 MTP block's experts run on both cards. The exchange goes through host memory, no peer-to-peer copies.
 
 - Qwen4-35B-A3B only; works with the separate MTP head file and with several slots.
-- Not together with `G9_SPLIT`, `G9_TSPLIT`, `--cards` or the DFlash2 drafter.
+- Works with the DFlash2 drafter (`--dflash`) too.
+- Not together with `G9_SPLIT`, `G9_TSPLIT` or `--cards`.
 
 ## Tensor split (opt-in)
 

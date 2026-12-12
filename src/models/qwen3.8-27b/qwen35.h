@@ -24,7 +24,7 @@ struct QwenOptions {
     int n_ctx = 4096;
     bool load_mtp = true;
     std::string mtp_path;   // a GGUF holding blk.<n_layer> (nextn), for files without one
-    std::string dflash_path;   // Qwen4 on one card: a DFlash2 drafter GGUF (dflash2.h)
+    std::string dflash_path;   // Qwen4 on one card or the row split: a DFlash2 drafter GGUF (dflash2.h)
     bool kv_q8 = false;     // q8_0 KV cache (272-byte rows; G9_KV=q8_0 also turns it on)
     bool kv_host = false;   // qwen4exp: K / V in pinned host RAM, a VRAM cache of the selected blocks (G9_KV_HOST=1 also)
     int prefill_chunk = 1024;  // batched GEMM prefill: tokens a chunk, halved until it fits in memory (0: off; G9_PCHUNK sets it exactly)
@@ -190,6 +190,8 @@ public:
     static constexpr int RS_RUN = 256;
 private:
     static int rs_id(int r, int j) { return j / RS_RUN * (2 * RS_RUN) + r * RS_RUN + j % RS_RUN; }
+    static void rs_merge(const float * va, const float * vb, int nrows, int K, int32_t * ids, float * vals);
+    void dfl_top(const int * slots, const int32_t * last, int Z, int nv);   // dfl_draft up to the blocks' top-K tables in dtk_
     void rs_lm(const float * x, float * out, int nt, int64_t ids = 0);   // ids: only the first ids of them
     void rs_row(bool mtp, int64_t off, float * out) const;     // this card's half of a row -> its places in out
     bool q4_attn_cols(int il, int nt, int pbase);              // forward_n's dense attention, all columns in one launch

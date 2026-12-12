@@ -1,11 +1,11 @@
-// the DFlash2 drafter's members of Qwen35 (Qwen4-35B-A3B on one card), included at the end of qwen35.hip (inside namespace g9)
+// the DFlash2 drafter's members of Qwen35 (Qwen4-35B-A3B on one card; row split: its body whole on both, the lm head's rows halved), included at the end of qwen35.hip (inside namespace g9)
 Qwen35::SlotState::SlotState() = default;
 Qwen35::SlotState::SlotState(SlotState &&) noexcept = default;
 Qwen35::SlotState::~SlotState() = default;
 
 void Qwen35::dfl_init(const DFlash2 * share) {
     const QwenConfig & c = c_;
-    if (!c.qwen4 || split_ || comm_) throw std::runtime_error("dflash2: Qwen4-35B-A3B on one card only (not with G9_SPLIT / G9_TSPLIT)");
+    if (!c.qwen4 || split_ || (comm_ && !rs_)) throw std::runtime_error("dflash2: Qwen4-35B-A3B on one card or the row split only (not with G9_SPLIT / G9_TSPLIT)");
     if (c.n_embd != DFlash2::E || c.n_layer <= 36) throw std::runtime_error("dflash2: the drafter is for Qwen4-35B-A3B");
     dfl_ = std::make_unique<DFlash2>(o_.dflash_path, c.n_vocab, st_, share);
     dtap_.alloc((size_t) std::max<int>(std::max<int>(NMAX, BMAX), pm_) * DFlash2::TW * 4);
@@ -35,9 +35,24 @@ bool Qwen35::dfl_ready(int s) {
 }
 
 void Qwen35::dfl_draft(const int * slots, const int32_t * last, int Z, int32_t * out, float * conf, int nv) {
+    constexpr int P = DFlash2::P, K = DFlash2::TOP;
+    if (!dfl_ || Z < 1 || Z > DFlash2::ZMAX) throw std::runtime_error("dflash2: draft");
+    if (ts_fan()) {
+        ts_run([=](Qwen35 & r) { r.dfl_top(slots, last, Z, nv); });
+        float v[512]; int32_t id[512];
+        for (int z = 0; z < Z; ++z) {
+            float * t = dtk_ + (size_t) z * 1024;
+            rs_merge(t, ts_->peer->dtk_ + (size_t) z * 1024, P, K, id, v);
+            memcpy(t, v, (size_t) P * K * 4); memcpy(t + 512, id, (size_t) P * K * 4);
+        }
+    } else dfl_top(slots, last, Z, nv);
+    for (int z = 0; z < Z; ++z)
+        dfl_->walk(z, last[z], (const int32_t *) (dtk_ + (size_t) z * 1024 + 512), dtk_ + (size_t) z * 1024, out + z * P, conf + z * P);
+}
+
+void Qwen35::dfl_top(const int * slots, const int32_t * last, int Z, int nv) {
     constexpr int T = DFlash2::T, P = DFlash2::P, K = DFlash2::TOP, ZM = DFlash2::ZMAX;
     const int E = c_.n_embd;
-    if (!dfl_ || Z < 1 || Z > ZM) throw std::runtime_error("dflash2: draft");
     DflState * s[ZM]; int pos[ZM]; const float * er[ZM];
     for (int z = 0; z < Z; ++z) {
         s[z] = (slots[z] == slot_ ? dst_ : park_[slots[z]].dst).get();
@@ -47,6 +62,7 @@ void Qwen35::dfl_draft(const int * slots, const int32_t * last, int Z, int32_t *
     }
     dfl_->body(s, pos, er, dmask_.data(), Z);
     DevMat Wr = M(q4_lm(f_));
+    if (rs_ && nv > 0) nv = (nv + 2 * RS_RUN - 1) / (2 * RS_RUN) * RS_RUN;   // this card's half of them
     if (nv > 0 && nv < Wr.L.N && Wr.L.n_mat == 1) {
         if (Wr.L.row) Wr.L.N = nv;
         else { Wr.L.N = std::min<int64_t>((nv + 63) / 64 * 64, Wr.L.N); Wr.L.n_rg = (Wr.L.N + 63) / 64; }
@@ -57,6 +73,4 @@ void Qwen35::dfl_draft(const int * slots, const int32_t * last, int Z, int32_t *
         topk_enqueue(dlog_.as<float>() + N, N, P, K, dtk_ + (size_t) z * 1024, (int) N);
     }
     G9_CK(hipStreamSynchronize(st_));
-    for (int z = 0; z < Z; ++z)
-        dfl_->walk(z, last[z], (const int32_t *) (dtk_ + (size_t) z * 1024 + 512), dtk_ + (size_t) z * 1024, out + z * P, conf + z * P);
 }
