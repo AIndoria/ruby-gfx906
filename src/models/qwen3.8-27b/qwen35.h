@@ -2,7 +2,9 @@
 // (QwenConfig::moe): the same blocks with layer_moe as the FFN.
 // Blocks (attention, gated delta net, MLP, MTP) are separate functions so a new release can reuse what matches.
 #pragma once
+#include <atomic>
 #include <functional>
+#include <thread>
 #include <memory>
 #include <initializer_list>
 #include <string>
@@ -42,6 +44,7 @@ struct TsComm;
 
 class Qwen35 {
 public:
+    static double table_ms();   // Qwen4: host time spent in the n-gram table so far (all instances)
     Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o);
     ~Qwen35();
 
@@ -389,6 +392,10 @@ private:
     const DevMat * q4_qkvz_mat(int il);                          // its checks + tune entry: the merged qkv+z matrix, or null
     void ple_prep(const int32_t * toks, int n);                  // host: the n-gram windows (ple_all_); ple_apply gathers
     void ple_gather();                                           // host: hash + gather of ple_all_ -> pemb_ (overlaps layer 0)
+    struct PleAhead { std::thread t; std::atomic<int> at{0}; std::atomic<bool> stop{false}; std::vector<int64_t> all; ~PleAhead() { stop = true; if (t.joinable()) t.join(); } };
+    bool ple_ahead(const int32_t * toks, int n, PleAhead & a);   // prefill: a host thread asks for the pages of the whole prompt's rows; false: off
+    const PleAhead * pla_ = nullptr;                             // the running prefill call's (calls nest: a prompt read between two chunks of another)
+    int pla_need_ = 0;                                           // the pending chunk's end in it: ple_gather waits for that
     std::vector<int64_t> ple_all_;                               // ngram - 1 history tokens + the ple_n_ pending ones
     int ple_n_ = 0;
     void ple_apply(int nt, const int * slots = nullptr);         // pemb_ -> hres_ (gate, dilated causal conv); slots: decode_batch columns

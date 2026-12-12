@@ -3458,10 +3458,10 @@ void Qwen35::pf_yield(bool in_chunk) {
     std::vector<int64_t> ple = ple_all_;
     struct Aside {
         Qwen35 & m; DevBuf ** live; std::vector<int64_t> & ple;
-        const int cur = m.cur_, inj = m.hinj_p_, pn = m.ple_n_, pb = m.ple_B_;
+        const int cur = m.cur_, inj = m.hinj_p_, pn = m.ple_n_, pb = m.ple_B_, pw = m.pla_need_;
         void swap() { for (int i = 0; i < 5; ++i) if (live[i]) std::swap(*live[i], m.yb_[i]); }
-        Aside(Qwen35 & m_, DevBuf ** l, std::vector<int64_t> & p) : m(m_), live(l), ple(p) { swap(); m.cur_ = 0; m.hinj_p_ = 0; m.ple_n_ = m.ple_B_ = 0; m.q8_src_ = nullptr; }
-        ~Aside() { swap(); m.cur_ = cur; m.hinj_p_ = inj; m.ple_n_ = pn; m.ple_B_ = pb; m.ple_all_ = ple; m.q8_src_ = nullptr; }
+        Aside(Qwen35 & m_, DevBuf ** l, std::vector<int64_t> & p) : m(m_), live(l), ple(p) { swap(); m.cur_ = 0; m.hinj_p_ = 0; m.ple_n_ = m.ple_B_ = m.pla_need_ = 0; m.q8_src_ = nullptr; }
+        ~Aside() { swap(); m.cur_ = cur; m.hinj_p_ = inj; m.ple_n_ = pn; m.ple_B_ = pb; m.pla_need_ = pw; m.ple_all_ = ple; m.q8_src_ = nullptr; }
     } aside(*this, live, ple);
     yield_fn(true);
 }

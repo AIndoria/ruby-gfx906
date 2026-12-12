@@ -166,6 +166,8 @@ struct Q4HostTime {
     ~Q4HostTime() { if (calls) fprintf(stderr, "qwen4 ple gather: %ld calls %ld tokens %.3f ms (%.4f ms a token; max call %.3f ms)\n", calls, toks, ms, ms / toks, mx); }
 };
 static Q4HostTime q4_ht;
+static std::atomic<int64_t> q4_table_us{0};
+double Qwen35::table_ms() { return q4_table_us.load() * 1e-3; }
 
 // the table rows of token i of ple_all_ (NP predecessors first): row of head h at rows[h], h < (ngram - 1) heads_per
 static void q4_ple_rows(const QwenConfig & c, const int64_t * all, int i, int64_t * rows) {
@@ -197,6 +199,20 @@ static bool q4_ple_pf() {
     return on;
 }
 
+// asks for the pages of the rows of tokens i0 .. i1 - 1 of all (NP predecessors first)
+static void q4_ple_want(const QwenConfig & c, const TensorInfo & t, const uint8_t * base, const int64_t * all, int i0, int i1) {
+    const size_t rb = ggml_row_size(t.type, c.ple_dim), pg = 4096;
+    const int nh = (c.ple_ngram - 1) * c.ple_heads_per;
+    int64_t rows[64];
+    for (int i = i0; i < i1; ++i) {
+        q4_ple_rows(c, all, i, rows);
+        for (int h = 0; h < nh; ++h) {
+            const uintptr_t a = (uintptr_t) (base + (size_t) rows[h] * rb), a0 = a & ~(uintptr_t) (pg - 1);
+            madvise((void *) a0, (a + rb - a0 + pg - 1) & ~(uintptr_t) (pg - 1), MADV_WILLNEED);
+        }
+    }
+}
+
 void Qwen35::ple_prep(const int32_t * toks, int n) {
     const QwenConfig & c = c_;
     const int NP = c.ple_ngram - 1;
@@ -204,20 +220,33 @@ void Qwen35::ple_prep(const int32_t * toks, int n) {
     for (int j = 0; j < NP; ++j) ple_all_[j] = ptok_[j];
     for (int i = 0; i < n; ++i) ple_all_[NP + i] = toks && toks[i] >= 0 ? toks[i] : c.ple_img;
     ple_n_ = n;
-    if (q4_ple_pf() && pemb_t_ && n <= 64) {   // decode / forward_n (a prefill chunk's gather is long anyway)
-        const GGUFFile & pf = pf_ ? *pf_ : f_;
-        const uint8_t * base = pf.data(*pemb_t_);
-        const size_t rb = ggml_row_size(pemb_t_->type, c.ple_dim), pg = 4096;
-        const int nh = (c.ple_ngram - 1) * c.ple_heads_per;
-        int64_t rows[64];
-        for (int i = 0; i < n; ++i) {
-            q4_ple_rows(c, ple_all_.data(), i, rows);
-            for (int h = 0; h < nh; ++h) {
-                const uintptr_t a = (uintptr_t) (base + (size_t) rows[h] * rb), a0 = a & ~(uintptr_t) (pg - 1);
-                madvise((void *) a0, (a + rb - a0 + pg - 1) & ~(uintptr_t) (pg - 1), MADV_WILLNEED);
-            }
-        }
+    if (pla_need_) return;   // a prefill chunk: ple_ahead's thread asks
+    if (q4_ple_pf() && pemb_t_ && n <= 64) {
+        const auto t0 = std::chrono::steady_clock::now();
+        q4_ple_want(c, *pemb_t_, (pf_ ? *pf_ : f_).data(*pemb_t_), ple_all_.data(), 0, n);
+        q4_table_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
     }
+}
+
+// G9_PLE_AHEAD (default 1): a prompt's table rows are asked for in one go by a host thread as its reading starts. Cold rows
+// (measured, a QLC NVMe, 16 rows a token): 11 ms a token as page faults, 0.1 ms asked for ahead.
+bool Qwen35::ple_ahead(const int32_t * toks, int n, PleAhead & ah) {
+    static const bool on = q4_ple_pf() && (!getenv("G9_PLE_AHEAD") || atoi(getenv("G9_PLE_AHEAD")) != 0);
+    if (!on || !pemb_t_ || c_.ple_layer < 0) return false;
+    const int NP = c_.ple_ngram - 1;
+    PleAhead * a = &ah;
+    a->all.resize((size_t) NP + n);
+    for (int j = 0; j < NP; ++j) a->all[j] = ptok_[j];
+    for (int i = 0; i < n; ++i) a->all[NP + i] = toks[i] >= 0 ? toks[i] : c_.ple_img;
+    const uint8_t * base = (pf_ ? *pf_ : f_).data(*pemb_t_);
+    a->t = std::thread([this, a, n, base] {
+        for (int i = 0; i < n && !a->stop; i += 32) {
+            const int e = std::min(n, i + 32);
+            q4_ple_want(c_, *pemb_t_, base, a->all.data(), i, e);
+            a->at = e;
+        }
+    });
+    return true;
 }
 
 void Qwen35::ple_gather() {
@@ -230,6 +259,7 @@ void Qwen35::ple_gather() {
     const auto * tr = ggml_get_type_traits(pemb_t_->type);
     int64_t rows[64];
     const int NP = c.ple_ngram - 1;
+    if (pla_need_) while (pla_->at < pla_need_) std::this_thread::sleep_for(std::chrono::microseconds(50));
     for (int i = 0; i < n; ++i) {   // decode_batch (ple_B_): column i's own window
         if (ple_B_) q4_ple_rows(c, ple_bat_.data() + (size_t) i * (NP + 1), 0, rows);
         else q4_ple_rows(c, ple_all_.data(), i, rows);
@@ -242,6 +272,7 @@ void Qwen35::ple_gather() {
     }
     // TODO(perf): random 72-byte reads from an 11.5 GB mmap; upstream prefetches the rows (llama_prefetch_rows)
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    q4_table_us += (int64_t) (ms * 1e3);
     q4_ht.ms += ms; q4_ht.mx = std::max(q4_ht.mx, ms); ++q4_ht.calls; q4_ht.toks += n;
     ple_n_ = 0; ple_B_ = 0;
     float * pin = q4_stage(1, n);   // the embedding upload of this token / chunk (queued first) has to be done
@@ -428,13 +459,18 @@ const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, fl
     }
     int P = 0;
     const int nch = (n + pm_ - 1) / pm_;
+    PleAhead ahead;
+    const bool ask = ple_ahead(toks, n, ahead);
+    struct Need { int & v; ~Need() { v = 0; } } need{pla_need_};
     for (int s = 0, ci = 0; s < n; s += P, ++ci) {
+        pla_need_ = 0;   // pf_yield may run a decode round or read another prompt on this object
         if (ci) pf_yield(false);
         P = (n - s + nch - ci - 1) / (nch - ci);
         go_far();
         gemm_->begin();
         for (int i = 0; i < P; ++i) embed_row(f_, *emb_, toks[s + i], hrow_.data() + (size_t) i * E);
         q4_embed(hrow_.data(), P);
+        if (ask) { pla_ = &ahead; pla_need_ = s + P; }
         if (c.ple_layer >= 0) ple_prep(toks + s, P);
         const int pp0 = n_past_ + pos_off_;
         int pos4[4] = {pp0, pp0, pp0, pp0};
