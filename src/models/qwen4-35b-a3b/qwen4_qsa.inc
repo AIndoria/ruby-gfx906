@@ -449,7 +449,9 @@ size_t Qwen35::kvh_alloc(int n_ctx) {
         if (!kv_k_[il].n) continue;
         auto hal = [&](size_t n) {
             void * p = nullptr;
-            G9_CK(hipHostMalloc(&p, n, split_ ? hipHostMallocPortable | hipHostMallocMapped : hipHostMallocDefault));   // split: both cards read it
+            if (hipHostMalloc(&p, n, split_ ? hipHostMallocPortable | hipHostMallocMapped : hipHostMallocDefault) != hipSuccess)   // split: both cards read it
+                throw std::runtime_error("qwen4: host KV: no pinned memory left after " + std::to_string(host >> 20) + " MB (Linux lets a GPU pin about half of the RAM): "
+                                         "a smaller --ctx, or HSA_USERPTR_FOR_PAGED_MEM=1 for movable memory");
             host += n;
             return (uint8_t *) p;
         };

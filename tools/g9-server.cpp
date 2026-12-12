@@ -64,6 +64,8 @@
 #include <string>
 #include <vector>
 #include <cmath>
+#include <glob.h>
+#include <sys/resource.h>
 #include <random>
 
 using namespace g9;
@@ -158,6 +160,7 @@ static TokLogprob token_logprob(const float * lg, int V, int32_t t, int n) {
 // One request: the HTTP thread that made it waits here and streams its text; the engine thread fills it in.
 struct Job {
     std::vector<int32_t> T;
+    const std::chrono::steady_clock::time_point t_in = std::chrono::steady_clock::now();
     GenReq r;
     std::mutex mu;
     std::condition_variable cv;
@@ -166,6 +169,49 @@ struct Job {
     std::atomic<bool> cancel{false};
     GenOut out;
     std::string err;
+};
+
+// Where a step of the engine thread that took too long spent its time (G9_SLOW_MS, default 250; 0: off). One log line:
+// the n-gram table on the host, major page faults (pages read from the disk or swap), and the time tasks of this machine
+// stood still for the disk or for memory (/proc/pressure). What is left is the GPU or this process's own work.
+struct SlowWatch {
+    using clk = std::chrono::steady_clock;
+    static double lim() { static const double v = getenv("G9_SLOW_MS") ? atof(getenv("G9_SLOW_MS")) : 250; return v; }
+    static double pressure(const char * f) {   // "some" total, ms
+        double us = 0;
+        if (FILE * p = fopen(f, "r")) { char l[256]; if (fgets(l, sizeof l, p)) if (const char * t = strstr(l, "total=")) us = atof(t + 6); fclose(p); }
+        return us * 1e-3;
+    }
+    static double evicted() {   // ms the driver kept GPU queues stopped, every process of this machine
+        double ms = 0;
+        glob_t g{};
+        if (glob("/sys/class/kfd/kfd/proc/*/stats_*/evicted_ms", 0, nullptr, &g) == 0)
+            for (size_t i = 0; i < g.gl_pathc; ++i) if (FILE * p = fopen(g.gl_pathv[i], "r")) { double v = 0; if (fscanf(p, "%lf", &v) == 1) ms += v; fclose(p); }
+        globfree(&g);
+        return ms;
+    }
+    struct Snap { double tab = 0, io = 0, mem = 0, ev = 0; long flt = 0, me = 0; } a;
+    clk::time_point t0 = clk::now();
+    static Snap snap() {
+        Snap s; s.tab = Qwen35::table_ms();
+        rusage u{}; getrusage(RUSAGE_SELF, &u); s.flt = u.ru_majflt; getrusage(RUSAGE_THREAD, &u); s.me = u.ru_majflt;
+        s.io = pressure("/proc/pressure/io"); s.mem = pressure("/proc/pressure/memory"); s.ev = evicted();
+        return s;
+    }
+    Snap last = a;
+    clk::time_point tl{};
+    // before a step: the figures are read at most once a second (a slow step's own share is what grew since)
+    void begin() { if (lim() <= 0) return; t0 = clk::now(); if (t0 - tl > std::chrono::seconds(1)) { last = snap(); tl = t0; } a.tab = Qwen35::table_ms(); }
+    template <class F> void end(F what) {
+        if (lim() <= 0) return;
+        const double ms = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+        if (ms < lim()) return;
+        const Snap b = snap();
+        fprintf(stderr, "g9-server: slow step: %s, %.0f ms (n-gram table %.0f ms; major faults %ld, %ld in this thread; GPU queues stopped by the driver %.0f ms, all programs; machine waiting for disk %.0f ms, "
+                "for memory %.0f ms in the last %.1f s)\n", std::string(what()).c_str(), ms, b.tab - a.tab, b.flt - last.flt, b.me - last.me, b.ev - last.ev, b.io - last.io, b.mem - last.mem,
+                std::chrono::duration<double>(clk::now() - tl).count());
+        last = b; tl = clk::now();
+    }
 };
 
 // What the HTTP handlers use: the Qwen engine (slots, MTP, images) or the Inkling one.
@@ -408,8 +454,9 @@ private:
         Job & j = *S.job;
         j.out.t_gen = std::chrono::duration<double>(clk::now() - S.t1).count();
         const GenOut & o = j.out;
-        fprintf(stderr, "g9-server: slot %d: prompt %d (%d reused), %d generated (%s), %.1f tok/s, %s%s",
-                s, o.n_prompt, o.n_reused, o.n_gen, o.finish.c_str(), o.t_gen > 0 ? o.n_gen / o.t_gen : 0.0,
+        const double wait = std::max(0.0, std::chrono::duration<double>(S.t1 - j.t_in).count() - o.t_prompt);
+        fprintf(stderr, "g9-server: slot %d: waited %.2f s, read %.2f s, wrote %.2f s: prompt %d (%d reused), %d generated (%s), %.1f tok/s, %s%s",
+                s, wait, o.t_prompt, o.t_gen, o.n_prompt, o.n_reused, o.n_gen, o.finish.c_str(), o.t_gen > 0 ? o.n_gen / o.t_gen : 0.0,
                 S.mode == 0 ? "plain" : S.mode == 1 ? "greedy" : "sampled", S.mode && !o.cycles ? " (MTP off: shared)" : "");
         if (o.cycles) fprintf(stderr, ", %d MTP cycles (%.2f drafts accepted a cycle)", o.cycles, (double) o.accepted / o.cycles);
         if (prof_ && pf_steps_) fprintf(stderr, "; engine since last: %d plain steps (mean width %.2f), decode %.1f ms, pick %.1f ms, emit %.1f ms a step",
@@ -1054,7 +1101,7 @@ private:
             if (n1 > n0) mean(pl_ms_[h][B], ms * B / (n1 - n0), ++pl_n_[h][B]);   // a layer split's call runs several steps
         };
         const Round what = next_round(act, mt);
-        const auto tr = clk::now();
+        sw_.begin();
         if (what == PLAIN) plain(act);
         else if (what == PAIR) {
             auto held = [&] { size_t n = 0; for (int s : act) n += S_[s].cur.size(); return n; };
@@ -1085,9 +1132,8 @@ private:
             }
             if (!pl.empty()) plain(pl);
         }
-        const double trs = std::chrono::duration<double>(clk::now() - tr).count();
-        if (trs > 1) fprintf(stderr, "g9-server: slow decode round: %.2f s (%zu slots, %s, reader %s)\n", trs, act.size(),
-                             what == PLAIN ? "plain" : what == PAIR ? "MTP together" : "MTP in turns", h ? "busy" : "idle");
+        sw_.end([&] { return "decode round of " + std::to_string(act.size()) + " slots, " + (what == PLAIN ? "plain" : what == PAIR ? "MTP together" : "MTP in turns") +
+                             ", reader " + (h ? "busy" : "idle"); });
         for (int s : act) if (S_[s].job && S_[s].done) finish(s);
     }
 
@@ -1212,6 +1258,7 @@ private:
         fprintf(stderr, "g9-server: prompts are read beside decode, on %d CUs while other slots write (G9_OVERLAP=0: in turns)\n", rd_cus_);
     }
     void lend(int s) {
+        sw_.begin();
         Slot & S = S_[s];
         stash();
         m_->use_slot(s ? 0 : 1);
@@ -1222,8 +1269,10 @@ private:
         rd_slot_ = s;
         { std::lock_guard<std::mutex> lk(rmu_); rd_go_ = true; }
         rcv_.notify_one();
+        sw_.end([] { return "handing a prompt to the reader"; });
     }
     void collect() {
+        sw_.begin();
         const int s = rd_slot_;
         Slot & S = S_[s];
         { std::lock_guard<std::mutex> lk(qm_); rd_done_ = false; }
@@ -1236,6 +1285,7 @@ private:
             first(s, rd_row_);
         } catch (const std::exception & e) { fail(s, e.what()); }
         S.reading = false; S.ready = true;
+        sw_.end([] { return "taking a prompt back from the reader"; });
         if (S.done) finish(s);
     }
 
@@ -1306,6 +1356,7 @@ private:
     std::vector<int> pl_n_[2];
     double pr_ms_[2] = {0, 0}, pr_tok_[2] = {0, 0}; int pr_n_[2] = {0, 0};   // MTP cycles of 2 slots together
     unsigned rounds_ = 0;
+    SlowWatch sw_;
     // ---- the reader
     static constexpr size_t RD_JUMP = 16;  // a prompt this many times shorter than what the reader has left does not wait for it
     static constexpr size_t RD_MIN = 64;   // tokens left to read from which a prompt goes to it

@@ -15,6 +15,10 @@
 // step with 3+ columns): copies up to 64 KB run as shader blits instead. Set before the first HIP call (ROCclr reads it
 // when the runtime starts), in every program that includes this header; a value the user set wins.
 inline const bool g9_blit_copy_default = (setenv("GPU_FORCE_BLIT_COPY_SIZE", "64", 0), true);
+// The runtime's host memory (queues, signals, hipHostMalloc) as driver memory, not as pages of this process: when Linux moves
+// or swaps such a page (another program reads large files), the driver stops all GPU queues of the process until it is
+// mapped again, 10 ms to seconds each (/sys/class/kfd/kfd/proc/*/stats_*/evicted_ms). Read when the runtime starts.
+inline const bool g9_userptr_default = (setenv("HSA_USERPTR_FOR_PAGED_MEM", "0", 0), true);
 
 namespace g9 {
 

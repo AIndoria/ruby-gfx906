@@ -20,6 +20,15 @@ server, so they do not slow each other down.
 - **A DFlash2 drafter** (`--dflash FILE`, opt-in) works beside the MTP head. It was no faster overall than the MTP head in
   our tests, so it stays off unless you ask for it.
 
+**First prompts, up to 6x faster** (Qwen4): when the n-gram table (11.5 GB on disk) is not in RAM, after a restart or on a
+machine with little free memory, its rows were read one page fault at a time. Ruby now asks for a whole prompt's rows ahead.
+One MI50, UD-Q4_K_XL, table out of RAM: an 8K-token prompt 33.8 -> 5.6 s, 28K tokens 55.0 -> 20.6 s, the same replies; about
+as fast as with the table in RAM. `G9_PLE_AHEAD=0`: off.
+
+**Fixed: replies that stopped for up to seconds.** When another program read large files, Linux moved pages of Ruby's host
+buffers and the GPU driver stopped all work until they were mapped again. The buffers are now pinned
+(`HSA_USERPTR_FOR_PAGED_MEM=1`: the old way). Steps over 0.25 s are logged with what they waited for (`G9_SLOW_MS`).
+
 **Fixed:** with 6 to 8 slots on short chats, batched attention wrote past its scratch buffer.
 
 **Agents on one card:** a reply goes on while another slot reads its prompt, with MTP. Before, every other slot waited
