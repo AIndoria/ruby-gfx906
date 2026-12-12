@@ -49,6 +49,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <atomic>
+#include <sys/stat.h>
 #include <condition_variable>
 #include <deque>
 #include <thread>
@@ -211,6 +212,7 @@ static bool sys_checkpoint = false;
 // its prompt again. G9_CHAT_RESUME_MIN (default 512): a conversation is kept only when its checkpoint holds at least this
 // many tokens past what the new request shares with it.
 static size_t chat_resume_mb = 0;
+static size_t vision_vram = 0;   // --mmproj: what the vision model will take of the card, loaded after the engine
 static int chat_resume_min = 512;
 
 class Engine : public GenEngine {
@@ -1080,7 +1082,7 @@ private:
         // Qwen3.8-27B: measured no gain in total (the reply slows as much as the reading speeds up): opt-in
         if (getenv("G9_OVERLAP") ? atoi(getenv("G9_OVERLAP")) == 0 : !mc_.qwen.qwen4) return;
         const size_t need = m_->reader_bytes(), fr = device_free_bytes();
-        if (fr < need + ((size_t) 1 << 30)) {
+        if (fr < need + ((size_t) 1 << 30) + vision_vram) {
             fprintf(stderr, "g9-server: prompts are read in turns with decode (a reader beside it needs %.1f GB of VRAM, %.1f GB free)\n", need / 1e9, fr / 1e9);
             return;
         }
@@ -1961,7 +1963,11 @@ int main(int argc, char ** argv) {
         else if (a == "--kv") kv_q8 = next() == "q8_0";
         else if (a == "--slots") n_slots = std::max(1, std::stoi(next()));
         else if (a == "--batch-max") { bmax = std::max(1, std::stoi(next())); bmax_given = true; }
-        else if (a == "--mmproj") mmproj = next();
+        else if (a == "--mmproj") {
+            mmproj = next();
+            struct stat sb;
+            if (stat(mmproj.c_str(), &sb) == 0) vision_vram = (size_t) sb.st_size + ((size_t) 1 << 30);   // and its work buffers
+        }
         else if (a == "--video-fps") video_def.fps = std::stof(next());
         else if (a == "--video-max-frames") video_def.max_frames = std::max(1, std::stoi(next()));
         else if (a == "--video-dir") video_dir = next();
