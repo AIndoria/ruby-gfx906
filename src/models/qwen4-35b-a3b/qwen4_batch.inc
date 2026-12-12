@@ -330,6 +330,29 @@ bool Qwen35::q4_attn_dense_b(int il, const int * slots, int B) {
     return true;
 }
 
+// forward_n's dense attention after its prep: every column on the keys up to its own, decode()'s chunks, one launch each for the split
+// and the combine. G9_ATTN_COLS=0: two launches a column
+bool Qwen35::q4_attn_cols(int il, int nt, int pbase) {
+    const QwenConfig & c = c_;
+    const int hd = c.head_dim, nh = c.n_head, nkv = c.n_head_kv;
+    static const bool on = !getenv("G9_ATTN_COLS") || atoi(getenv("G9_ATTN_COLS")) != 0;
+    if (!on || nt < 2 || nt > 8 || hd != 256 || nh != 8 * nkv || kvq8_ || kvh_ || attn_old_) return false;
+    AttnBTab tab{};
+    for (int b = 0; b < nt; ++b) {
+        AttnBCol & a = tab.c[b];
+        a.K = (const __half *) kv_k_[il].p; a.V = (const __half *) kv_v_[il].p;
+        a.n_kv = pbase + b + 1;
+        a.CH = 32 * (((a.n_kv + 31) / 32 + attn_nch() - 1) / attn_nch());
+        a.nch = (a.n_kv + a.CH - 1) / a.CH;
+    }
+    const int64_t qs = (int64_t) nh * hd, ps = (int64_t) attn_nch() * nh * (hd + 2);
+    int ncm = 1;
+    for (int b = 0; b < nt; ++b) ncm = std::max(ncm, tab.c[b].nch);
+    k_attn_split_b<8><<<dim3(nkv, ncm, nt), 256, 0, st_>>>(tab, q_.as<float>(), attn_part_.as<float>(), qs, ps, nkv, c.attn_scale, nh);
+    k_attn_combine_b<<<dim3(nh, 4, nt), 1024, 0, st_>>>(tab, attn_part_.as<float>(), gate_.as<float>(), ao_.as<float>(), qs, ps, nh);
+    return true;
+}
+
 // one token's attention (column col of qg_ / kk_ / vv_ -> q_ / gate_ / ao_) on the current slot at row n_past_: the
 // launches decode() runs (layer_attn's per-token path, or q4_attn's selection past the dense-exact range)
 void Qwen35::q4_attn_col(int il, int col) {

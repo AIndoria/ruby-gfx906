@@ -171,7 +171,7 @@ static TensorSlice ts_slice(const QwenConfig & c, const TensorInfo & t);
 static TensorSlice rs_slice(const QwenConfig & c, const TensorInfo & t) {
     TensorSlice s;
     auto has = [&](const char * n) { return t.name.find(n) != std::string::npos; };
-    if (t.name == "output.weight" || t.name == "token_embd.weight") s = {1, t.ne[1]};
+    if (t.name == "output.weight" || t.name == "token_embd.weight") s = {1, 2 * Qwen35::RS_RUN};
     else if (t.name.rfind("blk.", 0) != 0) return {};
     else if (has(".attn_q.weight") || has(".attn_k.weight") || has(".attn_v.weight")) s = ts_slice(c, t);   // the MTP block's too
     else if (std::stoi(t.name.substr(4)) >= c.n_layer || has(".attn_output.weight") || has(".ssm_out.weight")) return {};   // these two read whole rows of heads

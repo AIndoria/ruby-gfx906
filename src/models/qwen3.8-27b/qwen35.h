@@ -184,8 +184,15 @@ private:
     unsigned rs_gen_ = 0;
     bool q4_moe_rs(int il, int nt);
     // row split: the lm head's rows are cut too; each card has its half of every logits row, at its place in the row
-    void rs_lm(const float * x, float * out, int nt);
-    void rs_row(bool mtp, int64_t off, float * out) const;     // this card's half of a row -> its place in out
+    // the head's rows are dealt out in runs of RS_RUN (so the draft's first mtp_vocab ids are halved too): rank r's j-th logit is
+    // id rs_id(r, j); in a logits row it sits at r V / 2 + j
+public:
+    static constexpr int RS_RUN = 256;
+private:
+    static int rs_id(int r, int j) { return j / RS_RUN * (2 * RS_RUN) + r * RS_RUN + j % RS_RUN; }
+    void rs_lm(const float * x, float * out, int nt, int64_t ids = 0);   // ids: only the first ids of them
+    void rs_row(bool mtp, int64_t off, float * out) const;     // this card's half of a row -> its places in out
+    bool q4_attn_cols(int il, int nt, int pbase);              // forward_n's dense attention, all columns in one launch
     bool ts_fan() const;                   // a public call to run on both ranks
     template <class F> auto ts_run(F f);   // f(rank 1) on the worker thread, f(*this) here
     void ts_sum(float * x, size_t n);      // the two ranks' partial block outputs, added (no-op without tensor split)

@@ -3065,6 +3065,7 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
         out_attn(il, nt);
         return;
     }
+    if (c.qwen4 && q4_attn_cols(il, nt, pbase)) { out_attn(il, nt); return; }
     for (int tk = 0; tk < nt; ++tk) {   // token tk sees keys 0 .. pbase + tk (its own launch: decode()'s chunking)
     const int n_kv = pbase + tk + 1;
     const size_t qo = (size_t) tk * c.n_head * hd;
@@ -3934,17 +3935,20 @@ void Qwen35::topk_rows(const float * src, int64_t stride, int nrows, int K, int3
     if (ts_fan() && rs_) {   // each card's top K of its half rows, merged (the larger value first, the lower id on ties)
         const bool mtp = src >= mtplog_.as<float>() && src < mtplog_.as<float>() + mtplog_.n / 4;
         const int64_t off = src - (mtp ? mtplog_ : logits_).as<float>(), h = c_.n_vocab / 2;
+        const int hn = nv > 0 && nv < c_.n_vocab ? nv / 2 : (int) h;   // nv: q4_mtp's reduced count
         ts_run([=](Qwen35 & r) {
-            r.topk_enqueue((mtp ? r.mtplog_ : r.logits_).as<float>() + off + r.ts_rank_ * h, stride, nrows, K, r.tk_host_, (int) h);
+            r.topk_enqueue((mtp ? r.mtplog_ : r.logits_).as<float>() + off + r.ts_rank_ * h, stride, nrows, K, r.tk_host_, hn);
             G9_CK(hipStreamSynchronize(r.st_));
         });
         const float * va = tk_host_, * vb = ts_->peer->tk_host_;
         const int32_t * ia = (const int32_t *) (va + 512), * ib = (const int32_t *) (vb + 512);
         for (int q = 0; q < nrows; ++q)
             for (int k = 0, a = q * K, b = q * K; k < K; ++k) {
-                const bool first = va[a] >= vb[b];   // rank 0 holds the lower ids
+                const int da = rs_id(0, ia[a]), db = rs_id(1, ib[b]);
+                const bool first = va[a] > vb[b] || (va[a] == vb[b] && da < db);
                 vals[q * K + k] = first ? va[a] : vb[b];
-                ids[q * K + k] = first ? ia[a++] : ib[b++] + (int32_t) h;
+                ids[q * K + k] = first ? da : db;
+                if (first) ++a; else ++b;
             }
         return;
     }
@@ -4026,18 +4030,21 @@ const float * Qwen35::decode_batch_end(int g, int32_t * ids, float * vals) {
     return glog_[g].as<float>();
 }
 
-void Qwen35::rs_lm(const float * x, float * out, int nt) {
-    const DevMat & W = M(f_.find("output.weight") ? "output.weight" : "token_embd.weight");
+void Qwen35::rs_lm(const float * x, float * out, int nt, int64_t ids) {
+    DevMat W = M(f_.find("output.weight") ? "output.weight" : "token_embd.weight");
     const int64_t V = c_.n_vocab;
     if (nt > mv_cols_ || 2 * W.L.N != V || !W.quant()) throw std::runtime_error("row split: lm head");
+    if (ids > 0 && ids < V && ids % (2 * RS_RUN) == 0 && !W.L.row) { W.L.N = ids / 2; W.L.n_rg = W.L.N / 64; }
     if (q8_src_ != x) { quantize_q8_1(x, q8_.p, W.L.K, nt, st_); q8_src_ = x; }
     mv_q8(W, 0, q8_.p, W.L.K / QK8, out + ts_rank_ * (V / 2), V, nt, st_);
 }
 
 void Qwen35::rs_row(bool mtp, int64_t off, float * out) const {
     const int64_t h = c_.n_vocab / 2, o = ts_rank_ * h;
-    G9_CK(hipMemcpyAsync(out + o, (mtp ? mtplog_ : logits_).as<float>() + off + o, (size_t) h * 4, hipMemcpyDeviceToHost, st_));
+    std::vector<float> v((size_t) h);
+    G9_CK(hipMemcpyAsync(v.data(), (mtp ? mtplog_ : logits_).as<float>() + off + o, (size_t) h * 4, hipMemcpyDeviceToHost, st_));
     G9_CK(hipStreamSynchronize(st_));
+    for (int64_t j = 0; j < h; j += RS_RUN) memcpy(out + rs_id(ts_rank_, (int) j), v.data() + j, RS_RUN * 4);
 }
 
 void Qwen35::row_to_host(const float * row, float * out) const {

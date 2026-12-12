@@ -64,6 +64,8 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | `G9_PLE_PF` | `1` | Qwen4: before each decode step, ask the kernel to read the n-gram table rows the step needs (`madvise(MADV_WILLNEED)`), so a row that has left the page cache is read in parallel. `0` skips the call. Same output. | ZFS hosts, or any host where `madvise` is slow and RAM holds the table (11.5 GB for UD-Q4_K_XL): `0` gave +2 to 5 % decode there (found by wlatic in PR 14). Keep `1` if RAM is tight: a table that has left RAM then costs up to 5 ms a token. | opt-in |
 | `G9_QSA` | `1` | Qwen4: `0` turns off the QSA block selection past 2051 tokens (the old behaviour: long prompts stop with an error). | A/B. | debug |
 | `G9_VERIFY_B` | 1 | Qwen4: a draft check reads the mixer and router weights once for all its columns, as several slots' steps do (same numbers). `0`: once a column. | A/B only. | default |
+| `G9_ATTN_COLS` | 1 | Qwen4, 2 to 8 columns: a draft check's attention (short contexts, f16 KV in VRAM) runs all columns in one launch (same numbers). `0`: two launches a column. | A/B only. | default |
+| `G9_HC_FN` | 1 | Qwen4, 2 to 8 columns: the hyper-connection mixer in one launch (same numbers). `0`: three launches. Not used while a prompt is read beside decode or with the layer split. | A/B only. | default |
 | `G9_QSA_QG` | `64` | Qwen4 QSA prefill: query tokens scored and selected per group. | Tuning prefill memory. | debug |
 
 ## Prefill (GEMM path)

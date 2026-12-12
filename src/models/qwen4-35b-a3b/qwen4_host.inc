@@ -55,6 +55,16 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
         } else if (q4_cols() && nt > 1 && nt <= 8 && m == 3 && q4_hc_b()) {
             // q4-slotsmax: the down half for all B columns at once (k_hc_norm_b + k_hc_down_b, qwen4_slots.inc), then k_q4_hcup
             block_q8_1 * yqd = (block_q8_1 *) hgate_.p;   // [nt][hc][E / 32] q8_1 (hgate_ is the unfused path's; not used here)
+            static const bool fn = !getenv("G9_HC_FN") || atoi(getenv("G9_HC_FN")) != 0;
+            if (fn && inject && !card_shared && split_ == 0 && (!comm_ || rs_) && Wd.L.n_rg == 5) {
+#define Q4_FN(N_) case N_: k_hcfn<N_><<<60, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, yqd, hl, ps, NL, sc, \
+                    c.eps, (block_q8_1 *) q8b_.p, xo, qo); break;
+                switch (nt) { Q4_FN(2) Q4_FN(3) Q4_FN(4) Q4_FN(5) Q4_FN(6) Q4_FN(7) default: Q4_FN(8) }
+#undef Q4_FN
+                hinj_p_ ^= 1;
+                q8_src_ = xn_.as<float>();
+                return;
+            }
             k_hc_norm_b<<<dim3(Q4_HC, nt), 256, 0, st_>>>(R, bo, io, nw, yqd, sc, c.eps);
             const dim3 gdb((unsigned) Wd.L.n_rg, 12);
             if (nt <= 2) k_hc_down_b<3, 2><<<gdb, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, yqd, hl, ps, NL, nt);
@@ -483,6 +493,11 @@ const float * Qwen35::q4_mtp(const float * h, const int32_t * toks, int n, int p
     if (prof_lm) G9_CK(hipEventRecord(prof_lm, st_));
     const DevMat & Wo = M(q4_lm(f_));
     mtp_nlog_ = rs_ ? c.n_vocab : (int) Wo.L.N;
+    if (rs_ && mtp_vocab > 0 && mtp_vocab < c.n_vocab && !Wo.L.row) {
+        mtp_nlog_ = std::min<int>((mtp_vocab + 2 * RS_RUN - 1) / (2 * RS_RUN) * (2 * RS_RUN), c.n_vocab);
+        rs_lm(xn_.as<float>(), mtplog_.as<float>(), 1, mtp_nlog_);
+        return mtplog_.as<float>();
+    }
     if (!rs_ && mtp_vocab > 0 && Wo.quant() && Wo.L.n_mat == 1) {   // reduced draft vocab: the first rows of the same matrix (mtp()'s)
         DevMat Wr = Wo;
         if (Wr.L.row) Wr.L.N = std::min<int64_t>(mtp_vocab, Wo.L.N);
