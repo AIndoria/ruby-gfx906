@@ -632,6 +632,7 @@ private:
         GenOut & out = j.out;
         Qwen35 & m = *m_;
         m.use_slot(s);
+        static const int LKMAX = getenv("G9_LOOKUP_MAX") ? std::min(Qwen35::NMAX - 1, atoi(getenv("G9_LOOKUP_MAX"))) : 4;
         const int Dmax = mtp_d_, NM = Qwen35::NMAX, V = m.n_vocab();
         if (m.n_past() + Dmax + 1 >= n_ctx_) { out.finish = "length"; S.done = true; return; }
         std::vector<int32_t> d(NM), in(NM), ys(NM), nd(NM);
@@ -650,7 +651,7 @@ private:
         // lookup drafts over cur then y (spec_ctl.h; G9_NGRAM): fixed tokens like the MTP head's, so the accept rules
         // below are unchanged (greedy: plain decode's text; sampled: draft k kept with p(draft), else a draw without it)
         const int nh = (int) S.cur.size() + 1;
-        int ng = ctl.lookup([&](int i) { return i < nh - 1 ? S.cur[i] : S.y; }, nh, nd.data(), NM - 1);
+        int ng = ctl.lookup([&](int i) { return i < nh - 1 ? S.cur[i] : S.y; }, nh, nd.data(), LKMAX);
         if (ng > 0 && m.n_past() + ng + 1 >= n_ctx_) ng = 0;
         const bool d0 = ng == 0 || ctl.mtp_first();
         m.mtp_vocab = ctl.draft_vocab();

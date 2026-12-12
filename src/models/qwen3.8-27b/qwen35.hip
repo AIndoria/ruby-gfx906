@@ -2536,7 +2536,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
                          ext_head ? " (a separate file; the built-in head is not loaded)" : "");
     if (mtp_on_) { mtpe_.alloc(NB * E * 4); cat_.alloc(NB * (c.qwen4 ? c.hc : 1) * 2 * E * 4); mtph_.alloc(HW * 4); mtplog_.alloc((size_t) c.n_vocab * 4); }
     hpend_.alloc(HW * 4); hcat_.alloc(NB * HW * 4);
-    tkv_.alloc(((size_t) ((c.n_vocab + 4095) / 4096) + 1) * 64 * 4); tki_.alloc(((size_t) ((c.n_vocab + 4095) / 4096) + 1) * 64 * 4);
+    tkv_.alloc(((size_t) ((c.n_vocab + 4095) / 4096) + 1) * 512 * 4); tki_.alloc(((size_t) ((c.n_vocab + 4095) / 4096) + 1) * 512 * 4);
     G9_CK(hipHostMalloc((void **) &tk_host_, 1024 * 4));
     scores_.alloc((size_t) c.n_head * o.n_ctx * 4);
     attn_part_.alloc((size_t) attn_nch() * std::max<size_t>(NM, BMAX) * c.n_head * (c.head_dim + 2) * 4);   // k_attn_split(q): <= attn_nch() chunks, NMAX tokens or BMAX batched columns
@@ -3773,8 +3773,10 @@ const float * Qwen35::draft_head(const DevMat & Wo, const float * x) {
 // argmax (ties: the lower id), the winner knocked out each round. Pass 1: 4096 logits a block -> K candidates a block;
 // pass 2: one block over those (<= 61 x 64 for 248320 logits).
 template <int P>
-__global__ void __launch_bounds__(1024) k_topk(const float * __restrict__ x, const int * __restrict__ xi, int n, int K,
-                                               float * __restrict__ ov, int * __restrict__ oi) {
+__global__ void __launch_bounds__(1024) k_topk(const float * __restrict__ x, int64_t xs, const int * __restrict__ xi, int n, int K,
+                                               float * __restrict__ ov, int * __restrict__ oi, int os) {
+    x += blockIdx.y * xs; if (xi) xi += blockIdx.y * xs;   // blockIdx.y: the row
+    ov += (size_t) blockIdx.y * os; oi += (size_t) blockIdx.y * os;
     __shared__ float rv[16]; __shared__ int ri[16]; __shared__ int win;
     const int t = threadIdx.x, base = blockIdx.x * 1024 * P;
     float v[P]; int id[P];
@@ -3824,14 +3826,13 @@ void Qwen35::topk_enqueue(const float * src, int64_t stride, int nrows, int K, f
     const int n = nv > 0 && nv < c_.n_vocab ? nv : c_.n_vocab, nb = (n + 4095) / 4096, m = nb * K;
     if (m > 4096 * 4) throw std::runtime_error("qwen35: top-k pass 2 too large");
     float * cv = tkv_.as<float>(); int * ci = (int *) tki_.p;
-    for (int r = 0; r < nrows; ++r) {   // the stream orders each row's copy before the next row reuses the buffers
-        k_topk<4><<<nb, 1024, 0, st_>>>(src + r * stride, nullptr, n, K, cv, ci);
-        float * fv = cv + m; int * fi = ci + m;   // pass 2 writes after the candidates (buffers hold 64 a block, nb >= 2)
-        if (m <= 4096) k_topk<4><<<1, 1024, 0, st_>>>(cv, ci, m, K, fv, fi);
-        else k_topk<16><<<1, 1024, 0, st_>>>(cv, ci, m, K, fv, fi);
-        G9_CK(hipMemcpyAsync(host + r * K, fv, K * 4, hipMemcpyDeviceToHost, st_));
-        G9_CK(hipMemcpyAsync(host + 512 + r * K, fi, K * 4, hipMemcpyDeviceToHost, st_));
-    }
+    // all rows in one launch a pass; pass 2 writes after the rows' candidates (rows x K <= 512: the buffers hold 512 a block + 512)
+    k_topk<4><<<dim3(nb, nrows), 1024, 0, st_>>>(src, stride, nullptr, n, K, cv, ci, m);
+    float * fv = cv + (size_t) nrows * m; int * fi = ci + (size_t) nrows * m;
+    if (m <= 4096) k_topk<4><<<dim3(1, nrows), 1024, 0, st_>>>(cv, m, ci, m, K, fv, fi, K);
+    else k_topk<16><<<dim3(1, nrows), 1024, 0, st_>>>(cv, m, ci, m, K, fv, fi, K);
+    G9_CK(hipMemcpyAsync(host, fv, (size_t) nrows * K * 4, hipMemcpyDeviceToHost, st_));
+    G9_CK(hipMemcpyAsync(host + 512, fi, (size_t) nrows * K * 4, hipMemcpyDeviceToHost, st_));
 }
 
 void Qwen35::mtp_upload(const float * rows, int n) {

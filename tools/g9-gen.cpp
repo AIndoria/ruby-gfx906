@@ -343,7 +343,7 @@ int main(int argc, char ** argv) {
     if (depth + (int) toks.size() + n_gen > n_ctx) { fprintf(stderr, "depth + prompt + n exceeds ctx %d\n", n_ctx); return 1; }
     if (depth > 0) m.bench_depth(depth);
 
-    const int V = m.n_vocab(), E = mc.qwen.n_embd, NM = Qwen35::NMAX;
+    const int V = m.n_vocab(), E = mc.qwen.n_embd, NM = Qwen35::NMAX, NL = getenv("G9_LOOKUP_MAX") ? std::min(NM - 1, atoi(getenv("G9_LOOKUP_MAX"))) : 4;
     if (check_pf_) {
         std::vector<std::vector<float>> la;
         std::vector<float> row(V), all((size_t) toks.size() * V);
@@ -447,7 +447,7 @@ int main(int argc, char ** argv) {
         while (!done) {
             if (m.n_past() + mtp_d + 1 > n_ctx) break;
             const int np = (int) pt.size();
-            int ng = ctl.lookup([&](int i) { return hs[i]; }, (int) hs.size(), nd.data(), NM - 1);
+            int ng = ctl.lookup([&](int i) { return hs[i]; }, (int) hs.size(), nd.data(), NL);
             if (ng > 0 && m.n_past() + ng + 1 > n_ctx) ng = 0;
             const bool d0 = ng == 0 || ctl.mtp_first();   // the MTP head drafts token 0 (else it only takes the pairs)
             m.mtp_vocab = ctl.draft_vocab();

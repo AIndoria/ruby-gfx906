@@ -81,7 +81,7 @@ public:
     bool tsplit() const { return ts_ != nullptr; }
 
     // ---- multi-token forward (MTP verify, chunked prefill) and the MTP head (ruby)
-    static constexpr int NMAX = 5;                  // tokens a forward_n (draft depth <= 4)
+    static constexpr int NMAX = 8;                  // tokens a forward_n (MTP draft depth <= 4, DFlash2 7 drafts)
     static constexpr int VMAX = 6;                  // columns a verify_batch (2 slots x 3); the saved GDN rows hold this many
     // feed n (1..NMAX) tokens at positions n_past .. n_past + n - 1 WITHOUT committing the recurrent state: logits
     // of every token (logits_n(i), device), the output-normed hidden of every token (h_n(i), device); KV rows are
