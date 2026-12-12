@@ -2,6 +2,7 @@
 // rocBLAS. ggml's dequantisers define the values (the same numbers ggml's CPU / CUDA paths produce), so the GEMM
 // differs from llama.cpp's MMQ only in activation precision (fp16 here, q8_1 there) and summation order.
 #pragma once
+#include <functional>
 #include <hip/hip_runtime.h>
 #include "mv.h"
 #include "device.h"
@@ -36,6 +37,11 @@ public:
     // a new chunk: the matmuls will (probably) come in the order of the last chunk; weights of matmul i + 1 are
     // dequantised on a second stream while matmul i runs (G9_GEMM_SYNC=1: off). A different order falls back.
     void begin();
+    // x is half of each input row on this card (row split): K / 2 floats a token, cut in pieces of xj_kd. run() quantises its
+    // half and xjoin exchanges the int8 form (the 32-blocks are independent: the whole row's numbers). Set for one run().
+    std::function<void(const void * src, void * dst, int w, int n)> xjoin;   // n rows of w ints -> this half's places in n rows of 2 w
+    int xj_kd = 0;
+    static bool int8_path(const DevMat & W);
     void set_stream(hipStream_t s);   // the old one must be idle
     // causal attention of nt query tokens at positions pbase .. pbase + nt - 1 over an f16 KV cache (key row stride
     // n_head_kv * hd halves): ao[nt][n_head][hd] = softmax(scale q k^T) v * sigmoid(gate) (gate null: no gate); q / gate [nt][n_head][hd] fp32
@@ -63,6 +69,7 @@ private:
     DevBuf aq_, as_, ap_, ao_;
     DevBuf part_;                  // int8 path: split-K partials [ks][T][N] (k_mmq)
     DevBuf qx_;                    // int8 path: activations (int8, scales, 16-sums)     // attention: q fp16, scores fp32, probabilities fp16, output fp32
+    DevBuf qh_;                    // xjoin: this card's half of qx_
     DevBuf slot_[2];               // fp16 weights: prefetched (slot i & 1 for matmul i), or dequantised in place (slot 0)
     Grp slot_mat_[2];
     int slot_pos_[2] = {-1, -1};

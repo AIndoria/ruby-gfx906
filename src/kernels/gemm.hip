@@ -1248,11 +1248,13 @@ void Gemm::run(const DevMat & W, const float * x, int64_t ldx, float * out, int6
     run_multi(&w1, 1, x, ldx, &out, nt);
 }
 
+static bool gemm_i8on() { static const bool v = !(getenv("G9_GEMM_I8") && !strcmp(getenv("G9_GEMM_I8"), "0")); return v; }
+bool Gemm::int8_path(const DevMat & W) { return gemm_i8on() && W.L.K % 128 == 0 && dq8_supported(W.L.type); }
+
 void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t ldx, float * const * out, int nt) {
     if (nw < 1 || nw > 4) throw std::runtime_error("gemm: 1 .. 4 matrices");
     Grp g; g.n = nw;
-    static const bool i8on = !(getenv("G9_GEMM_I8") && !strcmp(getenv("G9_GEMM_I8"), "0"));
-    g.i8 = i8on && W[0]->L.K % 128 == 0;
+    g.i8 = gemm_i8on() && W[0]->L.K % 128 == 0;
     for (int j = 0; j < nw; ++j) {
         g.w[j] = W[j];
         if (W[j]->L.K != W[0]->L.K) throw std::runtime_error("gemm: K differs in a group");
@@ -1278,6 +1280,7 @@ void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t 
     static const bool notrans = getenv("G9_GEMM_NT") != nullptr;   // weights [N][K] (T, N GEMM) instead of [K][N] (N, N)
     if (f32out && nw > 1) throw std::runtime_error("gemm: G9_GEMM_OUT=f32 with a group");
     if (g.i8) { run_i8(g, x, ldx, out, nt); return; }
+    if (xjoin) throw std::runtime_error("gemm: a split input needs the int8 path");
     grow(xh_, (size_t) nt * K * 2, st_);
     if (!f32out) grow(oh_, (size_t) nt * N * 2, st_);
     hipEvent_t e0 = nullptr, e1 = nullptr, e2 = nullptr;
@@ -1341,6 +1344,16 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
     hipEvent_t e0 = nullptr, e1 = nullptr, e2 = nullptr;
     if (prof_) { G9_CK(hipEventCreate(&e0)); G9_CK(hipEventCreate(&e1)); G9_CK(hipEventCreate(&e2)); G9_CK(hipEventRecord(e0, st_)); }
     const int64_t nb = (int64_t) nt * (K / 32);
+    if (xjoin) {
+        grow(qh_, (xqb + xdb + xsb) / 2 + 64, st_);
+        int8_t * hq = qh_.as<int8_t>();
+        float * hd = (float *) (hq + xqb / 2), * hs = (float *) ((uint8_t *) hd + xdb / 2);
+        k_qx<<<(unsigned) ((nb / 2 + 255) / 256), 256, 0, st_>>>(x, K / 2, K / 2, nb / 2, hq, hd, g.mn ? hs : nullptr);
+        const int nr = (int) (nt * (K / 2 / xj_kd));
+        xjoin(hq, xq, xj_kd / 4, nr);
+        xjoin(hd, xd, xj_kd / 32, nr);
+        if (g.mn) xjoin(hs, xs, xj_kd / 16, nr);
+    } else
     k_qx<<<(unsigned) ((nb + 255) / 256), 256, 0, st_>>>(x, ldx, K, nb, xq, xd, g.mn ? xs : nullptr);
     const int i = pos_++;
     cur_.push_back(g);

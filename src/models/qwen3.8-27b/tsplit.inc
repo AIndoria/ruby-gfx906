@@ -55,6 +55,7 @@ struct TsComm {
     static constexpr size_t RS_INTS = (size_t) 1 << 18, RS_FLAGS = (size_t) 2 * 64 * TS_FS;
     int * rbuf[2] = {}, * rflg[2] = {}, * rb[2][2] = {}, * rf[2][2] = {};
     uint32_t seq2[2] = {0, 0};
+    float * stg[2] = {};      // join through the copy engine: per rank [its packed half][the other half], TS_FLOATS each
     static constexpr size_t FLAG_INTS = (size_t) 2 * 2 * TS_NB * TS_FS;
 
     TsComm(int a, int b) {
@@ -79,6 +80,7 @@ struct TsComm {
             }
             G9_CK(hipHostGetDevicePointer((void **) &dflags[r], flags, 0));
             G9_CK(hipHostGetDevicePointer((void **) &derr[r], err, 0));
+            G9_CK(hipMalloc((void **) &stg[r], 2 * TS_FLOATS * 4));
             int khz = 0;
             G9_CK(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, dev[r]));
             limit[r] = (unsigned long long) (khz > 0 ? khz : 100000) * 1000ull * 30ull;   // 30 s
@@ -88,6 +90,7 @@ struct TsComm {
     ~TsComm() {
         for (int r = 0; r < 2; ++r) if (buf[r]) (void) hipHostFree(buf[r]);
         for (int r = 0; r < 2; ++r) { if (rbuf[r]) (void) hipHostFree(rbuf[r]); if (rflg[r]) (void) hipHostFree(rflg[r]); }
+        for (int r = 0; r < 2; ++r) if (stg[r]) (void) hipFree(stg[r]);
         if (flags) (void) hipHostFree(flags);
         if (err) (void) hipHostFree(err);
     }

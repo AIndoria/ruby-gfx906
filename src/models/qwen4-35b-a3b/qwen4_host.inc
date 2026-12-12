@@ -308,6 +308,7 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode) {
     q4_record_pool_positions(pbase, nt);
     // each block's combine (R += out 2 sigmoid(inject)) runs inside the next mixer's norm (hc_pre bo); PLE needs it first
     const float * pend = nullptr;
+    part(-nt);
     for (int il = 0; il < c.n_layer; ++il) {
         if (il && mode == 2) pf_yield(true);
         if (il == c.ple_layer) { if (pend) hc_post(nt); pend = nullptr; ple_apply(nt); }
@@ -317,22 +318,28 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode) {
             hop(hres_, (size_t) nt * HW * 4);
             if (mode == 2 && gemm_) gemm_->begin();
         }
+        part(POTHER);
         hc_pre(L(il, "hc_attn_"), hres_.as<float>(), nt, true, pend);
         dfl_tap(il, nt);
+        part(PMIX);
         if (c.is_recr[il]) {
             if (mode == 0) layer_gdn(il); else if (mode == 1) layer_gdn_n(il, nt); else layer_gdn_pf(il, nt);
         } else {
             if (idx_on_) qsa_index(il, nt, pbase);
             layer_attn(il, pos4, nt, pbase);
         }
+        part(c.is_recr[il] ? PGDN : PATT);
         ts_sum(t_.as<float>(), (size_t) nt * c.n_embd);
         hc_pre(L(il, "hc_ffn_"), hres_.as<float>(), nt, true, t_.as<float>());
+        part(PMIX);
         layer_moe(il, nt);
+        part(PFFN);
         ts_sum(t_.as<float>(), (size_t) nt * c.n_embd);
         pend = t_.as<float>();
     }
     hc_pre("output_hc_", hres_.as<float>(), nt, false, pend);   // the final mixer is the output norm -> xn_ (R combined in place)
     G9_CK(hipMemcpyAsync(hbuf_.p, hres_.p, (size_t) nt * HW * 4, hipMemcpyDeviceToDevice, st_));   // the MTP h (the final residual)
+    part(PMIX, true);
 }
 
 // G9_HC_CV (default 1): hc mixer columns a block in the MTP verify (forward_n) and a multi-pair draft step: the weights

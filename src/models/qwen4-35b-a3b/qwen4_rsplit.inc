@@ -255,7 +255,16 @@ __global__ void __launch_bounds__(256) k_rs_join(const int * __restrict__ src, i
     for (int i = g0; i < n4; i += gn) *(int4 *) (dst + (i / w4) * ds + (rank ^ 1) * w + (i % w4) * 4) = ((const int4 *) other)[i];
 }
 
-// shares TsComm::sum's buffers, flags and sequence numbers
+// rows src [n][w ints, ss apart] -> dst (ds apart)
+__global__ void __launch_bounds__(256) k_rs_copy(const int * __restrict__ src, int64_t ss, int * __restrict__ dst, int64_t ds, int w, int n) {
+    const int w4 = w / 4;
+    const int64_t n4 = (int64_t) n * w4;
+    for (int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x; i < n4; i += (int64_t) gridDim.x * 256)
+        *(int4 *) (dst + (i / w4) * ds + (i % w4) * 4) = *(const int4 *) (src + (i / w4) * ss + (i % w4) * 4);
+}
+
+// shares TsComm::sum's buffers, flags and sequence numbers. From G9_RS_DMA KiB (default 128; 0: never) the halves move with
+// the copy engine: a kernel writes host memory at a third of the link's rate
 void TsComm::join(int r, const void * src, int64_t ss, void * dst, int64_t ds, int w, int n, hipStream_t s) {
     const int step = (int) (TS_FLOATS / w);
     for (int o = 0; o < n; o += step) {
@@ -263,6 +272,20 @@ void TsComm::join(int r, const void * src, int64_t ss, void * dst, int64_t ds, i
         const uint32_t q = ++seq[r];
         const int slot = q & 1, nb = std::max(1, std::min(TS_NB, (m * w + 2047) / 2048));
         int * fm = dflags[r] + (size_t) (r * 2 + slot) * TS_NB * TS_FS, * fo = dflags[r] + (size_t) ((r ^ 1) * 2 + slot) * TS_NB * TS_FS;
+        static const size_t dma = (size_t) (getenv("G9_RS_DMA") ? atoll(getenv("G9_RS_DMA")) : 128) << 10;
+        const size_t by = (size_t) m * w * 4;
+        if (dma && by >= dma) {
+            const int * sp = (const int *) src + o * ss;
+            int * dp = (int *) dst + o * ds, * out = (int *) stg[r], * in = out + TS_FLOATS;
+            const unsigned gb = (unsigned) std::min<size_t>(240, (by / 16 + 255) / 256);
+            if (ss != w) { k_rs_copy<<<gb, 256, 0, s>>>(sp, ss, out, w, w, m); } else out = (int *) sp;
+            G9_CK(hipMemcpyAsync(buf[r] + slot * TS_FLOATS, out, by, hipMemcpyDeviceToHost, s));
+            k_rs_join<<<1, 256, 0, s>>>(sp, ss, dp, ds, w, 0, r, (int *) dbuf[r][r], (const int *) dbuf[r][r ^ 1], fm, fo, (int) q, derr[r], limit[r]);
+            G9_CK(hipMemcpyAsync(in, buf[r ^ 1] + slot * TS_FLOATS, by, hipMemcpyHostToDevice, s));
+            if (sp != dp + r * w) k_rs_copy<<<gb, 256, 0, s>>>(out, w, dp + r * w, ds, w, m);
+            k_rs_copy<<<gb, 256, 0, s>>>(in, w, dp + (r ^ 1) * w, ds, w, m);
+            continue;
+        }
         k_rs_join<<<nb, 256, 0, s>>>((const int *) src + o * ss, ss, (int *) dst + o * ds, ds, w, m, r, (int *) dbuf[r][r] + slot * TS_FLOATS,
                                      (const int *) dbuf[r][r ^ 1] + slot * TS_FLOATS, fm, fo, (int) q, derr[r], limit[r]);
     }

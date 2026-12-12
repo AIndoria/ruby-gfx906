@@ -2876,6 +2876,43 @@ int Qwen35::mv_split(const std::string & name, const float * x, int64_t K, float
     return ks;
 }
 
+// G9_PARTS=1: an event after each part of q4_body; the time since the event before goes to that part. Printed at exit, by card and
+// columns, the cost of an event itself taken off (PNIL: two in a row)
+enum { PMIX, PGDN, PATT, PFFN, PJOIN, POTHER, PNIL, PN };
+struct PartProf {
+    std::vector<hipEvent_t> ev; std::vector<int> kind; size_t n = 0; int rank, nt = 0;
+    struct Sum { double us[PN] = {}; long cnt[PN] = {}, passes = 0; };
+    std::map<int, Sum> by;
+    explicit PartProf(int r) : rank(r) {}
+    ~PartProf() {
+        static const char * nm[] = {"mixers", "gdn", "attention", "ffn", "exchange", "other"};
+        for (auto & b : by) {
+            const Sum & s = b.second; const double nil = s.cnt[PNIL] ? s.us[PNIL] / s.cnt[PNIL] : 0; double all = 0;
+            std::string l;
+            for (int k = 0; k < PNIL; ++k) { const double ms = (s.us[k] - nil * s.cnt[k]) / 1e3 / s.passes; all += ms; char c[96]; snprintf(c, 96, "  %s %.3f (%.0f)", nm[k], ms, (double) s.cnt[k] / s.passes); l += c; }
+            fprintf(stderr, "parts: card %d, %d columns, %ld passes, ms a pass %.3f:%s  [event %.1f us]\n", rank, b.first, s.passes, all, l.c_str(), nil);
+        }
+    }
+};
+void Qwen35::part(int kind, bool end) {
+    static const bool on = getenv("G9_PARTS") && atoi(getenv("G9_PARTS")) != 0;
+    if (!on) return;
+    if (!parts_) parts_ = std::make_shared<PartProf>(ts_rank_);
+    PartProf & P = *parts_;
+    auto rec = [&](int k) {
+        if (P.n == P.ev.size()) { hipEvent_t e; G9_CK(hipEventCreate(&e)); P.ev.push_back(e); P.kind.push_back(0); }
+        P.kind[P.n] = k; G9_CK(hipEventRecord(P.ev[P.n++], st_));
+    };
+    if (kind < 0) { P.n = 0; P.nt = -kind; rec(PNIL); rec(PNIL); return; }   // a pass of -kind columns starts
+    if (!P.n) return;
+    rec(kind);
+    if (!end) return;
+    G9_CK(hipStreamSynchronize(st_));
+    auto & s = P.by[P.nt]; ++s.passes;
+    for (size_t i = 1; i < P.n; ++i) { float ms = 0; G9_CK(hipEventElapsedTime(&ms, P.ev[i - 1], P.ev[i])); s.us[P.kind[i]] += ms * 1e3; ++s.cnt[P.kind[i]]; }
+    P.n = 0;
+}
+
 // the heads' outputs are cut by heads, kd / 2 (GDN: in each of the kd-wide chunks) or half the attention heads at a time;
 // the output matrices are whole, so their inputs are joined first
 void Qwen35::out_gdn(int il, int nt) {
@@ -2883,7 +2920,9 @@ void Qwen35::out_gdn(int il, int nt) {
     const void * y = q8b_.p;
     if (rs_) {
         const int KD = c_.key_dim(), w = KD / 32 * 9;
+        part(PGDN);
         comm_->join(ts_rank_, y, w, rsj_.p, 2 * w, w, nt * (c_.ssm_inner / KD), st_);
+        part(PJOIN);
         y = rsj_.p;
     }
     mv_q8(Wo, 0, y, Wo.L.K / QK8, t_.as<float>(), Wo.L.N, nt, st_);
@@ -2892,16 +2931,32 @@ void Qwen35::out_gdn(int il, int nt) {
 void Qwen35::out_gdn_f(int il, int nt) {
     if (!rs_) { mv(L(il, "ssm_out.weight"), gn_.as<float>(), c_.ssm_inner, t_.as<float>(), nt); return; }
     const int KD = c_.key_dim();
+    if (rs_out_i8(L(il, "ssm_out.weight"), gn_.as<float>(), KD, nt)) return;
     comm_->join(ts_rank_, gn_.p, KD, rsj_.p, 2 * KD, KD, nt * (c_.ssm_inner / KD), st_);
     q8_src_ = nullptr;
     mv(L(il, "ssm_out.weight"), rsj_.as<float>(), 2 * (int64_t) c_.ssm_inner, t_.as<float>(), nt);
     q8_src_ = nullptr;
 }
 
+// a prompt chunk: each card quantises its half of the inputs, and the int8 halves are exchanged (0.28 of the floats)
+bool Qwen35::rs_out_i8(const std::string & name, const float * x, int kd, int nt) {
+    static const bool on = !getenv("G9_RS_I8") || atoi(getenv("G9_RS_I8")) != 0;
+    const DevMat & W = M(name);
+    if (!on || nt <= mv_cols_ || !gemm_ || kd % 64 || !Gemm::int8_path(W)) return false;
+    gemm_->xj_kd = kd;
+    gemm_->xjoin = [this](const void * s, void * d, int w, int n) { part(POTHER); comm_->join(ts_rank_, s, w, d, 2 * w, w, n, st_); part(PJOIN); };
+    gemm_->run(W, x, W.L.K / 2, t_.as<float>(), W.L.N, nt);
+    gemm_->xjoin = nullptr;
+    return true;
+}
+
 void Qwen35::out_attn(int il, int nt) {
     const int K = c_.n_head * c_.head_dim;
     if (!rs_) { mv(L(il, "attn_output.weight"), ao_.as<float>(), K, t_.as<float>(), nt); return; }
+    if (rs_out_i8(L(il, "attn_output.weight"), ao_.as<float>(), K, nt)) return;
+    part(PATT);
     comm_->join(ts_rank_, ao_.p, K, rsj_.p, 2 * K, K, nt, st_);
+    part(PJOIN);
     q8_src_ = nullptr;
     mv(L(il, "attn_output.weight"), rsj_.as<float>(), 2 * (int64_t) K, t_.as<float>(), nt);
     q8_src_ = nullptr;
@@ -3076,7 +3131,7 @@ void Qwen35::layer_moe(int il, int nt) {
     const int Fr = rs ? F / 2 : F, Er = rs ? E / 2 : E;   // rows of gate / up and of down held here
     // row split: SwiGLU writes this card's half rows to myq_ (free by then), both halves meet in mhq_
     block_q8_1 * hql = (block_q8_1 *) (rs ? myq_.p : mhq_.p);
-    auto hjoin = [&](int n) { if (rs) comm_->join(ts_rank_, myq_.p, Fr / 32 * 9, mhq_.p, F / 32 * 9, Fr / 32 * 9, n, st_); };
+    auto hjoin = [&](int n) { if (rs) { part(PFFN); comm_->join(ts_rank_, myq_.p, Fr / 32 * 9, mhq_.p, F / 32 * 9, Fr / 32 * 9, n, st_); part(PJOIN); } };
     const float * Wr32 = c.qwen4 ? Vv(L(il, "ffn_gate_inp.weight")) : nullptr;   // qwen4: raw fp32 rows (k_router_f32)
     const DevMat * Wrp = Wr32 ? nullptr : &M(L(il, "ffn_gate_inp.weight"));
     if (Wrp && Wrp->quant()) throw std::runtime_error("qwen35: a quantized router (ffn_gate_inp) is not supported");
@@ -3167,7 +3222,7 @@ void Qwen35::layer_moe(int il, int nt) {
         // are built on the device (k_moe_group) and the kernels launched for the most rows / items a chunk can have: no ids
         // readback and stream sync a layer, so the host keeps queueing (a layer split's two cards run different chunks at once)
         static const int mdev_env = getenv("G9_MOE_DEV") ? (atoi(getenv("G9_MOE_DEV")) != 0) : -1;
-        const bool mdev = mdev_env >= 0 ? mdev_env != 0 : split_ != 0;
+        const bool mdev = !rs && (mdev_env >= 0 ? mdev_env != 0 : split_ != 0);   // row split: both cards need the same row order, k_moe_group's is its own
         if (mdev && items && mm[0] && (mrg || mm[1]) && mm[2] && NE <= 512) {
             const int ne = std::min(NE, nz), nrmax = std::min(mrows_max_, nz + 7 * ne);
             int * d = mrow_.as<int>();
@@ -3257,7 +3312,7 @@ void Qwen35::layer_moe(int il, int nt) {
     if (!shx) ffn_dense(il, nt, "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight", msh_.as<float>());
     const int eo = rs ? ts_rank_ * Er : 0;
     k_moe_out<<<dim3((Er + 255) / 256, nt), 256, 0, st_>>>(mdn_.as<float>(), K, Er, wts, srow, msh_.as<float>() + eo, sg, t_.as<float>() + eo, E);
-    if (rs) comm_->join(ts_rank_, t_.as<float>() + eo, E, t_.p, E, Er, nt, st_);
+    if (rs) { part(PFFN); comm_->join(ts_rank_, t_.as<float>() + eo, E, t_.p, E, Er, nt, st_); part(PJOIN); }
 }
 
 void Qwen35::layer_gdn_n(int il, int nt, const int * slots, int C) {

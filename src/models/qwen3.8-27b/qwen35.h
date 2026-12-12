@@ -172,9 +172,12 @@ private:
     std::unique_ptr<TsGroup> ts_;
     TsComm * comm_ = nullptr;
     int ts_rank_ = 0, ts_dev_ = 0;
+    std::shared_ptr<struct PartProf> parts_;   // G9_PARTS=1 (measurement only): where a Qwen4 pass's time goes, both cards of a row split too
+    void part(int kind, bool end = false);
     DevBuf rsj_;                           // row split: both cards' head outputs, joined
     void out_gdn(int il, int nt);          // ssm_out on the GDN heads' q8_1 output (q8b_) -> t_
     void out_gdn_f(int il, int nt);        // the same from fp32 (gn_)
+    bool rs_out_i8(const std::string & name, const float * x, int kd, int nt);
     void out_attn(int il, int nt);         // attn_output on ao_ -> t_
     bool rs_ = false;                      // row split (G9_RSPLIT; qwen4_rsplit.inc): block outputs are whole on both cards
     DevBuf rs_bar_;                        // its kernels' grid barrier counter, and the next arrival round
