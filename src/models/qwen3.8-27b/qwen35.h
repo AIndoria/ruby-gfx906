@@ -12,6 +12,7 @@
 #include "gguf_file.h"
 #include "model.h"
 #include "ckpt.h"
+#include "verify_batch.h"
 
 namespace g9 {
 
@@ -81,6 +82,10 @@ public:
     // feed n (1..NMAX) tokens at positions n_past .. n_past + n - 1 WITHOUT committing the recurrent state: logits
     // of every token (logits_n(i), device), the output-normed hidden of every token (h_n(i), device); KV rows are
     // written for all n. Per token the arithmetic is decode()'s, so the logits match decode() bit for bit.
+    bool enable_verify_batch();
+    void forward_verify(const VerifyBatch & batch);
+    void commit_verify(const int * keep);
+    void discard_verify() { verify_pending_ = {}; last_n_ = 0; }
     void forward_n(const int32_t * toks, int n);
     void commit(int a);                             // keep the first a tokens of the last forward_n (GDN / conv, n_past)
     const float * logits_n(int i) const { return logits_.as<float>() + (size_t) i * c_.n_vocab; }
@@ -136,8 +141,13 @@ private:
     const float * ts_h(const float * h, size_t n);   // the MTP head's input: rank 0's rows, on both ranks
     DevBuf ts_hin_;
 
+    // Unlike the single-token batched head, tentative rows may be rejected.
+    struct VerifyBank { DevBuf gates, qkv, table; };
+    std::vector<VerifyBank> verify_banks_;
+    VerifyBatch verify_pending_;
     void layer_gdn(int il);
-    void layer_gdn_n(int il, int nt);              // forward_n: no state write, saves k / v / gates for commit
+    void layer_gdn_n(int il, int nt, const float * projected = nullptr);
+    bool q4_project_qkvz(const DevMat *w, int rows);
     void layer_gdn_pf(int il, int nt);             // prefill: the chunk's tokens, state committed
     void layer_attn(int il, const int pos4[4], int nt, int pbase);
     void layer_ffn(int il, int nt = 1);
@@ -276,9 +286,9 @@ private:
     // the PLE conv / history, the GDN head, the attention (dense or QSA) and the indexer cache (q4_gdn_b, q4_attn_b)
     const float * q4_decode_batch(const int * slots, const int32_t * toks, int B);
     void q4_gdn_b(int il, const int * slots, int B);
-    void q4_attn_b(int il, const int * slots, int B);
-    bool q4_attn_dense_b(int il, const int * slots, int B);
-    void q4_attn_col(int il, int col);                           // column col's attention on the current slot (decode()'s launches)
+    void q4_attn_b(int il, const int * slots, int B, const int * offsets = nullptr);
+    bool q4_attn_dense_b(int il, const int * slots, int B, const int * offsets = nullptr);
+    void q4_attn_col(int il, int col, int offset = 0);                           // column col's attention on the current slot (decode()'s launches)
     std::vector<int64_t> ple_bat_;                               // decode_batch: per column its n-gram window (ngram - 1 history + the token)
     int ple_B_ = 0;                                              // > 0: ple_gather reads ple_bat_ (B columns), else ple_all_
     void q4_forward_n(const int32_t * toks, int n);

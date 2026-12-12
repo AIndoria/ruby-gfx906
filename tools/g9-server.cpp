@@ -224,6 +224,12 @@ public:
         if (mtp_d_ > 0 && !m_->has_mtp()) { fprintf(stderr, "g9-server: no MTP head: --mtp off\n"); mtp_d_ = 0; }
         if (draft_vocab > 0) m_->mtp_vocab = draft_vocab;   // the draft lm_head scores only ids 0 .. N - 1 (the verify is exact)
         S_.resize(n_slots);
+        const char *verify = getenv("G9_BATCH_VERIFY");
+        batch_verify_ = verify && atoi(verify) == 1 && mtp_d_ >= 1 && mtp_d_ <= VerifyBatch::max_drafts &&
+                        n_slots == 2 && bmax_ >= 2 && m_->enable_verify_batch();
+        if (batch_verify_) {
+            for (auto &slot : S_) slot.saved_h.alloc((size_t)Qwen35::NMAX * m_->h_width() * sizeof(float));
+        }
         const int nv = std::max(1, 4 / n_slots);   // checkpoints a slot kept in VRAM (~160 MB each); the rest go to host RAM
         for (int s = 0; s < n_slots; ++s) {        // each slot's state buffers keep their addresses, so a store per slot
             m_->use_slot(s);
@@ -326,6 +332,7 @@ private:
         uint64_t used = 0;                        // last use (least recently used goes first)
         // the request's decoding state
         int mode = 0;                             // 0 plain sampling, 1 greedy MTP, 2 sampled MTP
+        DevBuf saved_h; // per-slot verifier residuals for the next MTP head call
         bool mtp_live = false;                    // MTP state current: ran alone since the prompt
         size_t mtp_n = 0;                         // leading tokens of cur whose MTP state (MTP KV, pending h) is current
         bool done = false;
@@ -575,18 +582,19 @@ private:
                 std::chrono::duration<double, std::milli>(clk::now() - ta).count(), arch_->entries(), arch_->bytes_used() / 1048576.0);
     }
 
-    // one MTP cycle for slot s (greedy: mode 1, sampled: mode 2), the only active slot
-    void mtp_cycle(int s) {
-        Slot & S = S_[s];
-        Job & j = *S.job;
-        GenOut & out = j.out;
-        Qwen35 & m = *m_;
-        m.use_slot(s);
-        const int Dmax = mtp_d_, NM = Qwen35::NMAX, V = m.n_vocab();
-        if (m.n_past() + Dmax + 1 >= n_ctx_) { out.finish = "length"; S.done = true; return; }
-        std::vector<int32_t> d(NM), in(NM), ys(NM), nd(NM);
-        std::vector<float> vs(NM);
-        const int np = (int) S.pt.size();
+    struct Proposal {
+        std::array<int32_t, Qwen35::NMAX> drafts{};
+        int depth = 0, ng = 0;
+        int32_t md0 = -1;
+    };
+
+    Proposal propose(Slot &S, int limit) {
+        Proposal p;
+        auto &d = p.drafts;
+        const int Dmax = mtp_d_, np = (int)S.pt.size();
+        int32_t nd[Qwen35::NMAX];
+        float vs[1];
+        Qwen35 &m = *m_;
         SpecCtl & ctl = S.ctl;
         // gap g (as g9-gen): adaptive depth, draft k + 1 only while draft k's top-1 logit leads its top-2 by >= g
         const float gap = mtp_gap;
@@ -596,32 +604,38 @@ private:
             m.topk_rows(lg, 0, 1, 2, tk2, tv2, m.mtp_nlog()); d[k] = tk2[0];
             return tv2[0] - tv2[1] >= gap;
         };
-        // lookup drafts over cur then y (spec_ctl.h; G9_NGRAM): fixed tokens like the MTP head's, so the accept rules
-        // below are unchanged (greedy: plain decode's text; sampled: draft k kept with p(draft), else a draw without it)
+        // The target sampler sees the same sequence of draws for head and lookup proposals.
         const int nh = (int) S.cur.size() + 1;
-        int ng = ctl.lookup([&](int i) { return i < nh - 1 ? S.cur[i] : S.y; }, nh, nd.data(), NM - 1);
+        int ng = ctl.lookup([&](int i) { return i < nh - 1 ? S.cur[i] : S.y; }, nh, nd, limit);
         if (ng > 0 && m.n_past() + ng + 1 >= n_ctx_) ng = 0;
         const bool d0 = ng == 0 || ctl.mtp_first();
         m.mtp_vocab = ctl.draft_vocab();
         const float * lgd = m.mtp(S.ph, S.pt.data(), np, m.n_past() - np + 1, d0);
         bool more = d0 ? draft(lgd, 0) : false;
-        const int32_t md0 = d0 ? d[0] : -1;
-        ng = ctl.take(ng, nd.data(), md0);
-        if (ng > 0) std::copy(nd.begin(), nd.begin() + ng, d.begin());
+        p.md0 = d0 ? d[0] : -1;
+        ng = ctl.take(ng, nd, p.md0);
+        if (ng > 0) std::copy(nd, nd + ng, d.begin());
         int dd = ng > 0 ? ng : 1;
         for (int k = 1; ng == 0 && k < std::min(Dmax, ctl.mtp_depth()) && more; ++k, ++dd) {
             lgd = m.mtp(m.mtp_h(), &d[k - 1], 1, m.n_past() + k, true);
             more = draft(lgd, k);
         }
-        const int D = dd;   // drafts this cycle
-        in[0] = S.y;
-        for (int k = 0; k < D; ++k) in[k + 1] = d[k];
-        m.forward_n(in.data(), D + 1);
+        p.depth = dd;
+        p.ng = ng;
+        return p;
+    }
+
+    int accept_proposal(Slot &S, const Proposal &p, const float *base, int32_t &nxt) {
+        Qwen35 &m = *m_;
+        const int V = m.n_vocab(), D = p.depth;
+        const auto &d = p.drafts;
+        std::array<int32_t, Qwen35::NMAX> ys{};
+        std::array<float, Qwen35::NMAX> vs{};
         int a = 0;
-        int32_t nxt = -1;
+        nxt = -1;
         if (S.mode == 1) {
-            m.topk_rows(m.logits_n(0), V, D + 1, 1, ys.data(), vs.data());
-            const float * L = m.logits_n(0);
+            m.topk_rows(base, V, D + 1, 1, ys.data(), vs.data());
+            const float * L = base;
             for (; a < D; ++a) {
                 ys[a] = constrain(S, ys[a], L + (size_t) a * V);
                 if (d[a] != ys[a]) break;
@@ -633,7 +647,7 @@ private:
             const int K = S.smp->topk_needed();
             std::vector<int32_t> ki((size_t) (D + 1) * K);
             std::vector<float> kv((size_t) (D + 1) * K), lg;
-            const float * L = m.logits_n(0);
+            const float * L = base;
             if (K) m.topk_rows(L, V, D + 1, K, ki.data(), kv.data());
             auto target = [&](int r) {
                 const float * row = L + (size_t) r * V;
@@ -654,19 +668,79 @@ private:
             if (nxt < 0) nxt = target(D);
             S.smp->accept(nxt);
         }
-        m.commit(a + 1);
-        ctl.seen(md0, md0 >= 0 && (a > 0 ? d[0] : nxt) == md0, ng, a);
+        return a;
+    }
+
+    void finish_proposal(Slot &S, const Proposal &p, int a, int32_t nxt,
+                         const float *base, const float *hidden) {
+        Qwen35 &m = *m_;
+        const int V = m.n_vocab();
+        const auto &d = p.drafts;
+        auto &out = S.job->out;
+        auto &ctl = S.ctl;
+        ctl.seen(p.md0, p.md0 >= 0 && (a > 0 ? d[0] : nxt) == p.md0, p.ng, a);
         for (int k = 0; k < a; ++k) ctl.tok(d[k]);
         ctl.tok(nxt);
         S.cur.push_back(S.y);
         for (int k = 0; k < a; ++k) S.cur.push_back(d[k]);
         S.mtp_n = S.cur.size();
         ++out.cycles; out.accepted += a;
-        for (int k = 0; k < a; ++k) if (!emit(S, d[k], m.logits_n(0) + (size_t) k * V)) break;
+        for (int k = 0; k < a; ++k) if (!emit(S, d[k], base + (size_t) k * V)) break;
         S.y = nxt;
-        if (!S.done) emit(S, nxt, m.logits_n(0) + (size_t) a * V);
-        S.ph = m.h_n(0);
+        if (!S.done) emit(S, nxt, base + (size_t) a * V);
+        S.ph = hidden;
+        if (batch_verify_ && !S.done) {
+            const size_t bytes = (size_t)(a + 1) * m.h_width() * sizeof(float);
+            G9_CK(hipMemcpyAsync(S.saved_h.p, hidden, bytes, hipMemcpyDeviceToDevice, m.stream()));
+            S.ph = S.saved_h.as<float>();
+        }
         S.pt.assign(d.begin(), d.begin() + a); S.pt.push_back(nxt);
+    }
+
+    void mtp_cycle(int s) {
+        Slot &S = S_[s];
+        Qwen35 &m = *m_;
+        m.use_slot(s);
+        if (m.n_past() + mtp_d_ + 1 >= n_ctx_) { S.job->out.finish = "length"; S.done = true; return; }
+        auto p = propose(S, Qwen35::NMAX - 1);
+        std::array<int32_t, Qwen35::NMAX> input{S.y};
+        std::copy_n(p.drafts.begin(), p.depth, input.begin() + 1);
+        m.forward_n(input.data(), p.depth + 1);
+        int32_t next;
+        const int a = accept_proposal(S, p, m.logits_n(0), next);
+        m.commit(a + 1);
+        finish_proposal(S, p, a, next, m.logits_n(0), m.h_n(0));
+    }
+
+    bool verify_overlapping(const std::vector<int> &active) {
+        if (!batch_verify_ || active.size() != 2) return false;
+        Qwen35 &m = *m_;
+        for (int s : active) {
+            const Slot &S = S_[s];
+            if (!S.mtp_live || S.job->r.grammar || !S.job->r.imgs.empty() ||
+                S.cur.size() + VerifyBatch::max_drafts + 1 >= (size_t)n_ctx_) return false;
+        }
+        VerifyBatch batch;
+        std::array<Proposal, VerifyBatch::max_rows / 2> proposals;
+        for (int s : active) {
+            m.use_slot(s);
+            auto &p = proposals[batch.count];
+            p = propose(S_[s], VerifyBatch::max_drafts);
+            batch.add(s, S_[s].y, p.drafts.data(), p.depth);
+        }
+        m.forward_verify(batch);
+        std::array<int, VerifyBatch::max_rows / 2> keep;
+        std::array<int32_t, VerifyBatch::max_rows / 2> next;
+        for (int i = 0; i < batch.count; ++i) {
+            const auto &l = batch.lanes[i];
+            keep[i] = 1 + accept_proposal(S_[l.slot], proposals[i], m.logits_n(l.first), next[i]);
+        }
+        m.commit_verify(keep.data());
+        for (int i = 0; i < batch.count; ++i) {
+            const auto &l = batch.lanes[i];
+            finish_proposal(S_[l.slot], proposals[i], keep[i] - 1, next[i], m.logits_n(l.first), m.h_n(l.first));
+        }
+        return true;
     }
 
     // the next token of each slot of sl from its logits row (rows, B x n_vocab) and the top K of the rows (ki / kv [B][K]),
@@ -800,14 +874,25 @@ private:
             if (act.empty()) continue;
             try {
                 if (act.size() == 1 && S_[act[0]].mtp_live) mtp_cycle(act[0]);
-                else plain_step(act);
+                else if (!verify_overlapping(act)) plain_step(act);
             } catch (const std::exception & e) {
+                if (batch_verify_) {
+                    // A failed commit can leave a slot with tentative KV rows. Drop
+                    // its cached prefix before accepting a new job on that slot.
+                    m_->discard_verify();
+                    for (int s : act) {
+                        S_[s].ck->clear();
+                        m_->use_slot(s);
+                        m_->reset();
+                    }
+                }
                 for (int s : act) { S_[s].job->err = e.what(); S_[s].done = true; S_[s].cur.clear(); S_[s].mtp_n = 0; }
             }
             for (int s : act) if (S_[s].job && S_[s].done) finish(s);
         }
     }
 
+    bool batch_verify_ = false;
     GGUFFile f_;
     ModelConfig mc_;
     std::unique_ptr<Qwen35> m_;

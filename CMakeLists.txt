@@ -84,6 +84,8 @@ endfunction()
 
 g9_tool(g9-info)
 g9_tool(g9-checkpoint-test)
+add_executable(g9-verify-batch-test EXCLUDE_FROM_ALL tools/g9-verify-batch-test.cpp)
+target_link_libraries(g9-verify-batch-test PRIVATE g9core)
 g9_tool(g9-repack-test)
 g9_tool(g9-mvtest)
 g9_tool(g9-dqtest)
