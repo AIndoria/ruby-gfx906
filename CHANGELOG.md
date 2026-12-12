@@ -18,6 +18,14 @@ for the whole prompt and MTP stayed off while requests shared the card.
   text.
 - `G9_SLOT_SCHED=0` brings back 2.1's scheduling.
 
+**Qwen4 slots, faster again** (same replies; one MI50, against the scheduling above):
+- A prompt is read beside decode, not in turns with it: a second set of buffers on the same weights, on its own stream
+  and 40 of the 60 compute units while other slots write. `bench/agent_slots.py`: 98 -> 104 tok/s with short chats, 83 ->
+  93 with three agents, 85 -> 95 with a 90K-token chat and `--kv-host`; the long reply's longest pause 0.2 s -> 0.05 s. It
+  takes about 1 GB more VRAM; without room for it prompts are read in turns as before. `G9_OVERLAP=0`: off.
+- Two replies at once share one MTP pass (a draft each, checked together): 197 -> 238 tok/s in total on short chats, 179
+  -> 196 at 8K tokens. Four and eight slots are unchanged (293 and 349). `G9_MTP_BATCH=0`: off.
+
 ## 2.1
 
 **v2.1.0:** several chats at once get faster and exact, seeds become reliable, and going back to a chat is instant.

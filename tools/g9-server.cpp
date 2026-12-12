@@ -245,12 +245,13 @@ public:
             } else fprintf(stderr, "g9-server: chat resume off: host KV or a split (the KV rows are not one card's)\n");
         }
         warmup();
-        pl_ms_.assign(n_slots + 1, 0); pl_n_.assign(n_slots + 1, 0);
+        for (int h : {0, 1}) { pl_ms_[h].assign(n_slots + 1, 0); pl_n_[h].assign(n_slots + 1, 0); }
         if (mtp_d_ > 0) for (auto & S : S_) S.hb.alloc((size_t) HBC * m_->h_width() * 4);
         if (sched_ && n_slots > 1) {
             m_->yield_fn = [this](bool in_chunk) { breathe(in_chunk); };
             m_->yield_want = [this] { return !decoding().empty(); };
         }
+        open_reader(o);
         G9_CK(hipGetDevice(&dev_));   // the model's card (a layer split: the home card)
         th_ = std::thread([this] { G9_CK(hipSetDevice(dev_)); loop(); });   // HIP's current card is per thread
     }
@@ -301,6 +302,12 @@ public:
         { std::lock_guard<std::mutex> lk(qm_); stop_ = true; }
         qcv_.notify_all();
         if (th_.joinable()) th_.join();
+        if (rth_.joinable()) {
+            { std::lock_guard<std::mutex> lk(rmu_); rstop_ = true; }
+            rcv_.notify_all();
+            rth_.join();
+            if (rd_slot_ >= 0) m_->take_back(rd_slot_, *rd_);
+        }
     }
     int n_slots() const override { return (int) S_.size(); }
     int n_embd() const override { return mc_.qwen.n_embd; }
@@ -342,7 +349,7 @@ private:
         bool bl_ok = false;                       // ph / pt complete: MTP can go on
         DevBuf hb;                                // HBC rows: the h of pt's pairs once the model's buffer is reused
         bool in_model = false;                    // ph points into the model's h_n rows (until another call)
-        double mt_ms = 0, mt_tok = 0; int mt_n = 0;   // MTP cycles: running mean time and tokens, cycles timed
+        double mt_ms[2] = {0, 0}, mt_tok[2] = {0, 0}; int mt_n[2] = {0, 0};   // MTP cycles (alone, beside the reader): running mean time and tokens, cycles timed
         size_t mtp_n = 0;                         // leading tokens of cur whose MTP state (MTP KV, pending h) is current
         bool done = false;
         int32_t y = -1;                           // the last token emitted, not yet fed
@@ -440,7 +447,11 @@ private:
     }
 
     // a request on slot s: prefix reuse / checkpoint, prefill, the first token
-    void start(int s) {
+    void start(int s) { first(s, read(s, *m_)); }
+    // the prefix reuse and the prefill on m (*m_, or the reader while the slot is lent to it); returns the logits row of the
+    // last token, its stream idle
+    const float * read(int s, Qwen35 & m) {
+        const bool own_m = &m == m_.get();
         Slot & S = S_[s];
         Job & j = *S.job;
         GenOut & out = j.out;
@@ -451,23 +462,24 @@ private:
         S.maxstop = 0;
         for (auto & x : j.r.stop) S.maxstop = std::max(S.maxstop, x.size());
         S.done = false;
-        Qwen35 & m = *m_;
-        m.use_slot(s);
+        if (own_m) m.use_slot(s);
         const hipStream_t st = m.stream();
         const int E = mc_.qwen.n_embd, NM = Qwen35::NMAX;
         auto t0 = clk::now();
-        stash();
+        if (own_m) stash();
         // ---- prefix reuse
         size_t L = 0;
         while (L < S.cur.size() && L < T.size() && S.cur[L] == T[L]) ++L;
         if (sched_ && S.bl_ok && !S.pt.empty() && m.n_past() == (int) S.cur.size() && ((L == S.cur.size() && L < (size_t) N) || arch_)) {
-            feed_pairs(s, 1);   // the MTP head catches up with the reply; the h of the last token fed waits in hpend
+            feed_pairs(s, 1, &m);   // the MTP head catches up with the reply; the h of the last token fed waits in hpend
             G9_CK(hipMemcpyAsync(m.hpend(), S.ph, (size_t) m.h_width() * 4, hipMemcpyDeviceToDevice, st));
             S.mtp_n = S.cur.size();
         }
         S.bl_ok = false; S.in_model = false; S.pt.clear();
         // chat resume: the request leaves the slot's conversation, whose rows past L are about to be rewritten
-        if (arch_ && L < S.cur.size()) archive(s, S, L);
+        std::unique_lock<std::mutex> al(arch_mu_, std::defer_lock);   // the reader and the decoding side share the archive
+        if (arch_) al.lock();
+        if (arch_ && L < S.cur.size()) archive(s, S, L, m);
         // restore a checkpoint when the state went past the shared prefix, covers all of T, is stale after an error, or
         // (MTP) the slot decoded plainly past mtp_n: its MTP KV has no rows for those tokens, so prefill them again
         const bool mtp_stale = mtp_d_ > 0 && L > S.mtp_n;
@@ -497,6 +509,7 @@ private:
                         s, ak, std::chrono::duration<double, std::milli>(clk::now() - ta).count());
             }
         }
+        if (al.owns_lock()) al.unlock();
         if (!resumed && rewind) {
             const size_t rr = S.ck->restore_longest(pre, st);
             if (rr == 0) m.reset();
@@ -512,7 +525,11 @@ private:
         // ---- prefill T[L..N): forward_n chunks (+ MTP pairs); checkpoint after N - 1 tokens
         int nl = 0;
         auto feed_text = [&](int a, int e) {
-            if (m.pchunk() > 0 && e - a > NM && !getenv("G9_PREFILL_N")) { m.prefill(&T[a], e - a, mtp_d_ > 0); return; }   // GEMM prefill
+            if (m.pchunk() > 0 && e - a > NM && !getenv("G9_PREFILL_N")) {   // GEMM prefill
+                m.prefill(&T[a], e - a, mtp_d_ > 0);
+                if (!own_m) m.set_cus(rd_cus_);   // back on st
+                return;
+            }
             while (a < e) {
                 const int n = std::min(NM, e - a);
                 m.forward_n(&T[a], n);
@@ -534,6 +551,7 @@ private:
                 if (b < a || z > e) throw std::runtime_error("internal: a prefill range cuts an image");
                 if (a < b) feed_text(a, b);
                 m.prefill_embd(im.embd->data(), im.nx, im.ny, mtp_d_ > 0);
+                if (!own_m) m.set_cus(rd_cus_);
                 nl = 1;
                 a = z;
             }
@@ -554,7 +572,15 @@ private:
         G9_CK(hipStreamSynchronize(st));   // the stream is non-blocking: the prefill is done here, not just queued (prompt ms / decode tok/s)
         S.t1 = clk::now();
         out.t_prompt = std::chrono::duration<double>(S.t1 - t0).count();
-        // ---- the first token
+        return row;
+    }
+    // ---- the first token, from its logits row
+    void first(int s, const float * row) {
+        Slot & S = S_[s];
+        Job & j = *S.job;
+        const std::vector<int32_t> & T = j.T;
+        Qwen35 & m = *m_;
+        m.use_slot(s);
         // penalties: plain sampling (the MTP paths pick from the logits without the sampler chain)
         S.mode = j.r.sp.penalties() ? 0 : mtp_d_ > 0 && j.r.sp.temp <= 0.f ? 1 : mtp_d_ > 0 && !getenv("G9_NO_SMTP") ? 2 : 0;
         S.smp = std::make_unique<Sampler>(j.r.sp, m.n_vocab());
@@ -573,8 +599,7 @@ private:
     // chat resume: slot s's conversation past `keep` tokens is about to be rewritten. Its checkpoints past keep +
     // chat_resume_min - 1 that the slot's KV rows still back (a prefix of cur; with MTP, of the rows its MTP KV holds) go
     // to host RAM with rows [0, the longest). Not after an error (the state may not hold cur) or with image rows.
-    void archive(int s, Slot & S, size_t keep) {
-        Qwen35 & m = *m_;
+    void archive(int s, Slot & S, size_t keep, Qwen35 & m) {
         if (m.n_past() != (int) S.cur.size()) return;
         const size_t lim = mtp_d_ > 0 ? std::min(S.cur.size(), S.mtp_n) : S.cur.size();
         std::vector<ConvArchive::Point> pts;
@@ -641,11 +666,24 @@ private:
         in[0] = S.y;
         for (int k = 0; k < D; ++k) in[k + 1] = d[k];
         m.forward_n(in.data(), D + 1);
+        settle(s, d, D, md0, ng, -1);
+    }
+    // after the verify of y, d[0 .. D): how many drafts hold, the next token, the commit. col: verify_batch's first column
+    // of the slot (-1: a forward_n)
+    void settle(int s, const std::vector<int32_t> & d, int D, int32_t md0, int ng, int col) {
+        Slot & S = S_[s];
+        GenOut & out = S.job->out;
+        SpecCtl & ctl = S.ctl;
+        Qwen35 & m = *m_;
+        const int V = m.n_vocab(), c0 = std::max(0, col);
+        std::vector<int32_t> ys(D + 1);
+        std::vector<float> vs(D + 1);
+        const float * const L0 = m.logits_n(c0);
         int a = 0;
         int32_t nxt = -1;
         if (S.mode == 1) {
-            m.topk_rows(m.logits_n(0), V, D + 1, 1, ys.data(), vs.data());
-            const float * L = m.logits_n(0);
+            m.topk_rows(L0, V, D + 1, 1, ys.data(), vs.data());
+            const float * L = L0;
             for (; a < D; ++a) {
                 ys[a] = constrain(S, ys[a], L + (size_t) a * V);
                 if (d[a] != ys[a]) break;
@@ -657,7 +695,7 @@ private:
             const int K = S.smp->topk_needed();
             std::vector<int32_t> ki((size_t) (D + 1) * K);
             std::vector<float> kv((size_t) (D + 1) * K), lg;
-            const float * L = m.logits_n(0);
+            const float * L = L0;
             if (K) m.topk_rows(L, V, D + 1, K, ki.data(), kv.data());
             auto target = [&](int r) {
                 const float * row = L + (size_t) r * V;
@@ -681,9 +719,9 @@ private:
         // emitted before the commit: when the reply ends inside this cycle, only the tokens before its last one are kept, as
         // plain decode leaves the slot. The next turn then continues from the same point whichever way the reply was made.
         const int acc = a;
-        for (int k = 0; k < acc; ++k) if (!emit(S, d[k], m.logits_n(0) + (size_t) k * V)) { a = k; nxt = d[k]; break; }
-        if (!S.done) emit(S, nxt, m.logits_n(0) + (size_t) a * V);
-        m.commit(a + 1);
+        for (int k = 0; k < acc; ++k) if (!emit(S, d[k], L0 + (size_t) k * V)) { a = k; nxt = d[k]; break; }
+        if (!S.done) emit(S, nxt, L0 + (size_t) a * V);
+        if (col < 0) m.commit(a + 1); else m.commit_col(s, col, a + 1);
         ctl.seen(md0, md0 >= 0 && (a > 0 ? d[0] : nxt) == md0, ng, acc);
         for (int k = 0; k < a; ++k) ctl.tok(d[k]);
         ctl.tok(nxt);
@@ -692,30 +730,58 @@ private:
         S.mtp_n = sched_ ? S.cur.size() - a : S.cur.size();
         ++out.cycles; out.accepted += acc;
         S.y = nxt;
-        S.ph = m.h_n(0); S.in_model = true;
+        S.ph = m.h_n(c0); S.in_model = true;
         S.pt.assign(d.begin(), d.begin() + a); S.pt.push_back(nxt);
+    }
+
+    // one draft for each of 2 slots, both verified in one pass (Qwen35::verify_batch)
+    bool can_pair(const std::vector<int> & act, const std::vector<int> & mt) {
+        if (act.size() != 2 || mt.size() != 2 || !m_->can_verify_batch(2, 2)) return false;
+        for (int s : act) if ((int) S_[s].cur.size() + 4 >= n_ctx_) return false;
+        return true;
+    }
+    void mtp_pair(const std::vector<int> & sl) {
+        Qwen35 & m = *m_;
+        stash();
+        std::vector<int32_t> d[2], in;
+        for (int g = 0; g < 2; ++g) {
+            Slot & S = S_[sl[g]];
+            m.use_slot(sl[g]);
+            if ((int) S.pt.size() > Qwen35::NMAX) feed_pairs(sl[g], Qwen35::NMAX);
+            const int np = (int) S.pt.size();
+            d[g].resize(1);
+            float v;
+            m.mtp_vocab = S.ctl.draft_vocab();
+            m.topk_rows(m.mtp(S.ph, S.pt.data(), np, m.n_past() - np + 1, true), 0, 1, 1, &d[g][0], &v, m.mtp_nlog());
+            in.push_back(S.y); in.push_back(d[g][0]);
+        }
+        m.verify_batch(sl.data(), 2, in.data(), 2);
+        for (int g = 0; g < 2; ++g) settle(sl[g], d[g], 1, d[g][0], 0, 2 * g);
     }
 
     // pairs still in the model's h rows to their slot's own buffer: before any model call for another slot
     void stash(int except = -1) {
         for (int s = 0; s < (int) S_.size(); ++s) if (s != except && S_[s].in_model) own(S_[s]);
     }
-    void own(Slot & S) {
+    void own(Slot & S, Qwen35 * on = nullptr) {   // on: the model the slot is on (null: m_)
+        Qwen35 & m = on ? *on : *m_;
         if (S.hb.p && S.ph != S.hb.as<float>())
-            G9_CK(hipMemcpyAsync(S.hb.p, S.ph, S.pt.size() * m_->h_width() * 4, hipMemcpyDeviceToDevice, m_->stream()));
+            G9_CK(hipMemcpyAsync(S.hb.p, S.ph, S.pt.size() * m.h_width() * 4, hipMemcpyDeviceToDevice, m.stream()));
         S.ph = S.hb.as<float>(); S.in_model = false;
     }
     // the MTP head reads slot s's pairs up to the last `keep` (its KV rows; drafts only depend on them, never the text)
-    void feed_pairs(int s, size_t keep) {
+    // on: the model the slot is on (null: m_)
+    void feed_pairs(int s, size_t keep, Qwen35 * on = nullptr) {
         Slot & S = S_[s];
-        stash();   // the head's pass reuses the model's h rows on some models
+        Qwen35 & m = on ? *on : *m_;
+        const bool own_m = &m == m_.get();
+        if (own_m) stash();   // the head's pass reuses the model's h rows on some models
         if (S.pt.size() <= keep) return;
-        Qwen35 & m = *m_;
-        m.use_slot(s);
-        own(S);
+        if (own_m) m.use_slot(s);
+        own(S, &m);
         const size_t HW = m.h_width(), k = S.pt.size() - keep;
         // past NMAX pairs a call the head runs on the prefill's GEMMs: not while a prefill chunk is under way
-        const size_t wide = in_chunk_ ? 0 : std::min<size_t>(HBC, m.pchunk());
+        const size_t wide = own_m && in_chunk_ ? 0 : std::min<size_t>(HBC, m.pchunk());
         for (size_t i = 0; i < k;) {
             const size_t left = k - i, n = wide >= 32 && left >= 32 ? std::min(wide, left) : std::min<size_t>(Qwen35::NMAX, left);
             m.mtp(S.hb.as<float>() + i * HW, &S.pt[i], (int) n, m.n_past() - (int) S.pt.size() + 1 + (int) i, false);
@@ -851,21 +917,32 @@ private:
         S.job->err = what; S.done = true; S.cur.clear(); S.mtp_n = 0; S.bl_ok = false; S.in_model = false; S.pt.clear();
     }
 
-    // MTP cycles in turn (true) or one batched plain step (false) for the decoding slots act, mt of them able to use MTP
-    bool mtp_round(const std::vector<int> & act, const std::vector<int> & mt) {
-        if (mt.empty()) return false;
-        if (act.size() == 1) return true;
-        if (!sched_) return false;
+    // what the decoding slots act do next, mt of them able to use MTP: one batched plain step, MTP cycles in turn, or (2
+    // slots) one MTP cycle together, by the measured tokens a ms of each
+    enum Round { PLAIN, TURNS, PAIR };
+    Round next_round(const std::vector<int> & act, const std::vector<int> & mt) {
+        if (mt.empty()) return PLAIN;
+        if (act.size() == 1) return TURNS;
+        if (!sched_) return PLAIN;
         const size_t B = act.size();
+        const int h = rd_slot_ >= 0;
+        const std::vector<double> & pl_ms = pl_ms_[h];
+        const std::vector<int> & pl_n = pl_n_[h];
+        const bool pair = can_pair(act, mt);
         double ms = 0, tok = 0;
-        for (int s : mt) { const Slot & S = S_[s]; if (S.mt_n < 4) return true; ms += S.mt_ms; tok += S.mt_tok; }
-        if (pl_n_[B] < 4) return false;
-        if (const size_t r = B - mt.size()) { ms += pl_n_[r] ? pl_ms_[r] : pl_ms_[B]; tok += (double) r; }
-        const bool best = tok * pl_ms_[B] > (double) B * ms;
-        return ++rounds_ % 256 < 4 ? !best : best;
+        for (int s : mt) { const Slot & S = S_[s]; if (S.mt_n[h] < 4) return TURNS; ms += S.mt_ms[h]; tok += S.mt_tok[h]; }
+        if (pl_n[B] < 4) return PLAIN;
+        if (pair && pr_n_[h] < 4) return PAIR;
+        if (const size_t r = B - mt.size()) { ms += pl_n[r] ? pl_ms[r] : pl_ms[B]; tok += (double) r; }
+        const double v[3] = {B / pl_ms[B], tok / ms, pair ? pr_tok_[h] / pr_ms_[h] : 0.0};
+        const Round best = v[PAIR] > v[PLAIN] && v[PAIR] > v[TURNS] ? PAIR : v[TURNS] > v[PLAIN] ? TURNS : PLAIN;
+        const unsigned k = ++rounds_ % 768;   // now and then the others, so their times stay current
+        if (k % 256 < 4) { const Round o = (Round) (k / 256); if (o != PAIR || pair) return o; }
+        return best;
     }
     // one round: a token or an MTP cycle for each slot of act
     void decode_round(const std::vector<int> & act) {
+        const int h = rd_slot_ >= 0;
         std::vector<int> mt, pl;
         for (int s : act) (S_[s].mode != 0 && S_[s].bl_ok ? mt : pl).push_back(s);
         auto run = [&](const std::vector<int> & sl, auto f) {
@@ -881,9 +958,24 @@ private:
             run(sl, [&] { plain_step(sl); });
             const double ms = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
             const size_t n1 = held();
-            if (n1 > n0) mean(pl_ms_[B], ms * B / (n1 - n0), ++pl_n_[B]);   // a layer split's call runs several steps
+            if (n1 > n0) mean(pl_ms_[h][B], ms * B / (n1 - n0), ++pl_n_[h][B]);   // a layer split's call runs several steps
         };
-        if (!mtp_round(act, mt)) plain(act);
+        const Round what = next_round(act, mt);
+        const auto tr = clk::now();
+        if (what == PLAIN) plain(act);
+        else if (what == PAIR) {
+            auto held = [&] { size_t n = 0; for (int s : act) n += S_[s].cur.size(); return n; };
+            const bool timed = (int) std::max(S_[act[0]].pt.size(), S_[act[1]].pt.size()) <= Qwen35::NMAX;
+            const size_t n0 = held();
+            const auto t0 = clk::now();
+            run(act, [&] { mtp_pair(act); });
+            const size_t n1 = held();
+            if (timed && n1 > n0) {
+                ++pr_n_[h];
+                mean(pr_ms_[h], std::chrono::duration<double, std::milli>(clk::now() - t0).count(), pr_n_[h]);
+                mean(pr_tok_[h], (double) (n1 - n0), pr_n_[h]);
+            }
+        }
         else {
             for (int s : mt) {
                 Slot & S = S_[s];
@@ -893,13 +985,16 @@ private:
                 const auto t0 = clk::now();
                 run({s}, [&] { mtp_cycle(s); });
                 if (timed && S.cur.size() > n0) {
-                    ++S.mt_n;
-                    mean(S.mt_ms, std::chrono::duration<double, std::milli>(clk::now() - t0).count(), S.mt_n);
-                    mean(S.mt_tok, (double) (S.cur.size() - n0), S.mt_n);
+                    ++S.mt_n[h];
+                    mean(S.mt_ms[h], std::chrono::duration<double, std::milli>(clk::now() - t0).count(), S.mt_n[h]);
+                    mean(S.mt_tok[h], (double) (S.cur.size() - n0), S.mt_n[h]);
                 }
             }
             if (!pl.empty()) plain(pl);
         }
+        const double trs = std::chrono::duration<double>(clk::now() - tr).count();
+        if (trs > 1) fprintf(stderr, "g9-server: slow decode round: %.2f s (%zu slots, %s, reader %s)\n", trs, act.size(),
+                             what == PLAIN ? "plain" : what == PAIR ? "MTP together" : "MTP in turns", h ? "busy" : "idle");
         for (int s : act) if (S_[s].job && S_[s].done) finish(s);
     }
 
@@ -975,6 +1070,82 @@ private:
         m.use_slot(s);
     }
 
+    // ---- the reader (G9_OVERLAP=0: off): a second Qwen35 on the same weights with its own stream and buffers. It reads one
+    // prompt at a time while this thread decodes the other slots: prefill is bound by compute, decode by memory bandwidth,
+    // so together they do more than in turns. While others decode its kernels stay on G9_READ_CUS CUs (they would starve
+    // decode's small ones), else they get the whole card. The chunks, so the arithmetic, are the same either way.
+    void open_reader(QwenOptions o) {
+        rd_cus_ = getenv("G9_READ_CUS") ? std::max(8, atoi(getenv("G9_READ_CUS"))) : 40;
+        if (!sched_ || S_.size() < 2 || m_->split() || m_->tsplit() || m_->pchunk() <= 0) return;
+        // Qwen3.8-27B: measured no gain in total (the reply slows as much as the reading speeds up): opt-in
+        if (getenv("G9_OVERLAP") ? atoi(getenv("G9_OVERLAP")) == 0 : !mc_.qwen.qwen4) return;
+        const size_t need = m_->reader_bytes(), fr = device_free_bytes();
+        if (fr < need + ((size_t) 1 << 30)) {
+            fprintf(stderr, "g9-server: prompts are read in turns with decode (a reader beside it needs %.1f GB of VRAM, %.1f GB free)\n", need / 1e9, fr / 1e9);
+            return;
+        }
+        o.share = m_.get(); o.reader = true; o.n_slots = 1; o.prefill_chunk = m_->pchunk();
+        rd_ = std::make_unique<Qwen35>(f_, mc_.qwen, o);
+        if (rd_->pchunk() != m_->pchunk()) { rd_.reset(); return; }   // other chunks would be other arithmetic
+        rd_->set_cus(rd_cus_);
+        rd_->card_shared = true;   // never a kernel that needs more blocks resident than its CUs hold
+        rd_->yield_fn = [](bool) {};
+        rd_->yield_want = [this] {   // between two layers
+            rd_->set_cus(rd_share_ ? rd_cus_ : 0);
+            rd_left_ = rd_total_ - std::min(rd_total_, (size_t) rd_->n_past());
+            return false;
+        };
+        int dev = 0;
+        G9_CK(hipGetDevice(&dev));
+        rth_ = std::thread([this, dev] {
+            G9_CK(hipSetDevice(dev));
+            for (;;) {
+                int s;
+                {
+                    std::unique_lock<std::mutex> lk(rmu_);
+                    rcv_.wait(lk, [&] { return rstop_ || rd_go_; });
+                    if (rstop_) return;
+                    rd_go_ = false; s = rd_slot_;
+                }
+                rd_err_.clear(); rd_row_ = nullptr;
+                try { rd_row_ = read(s, *rd_); }
+                catch (const std::exception & e) { rd_->drop_n(); rd_err_ = e.what()[0] ? e.what() : "prefill failed"; }
+                rd_->set_cus(rd_cus_);
+                G9_CK(hipStreamSynchronize(rd_->stream()));
+                { std::lock_guard<std::mutex> lk(qm_); rd_done_ = true; }
+                qcv_.notify_one();
+            }
+        });
+        fprintf(stderr, "g9-server: prompts are read beside decode, on %d CUs while other slots write (G9_OVERLAP=0: in turns)\n", rd_cus_);
+    }
+    void lend(int s) {
+        Slot & S = S_[s];
+        stash();
+        m_->use_slot(s ? 0 : 1);
+        G9_CK(hipStreamSynchronize(m_->stream()));
+        m_->lend(s, *rd_);
+        S.reading = true;
+        rd_total_ = S.job->T.size(); rd_left_ = S.need;
+        rd_slot_ = s;
+        { std::lock_guard<std::mutex> lk(rmu_); rd_go_ = true; }
+        rcv_.notify_one();
+    }
+    void collect() {
+        const int s = rd_slot_;
+        Slot & S = S_[s];
+        { std::lock_guard<std::mutex> lk(qm_); rd_done_ = false; }
+        G9_CK(hipStreamSynchronize(m_->stream()));
+        m_->use_slot(s ? 0 : 1);
+        m_->take_back(s, *rd_);
+        rd_slot_ = -1;
+        try {
+            if (!rd_err_.empty()) throw std::runtime_error(rd_err_);
+            first(s, rd_row_);
+        } catch (const std::exception & e) { fail(s, e.what()); }
+        S.reading = false; S.ready = true;
+        if (S.done) finish(s);
+    }
+
     void loop() {
         for (;;) {
             {
@@ -984,6 +1155,33 @@ private:
                 if (stop_) return;
             }
             admit();
+            if (rd_slot_ >= 0) {
+                bool d;
+                { std::lock_guard<std::mutex> lk(qm_); d = rd_done_; }
+                if (d) collect();
+            }
+            if (rd_) {
+                if (rd_slot_ < 0) {
+                    const int p = next_prompt(SIZE_MAX);
+                    if (p >= 0 && S_[p].need >= RD_MIN) { rd_share_ = !decoding().empty(); lend(p); }
+                    else if (p >= 0) { mark_ = clk::now(); read_prompt(p); continue; }
+                } else if (const int p = next_prompt(rd_left_ / RD_JUMP); p >= 0) {   // a much shorter one meanwhile, in turns with decode
+                    rd_share_ = m_->card_shared = true;
+                    mark_ = clk::now(); read_prompt(p); pay();
+                    continue;
+                }
+                const std::vector<int> act = decoding();
+                rd_share_ = !act.empty();
+                m_->card_shared = rd_slot_ >= 0;
+                if (!act.empty()) decode_round(act);
+                else if (rd_slot_ >= 0) {
+                    std::unique_lock<std::mutex> lk(qm_);
+                    const size_t n = q_.size();
+                    qcv_.wait(lk, [&] { return stop_ || rd_done_ || q_.size() > n; });
+                    if (stop_) return;
+                }
+                continue;
+            }
             if (!sched_) {   // every waiting prompt, then one step
                 for (int p; (p = next_prompt(SIZE_MAX)) >= 0;) read_prompt(p);
             } else {
@@ -1011,9 +1209,24 @@ private:
     bool in_chunk_ = false;                // inside a prefill chunk (no prefill-sized work)
     double owed_ = 0;                      // decode time owed for prefill time spent, ms
     clk::time_point mark_;
-    std::vector<double> pl_ms_;            // plain steps of B slots: running mean time, steps timed
-    std::vector<int> pl_n_;
+    std::vector<double> pl_ms_[2];         // plain steps of B slots (alone, beside the reader): running mean time, steps timed
+    std::vector<int> pl_n_[2];
+    double pr_ms_[2] = {0, 0}, pr_tok_[2] = {0, 0}; int pr_n_[2] = {0, 0};   // MTP cycles of 2 slots together
     unsigned rounds_ = 0;
+    // ---- the reader
+    static constexpr size_t RD_JUMP = 16;  // a prompt this many times shorter than what the reader has left does not wait for it
+    static constexpr size_t RD_MIN = 64;   // tokens left to read from which a prompt goes to it
+    std::unique_ptr<Qwen35> rd_;           // null: prompts are read in turns with decode
+    std::thread rth_;
+    std::mutex rmu_, arch_mu_;             // rmu_: rd_go_, rstop_
+    std::condition_variable rcv_;
+    bool rd_go_ = false, rstop_ = false, rd_done_ = false;   // rd_done_: under qm_
+    int rd_slot_ = -1, rd_cus_ = 40;       // the slot lent to it (-1: idle)
+    const float * rd_row_ = nullptr;
+    std::string rd_err_;
+    size_t rd_total_ = 0;
+    std::atomic<size_t> rd_left_{0};
+    std::atomic<bool> rd_share_{false};    // other slots decode: it keeps to rd_cus_
     const bool prof_ = getenv("G9_SRV_PROF") != nullptr;   // step profile in the request log (syncs after decode)
     int pf_steps_ = 0, pf_cols_ = 0;
     double pf_dec_ = 0, pf_pick_ = 0, pf_emit_ = 0;

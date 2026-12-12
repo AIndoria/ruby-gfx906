@@ -774,13 +774,13 @@ __global__ void __launch_bounds__(576) k_q4_down(const uint8_t * __restrict__ Wd
 // ---------------------------------------------------------------- router + route in one launch
 // k_router_f32's blocks (4 rows a block, a wave a row, same sums), then the last block of token t to finish (a counter
 // per token, reset by that block) runs k_moe_route2's selection on the logits (read at agent scope: other CUs wrote them).
-__device__ unsigned int q4_route_cnt[64];
+__device__ unsigned int q4_route_cnt[128];   // two banks (cb 0 / 64): a reader instance launches beside the decoding one
 
 // rows: a wave a row, E = Q4_E, all 8 float4 loads of the row and of x issued before the sums (the loop with a runtime
 // bound waited one memory round trip an iteration); row N (when ws) is the shared-expert gate: sg[t] = sigmoid(ws . x).
 // Grid ((N + (ws ? 1 : 0) + 3) / 4, nt).
 __global__ void __launch_bounds__(256) k_q4_router(const float * __restrict__ W, const float * __restrict__ x, int N, float * lg, int K,
-        float scale, const float * __restrict__ ws, int * __restrict__ ids, float * __restrict__ wts, float * __restrict__ sg) {
+        float scale, const float * __restrict__ ws, int * __restrict__ ids, float * __restrict__ wts, float * __restrict__ sg, int cb) {
     const int t = blockIdx.y;
     {
         const int n = blockIdx.x * 4 + threadIdx.x / 64, l = threadIdx.x % 64;
@@ -804,11 +804,11 @@ __global__ void __launch_bounds__(256) k_q4_router(const float * __restrict__ W,
     __shared__ bool last;
     __threadfence();
     __syncthreads();
-    if (threadIdx.x == 0) last = atomicAdd(&q4_route_cnt[t], 1u) == gridDim.x - 1;
+    if (threadIdx.x == 0) last = atomicAdd(&q4_route_cnt[cb + t], 1u) == gridDim.x - 1;
     __syncthreads();
     if (!last) return;
     __threadfence();
-    if (threadIdx.x == 0) q4_route_cnt[t] = 0;
+    if (threadIdx.x == 0) q4_route_cnt[cb + t] = 0;
     // k_moe_route2's body (n = N experts, block 256)
     __shared__ float sh[4];
     const int e = threadIdx.x;

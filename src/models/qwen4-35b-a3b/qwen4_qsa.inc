@@ -410,8 +410,8 @@ void Qwen35::qsa_init(const QwenOptions & o, size_t NB) {
     for (int il = 0; il < nl; ++il)
         if (kv_k_[il].n) {
             DevScope ds(owner(il));
-            ik_[il].alloc((size_t) qsa_W_ * DI * 2);    // raw keys: a ring of qsa_W_ rows (n_ctx without host KV)
-            ip_[il].alloc(nblk * DI * 2);
+            ik_[il].alloc((size_t) (o.reader ? 1 : qsa_W_) * DI * 2);    // raw keys: a ring of qsa_W_ rows (n_ctx without host KV)
+            ip_[il].alloc((o.reader ? 1 : nblk) * DI * 2);
         }
     if (!qsa_on_) return;
     if (c.idx_heads != 4 || DI != 128 || c.n_head / c.n_head_kv != 8 || c.head_dim != 256 || P != 4)
@@ -426,14 +426,14 @@ void Qwen35::qsa_init(const QwenOptions & o, size_t NB) {
     qpart_.alloc((size_t) QSA_NCH * QG * c.n_head * (c.head_dim + 2) * 4);
     if (!kvh_) return;
     const auto t0 = std::chrono::steady_clock::now();
-    const size_t host = kvh_alloc(o.n_ctx);
+    const size_t host = kvh_alloc(o.reader ? 1 : o.n_ctx);
     kneed_.alloc(nblk * 4);
     kst_.alloc(16 * 4);
     kmiss_.alloc((size_t) 2 * QG * qsa_kb_ * 4);
     G9_CK(hipHostMalloc((void **) &kflag_, 16 * 4, hipHostMallocDefault));
     if (!split_) kvh_reset();   // layer split: reset() does it once both cards' streams and scratch exist
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    fprintf(stderr, "qwen4: host KV: %.1f GB pinned host RAM (%d ctx), VRAM ring %d rows + %d cached blocks a layer (%.2f s)\n",
+    if (!o.reader) fprintf(stderr, "qwen4: host KV: %.1f GB pinned host RAM (%d ctx), VRAM ring %d rows + %d cached blocks a layer (%.2f s)\n",
             host / 1e9, o.n_ctx, qsa_W_, qsa_S_, s);
 }
 

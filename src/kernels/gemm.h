@@ -20,9 +20,13 @@ bool dq8_v3(const V4Layout & L);   // superblock types: the V3 per-16 GEMM (int8
 void dq_f16(const DevMat & W, int64_t mat, void * out, bool trans, hipStream_t s, int64_t ldo = 0);   // out: fp16
 void f32_to_f16(const float * x, void * y, int64_t n, hipStream_t s);
 
+// a stream on the first n CUs (n <= 0: all). HIP gives a stream with a CU mask a hardware queue of its own; plain streams
+// share 4, and a stream behind another one's kernels in the same queue waits for them.
+hipStream_t stream_own_queue(int n);
+
 class Gemm {
 public:
-    explicit Gemm(hipStream_t s);
+    explicit Gemm(hipStream_t s, bool own_queue = false);   // own_queue: the dequantising stream on a hardware queue of its own
     ~Gemm();
     // out[nt][N] (fp32, ldo floats between tokens) = x[nt][K] (fp32, ldx) . W^T
     void run(const DevMat & W, const float * x, int64_t ldx, float * out, int64_t ldo, int nt);
@@ -32,6 +36,7 @@ public:
     // a new chunk: the matmuls will (probably) come in the order of the last chunk; weights of matmul i + 1 are
     // dequantised on a second stream while matmul i runs (G9_GEMM_SYNC=1: off). A different order falls back.
     void begin();
+    void set_stream(hipStream_t s);   // the old one must be idle
     // causal attention of nt query tokens at positions pbase .. pbase + nt - 1 over an f16 KV cache (key row stride
     // n_head_kv * hd halves): ao[nt][n_head][hd] = softmax(scale q k^T) v * sigmoid(gate) (gate null: no gate); q / gate [nt][n_head][hd] fp32
     void attn(const float * q, const void * kc, const void * vc, const float * gate, float * ao, int nt, int pbase,

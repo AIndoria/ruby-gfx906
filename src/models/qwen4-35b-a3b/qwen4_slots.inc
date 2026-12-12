@@ -3,7 +3,7 @@
 // logits it gets alone (g9-gen --batch checks it). The B = 1 kernels are not touched.
 
 // set while q4_decode_batch runs a step: the B > 1 kernels below apply to it only (forward_n / MTP verify keep theirs)
-static bool g_q4_slots = false;
+static thread_local bool g_q4_slots = false;
 
 // ---------------------------------------------------------------- router + route, the weights read once for all columns
 // k_q4_router runs grid (65, nt): every column's blocks read the 2.1 MB of router weights again (B = 8: 41 us a call vs

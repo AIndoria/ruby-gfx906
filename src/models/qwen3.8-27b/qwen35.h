@@ -8,6 +8,7 @@
 #include <string>
 #include <utility>
 #include <set>
+#include <map>
 #include <vector>
 #include "config.h"
 #include "gguf_file.h"
@@ -24,6 +25,8 @@ struct QwenOptions {
     bool kv_host = false;   // qwen4exp: K / V in pinned host RAM, a VRAM cache of the selected blocks (G9_KV_HOST=1 also)
     int prefill_chunk = 1024;  // batched GEMM prefill: tokens a chunk, halved until it fits in memory (0: off; G9_PCHUNK sets it exactly)
     int n_slots = 1;        // independent sequences, each with its own KV cache, GDN / conv state and MTP h (use_slot)
+    const class Qwen35 * share = nullptr;   // another Qwen35 of the same file on the same card: its weights, no second copy
+    bool reader = false;    // with share: prefills slots lent to it (lend); no KV cache or host rows of its own
     std::string ple_path;   // qwen4exp: the GGUF holding per_layer_token_embd (default: G9_PLE, else the model's split siblings)
 };
 
@@ -127,6 +130,20 @@ public:
     const float * h_dec(int b) const { return (c_.qwen4 ? hbuf_ : xn_).as<float>() + (size_t) b * h_width(); }   // after decode / decode_batch, before any other call: column b's MTP h row
     const float * h_pipe(int g, int b) const { return gh_[g].as<float>() + (size_t) b * h_width(); }   // the same for group g's last step, until its next begin
     int rows_to_flush() const;             // host KV: tokens until commit / decode copies ring rows to the host (INT_MAX without)
+    // ---- a second instance that reads prompts while this one decodes (one card; the reader: QwenOptions share + reader).
+    // lend: slot s's state (not the current slot) moves into r, whose calls then work on it; take_back returns it. Both
+    // streams must be idle for it. Until take_back nothing here may touch slot s.
+    void lend(int s, Qwen35 & r);
+    void take_back(int s, Qwen35 & r);
+    size_t reader_bytes() const { return scratch_b_ + ((size_t) 1 << 30); }   // what a reader allocates (its buffers + the GEMMs')
+    void set_cus(int n);                   // the stream runs on the card's first n CUs (0: all); waits for the old stream
+    bool card_shared = false;              // another stream runs kernels: no kernel that needs all its blocks resident at once
+    // MTP verify for S slots in one pass (qwen4, one card): C tokens a slot (toks [S][C]), S * C <= NMAX columns. Column
+    // g C + i is slots[g]'s token i: logits_n() / h_n() of it are forward_n's. Then one commit_col a slot (a of its C
+    // tokens), in any order, before any other step.
+    bool can_verify_batch(int S, int C) const;
+    void verify_batch(const int * slots, int S, const int32_t * toks, int C);
+    void commit_col(int s, int col, int a);
     void drop_n() { last_n_ = 0; }         // after an error between forward_n and commit: forget the forward_n
     const float * prefill(const int32_t * toks, int n, bool mtp_pairs, float * all_logits = nullptr);
     // an image: n = nx * ny embedding rows (host, n_embd floats each, row-major over the grid) at KV rows n_past ..
@@ -151,7 +168,7 @@ private:
     void pf_yield(bool in_chunk);          // prefill(): yield_fn, with the chunk's live rows set aside
     DevBuf yb_[5];                         // the rows the other slots' steps use meanwhile
     void layer_gdn(int il);
-    void layer_gdn_n(int il, int nt);              // forward_n: no state write, saves k / v / gates for commit
+    void layer_gdn_n(int il, int nt, const int * slots = nullptr, int C = 0);   // slots: nt / C of them, C columns each              // forward_n: no state write, saves k / v / gates for commit
     void layer_gdn_pf(int il, int nt);             // prefill: the chunk's tokens, state committed
     void layer_attn(int il, const int pos4[4], int nt, int pbase);
     void layer_ffn(int il, int nt = 1);
@@ -255,6 +272,10 @@ private:
     };
     std::vector<SlotState> park_;          // n_slots entries; park_[slot_] is empty while slot_ is current
     int slot_ = 0;
+    void swap_state(SlotState & S);        // the current sequence's state <-> S
+    size_t scratch_b_ = 0;
+    std::vector<std::pair<int, hipStream_t>> cu_st_;   // set_cus: a stream a CU count
+    int cus_ = 0;
     int build_commit_table(const std::vector<DevBuf> & ssm, const std::vector<DevBuf> & conv, DevBuf & cl, int lo = 0, int hi = 1 << 30);
     int nr_home_ = 0;                      // recurrent layers in cl_ (all of them on one card)
 
@@ -290,6 +311,10 @@ private:
     // the PLE conv / history, the GDN head, the attention (dense or QSA) and the indexer cache (q4_gdn_b, q4_attn_b)
     const float * q4_decode_batch(const int * slots, const int32_t * toks, int B);
     void q4_gdn_b(int il, const int * slots, int B);
+    int vc_ = 1;                           // decode_batch's columns a slot (verify_batch: C, the slot repeated)
+    int vc_last_ = 0;
+    std::vector<int32_t> vtoks_;
+    std::map<std::pair<int, int>, DevBuf> vcl_;   // (slot, first column): its k_gdn_commit table
     void q4_attn_b(int il, const int * slots, int B);
     bool q4_attn_dense_b(int il, const int * slots, int B);
     void q4_attn_col(int il, int col);                           // column col's attention on the current slot (decode()'s launches)

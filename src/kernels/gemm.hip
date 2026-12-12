@@ -1138,16 +1138,33 @@ void f32_to_f16(const float * x, void * y, int64_t n, hipStream_t s) {
 #define G9_RB(x) do { rocblas_status e_ = (x); if (e_ != rocblas_status_success) \
     throw std::runtime_error(std::string("rocblas: ") + rocblas_status_to_string(e_) + " at " #x); } while (0)
 
-Gemm::Gemm(hipStream_t s) : st_(s) {
+hipStream_t stream_own_queue(int n) {
+    int dev = 0, cu = 60;
+    G9_CK(hipGetDevice(&dev));
+    G9_CK(hipDeviceGetAttribute(&cu, hipDeviceAttributeMultiprocessorCount, dev));
+    if (n <= 0 || n > cu) n = cu;
+    uint32_t mk[2] = {0, 0};   // bit i: CU i in the driver's order, round robin over the shader engines
+    for (int i = 0; i < n && i < 64; ++i) mk[i / 32] |= 1u << (i % 32);
+    hipStream_t s = nullptr;
+    G9_CK(hipExtStreamCreateWithCUMask(&s, 2, mk));
+    return s;
+}
+
+Gemm::Gemm(hipStream_t s, bool own_queue) : st_(s) {
     rocblas_handle h;
     G9_RB(rocblas_create_handle(&h));
     G9_RB(rocblas_set_stream(h, s));
     h_ = h;
     prof_ = getenv("G9_GEMM_PROF") != nullptr;
     pipe_ = getenv("G9_GEMM_SYNC") == nullptr && !prof_;
-    G9_CK(hipStreamCreateWithFlags(&sdq_, hipStreamNonBlocking));
+    { if (own_queue) sdq_ = stream_own_queue(0); else G9_CK(hipStreamCreateWithFlags(&sdq_, hipStreamNonBlocking)); }
     for (int i = 0; i < 2; ++i) { G9_CK(hipEventCreateWithFlags(&ev_dq_[i], hipEventDisableTiming)); G9_CK(hipEventCreateWithFlags(&ev_mm_[i], hipEventDisableTiming)); }
 }
+void Gemm::set_stream(hipStream_t s) {
+    st_ = s;
+    if (h_ && rocblas_set_stream((rocblas_handle) h_, s) != rocblas_status_success) throw std::runtime_error("gemm: rocblas_set_stream");
+}
+
 Gemm::~Gemm() {
     if (h_) rocblas_destroy_handle((rocblas_handle) h_);
     for (int i = 0; i < 2; ++i) { (void) hipEventDestroy(ev_dq_[i]); (void) hipEventDestroy(ev_mm_[i]); }

@@ -2344,7 +2344,8 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         G9_CK(hipSetDevice(b));
         fprintf(stderr, "g9: layer split: layers 0-%d on card %d, %d-%d and the head on card %d\n", k - 1, a, k, c.n_layer - 1, b);
     }
-    G9_CK(hipStreamCreateWithFlags(&st_, hipStreamNonBlocking));
+    if (o.reader) st_ = stream_own_queue(0);
+    else G9_CK(hipStreamCreateWithFlags(&st_, hipStreamNonBlocking));
     fuse_ = getenv("G9_NO_FUSE") == nullptr;
     emb_ = &f.at("token_embd.weight");
     const bool tied = f.find("output.weight") == nullptr;
@@ -2387,7 +2388,8 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     auto far_layer = [&](const TensorInfo & t) { return split_ && t.name.rfind("blk.", 0) == 0 && std::stoi(t.name.substr(4)) < split_; };
     std::function<TensorSlice(const TensorInfo &)> cut;
     if (comm_) cut = [&](const TensorInfo & t) { return ts_slice(c0, t); };
-    w_.load(f, is_mat,
+    if (o.share) w_.share(o.share->w_);
+    else w_.load(f, is_mat,
         [&](const TensorInfo & t) {
             if (ts_rank_ == 1 && (t.name == "output.weight" || t.name == "token_embd.weight")) return true;   // the head: rank 0
             if (t.name == "token_embd.weight") return !tied;
@@ -2448,29 +2450,34 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     if (kvq8_ && (c.head_dim != 256 || c.n_head / c.n_head_kv > 8)) throw std::runtime_error("qwen35: q8_0 KV needs head_dim 256, gqa <= 8");
     kv_rb_ = kvq8_ ? 16 + c.head_dim : 2 * c.head_dim;
     const int nl = std::max(c.n_layer_all, c.n_layer + (drafter ? 1 : 0));
+    if (o.reader && (!o.share || split_ || comm_)) throw std::runtime_error("qwen35: a reader shares another instance's weights on one card");
+    const size_t kvr = o.reader ? 1 : qsa_kv_rows(c, o);   // a reader works on lent slots
     kv_k_.resize(nl); kv_v_.resize(nl); ssm_.resize(nl); conv_.resize(nl);
     if (drafter) {   // only blk.<n_layer> (the nextn block); embedding and LM head come from the trunk
         mf_ = std::make_unique<GGUFFile>();
         mf_->open(o.mtp_path);
         const std::string pre = L(c.n_layer, "");
         if (!mf_->find(pre + "nextn.eh_proj.weight")) throw std::runtime_error("qwen35: " + o.mtp_path + " has no " + pre + "nextn block");
-        mw_.load(*mf_, is_mat,   // the trunk rule (qwen4: the router and the hc norm gammas are arrays)
+        if (o.share) mw_.share(o.share->mw_);
+        else mw_.load(*mf_, is_mat,   // the trunk rule (qwen4: the router and the hc norm gammas are arrays)
                  [&](const TensorInfo & t) { return t.name.rfind(pre, 0) != 0; });
-        kv_k_[c.n_layer].alloc(qsa_kv_rows(c, o) * c.n_head_kv * kv_rb_);
-        kv_v_[c.n_layer].alloc(qsa_kv_rows(c, o) * c.n_head_kv * kv_rb_);
+        kv_k_[c.n_layer].alloc(kvr * c.n_head_kv * kv_rb_);
+        kv_v_[c.n_layer].alloc(kvr * c.n_head_kv * kv_rb_);
     }
     for (int il = 0; il < c.n_layer_all; ++il) {
         DevScope ds(owner(il));
         if (!c.is_recr[il]) {
             if (il >= c.n_layer && (!o.load_mtp || drafter)) continue;   // drafter: its KV is allocated with mw_
-            kv_k_[il].alloc(qsa_kv_rows(c, o) * c.n_head_kv * kv_rb_);
-            kv_v_[il].alloc(qsa_kv_rows(c, o) * c.n_head_kv * kv_rb_);
+            kv_k_[il].alloc(kvr * c.n_head_kv * kv_rb_);
+            kv_v_[il].alloc(kvr * c.n_head_kv * kv_rb_);
         } else {
             ssm_[il].alloc((size_t) c.ssm_v_heads * c.ssm_state * c.ssm_state * 4);
             conv_[il].alloc((size_t) c.conv_dim() * (c.ssm_conv - 1) * 4 * 2);   // ping-pong halves (k_gdn_head; the old path uses half 0)
         }
     }
     const size_t E = c.n_embd, F = c.n_ff, NM = NMAX;
+    size_t free0 = 0, tot0 = 0;
+    G9_CK(hipMemGetInfo(&free0, &tot0));
     pm_ = getenv("G9_PCHUNK") ? atoi(getenv("G9_PCHUNK")) : o.prefill_chunk;
     if (getenv("G9_PF_MIN")) pf_min_ = atoi(getenv("G9_PF_MIN"));
     if (pm_ > 0 && pm_ <= (int) NMAX) pm_ = 0;
@@ -2485,7 +2492,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         G9_CK(hipMemGetInfo(&fr, &tot));
         while (pm_ > 2 * (int) NMAX && (size_t) pm_ * (row + mrow) + fixed + (1536u << 20) > fr) pm_ /= 2;
     }
-    if (pm_ > 0) gemm_ = std::make_unique<Gemm>(st_);
+    if (pm_ > 0) gemm_ = std::make_unique<Gemm>(st_, o.reader);
     const size_t NB = std::max<size_t>(std::max<size_t>(NM, BMAX), pm_);   // rows of the token-row buffers
     xres_[0].alloc(NB * E * 4); xres_[1].alloc(NB * E * 4); xn_.alloc(NB * E * 4); t_.alloc(NB * E * 4);
     const int64_t QK = std::max<int64_t>({(int64_t) F, 2 * (int64_t) E, c.qwen4 ? (int64_t) c.hcw() : 0});   // qwen4: the mixers' K = hc E
@@ -2578,6 +2585,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         fprintf(stderr, "g9: split: weights %.2f GB on card %d, %.2f GB on card %d; free %.2f / %.2f GB\n",
                 wf_.bytes() / 1e9, dev_far_, w_.bytes() / 1e9, dev_home_, fa / 1e9, fb / 1e9);
     }
+    { size_t fr = 0; G9_CK(hipMemGetInfo(&fr, &tot0)); scratch_b_ = free0 > fr ? free0 - fr : 0; }
     park_.resize(std::max(1, o.n_slots));
     for (size_t s = 1; s < park_.size(); ++s) {   // the other slots: the same state buffers, zeroed
         SlotState & S = park_[s];
@@ -2627,7 +2635,7 @@ int Qwen35::build_commit_table(const std::vector<DevBuf> & ssm, const std::vecto
             tab.push_back({ssm[il].as<float>(), conv[il].as<float>(), qkvs_.as<float>() + qkvs_per_ * r, g, g + NM * Hk * SV, g + NM * (Hk * SV + H * SV)});
         ++r;
     }
-    cl.alloc(tab.size() * sizeof(GdnCommitL) + 16);
+    if (const size_t n = tab.size() * sizeof(GdnCommitL) + 16; cl.n != n) cl.alloc(n);
     if (!tab.empty()) G9_CK(hipMemcpy(cl.p, tab.data(), tab.size() * sizeof(GdnCommitL), hipMemcpyHostToDevice));
     return (int) tab.size();
 }
@@ -2681,19 +2689,50 @@ void Qwen35::use_slot(int s) {
     if (s < 0 || s >= (int) park_.size()) throw std::runtime_error("qwen35: no slot " + std::to_string(s));
     if (s == slot_) return;
     if (last_n_) throw std::runtime_error("qwen35: use_slot between forward_n and commit");
-    auto swap_in = [&](SlotState & S) {
+    if (far_) std::swap(q4_pool_pos_, q4_pool_pos_alt_);   // park and fetch in the home card's order
+    swap_state(park_[slot_]);   // park the current slot
+    swap_state(park_[s]);       // bring s in
+    if (far_) std::swap(q4_pool_pos_, q4_pool_pos_alt_);
+    slot_ = s;
+}
+
+void Qwen35::swap_state(SlotState & S) {
         std::swap(kv_k_, S.kv_k); std::swap(kv_v_, S.kv_v); std::swap(ssm_, S.ssm); std::swap(conv_, S.conv);
         std::swap(hpend_, S.hpend); std::swap(cl_, S.cl); std::swap(n_past_, S.n_past); std::swap(pos_off_, S.pos_off);
         std::swap(alt_cl_, S.alt_cl);
         std::swap(pconv_, S.pconv); std::swap(pcp_, S.pcp); std::swap(ptok_, S.ptok); std::swap(ik_, S.ik); std::swap(ip_, S.ip);
         std::swap(q4_pool_pos_, S.pool_pos); std::swap(q4_pool_pos_alt_, S.pool_pos_alt);
         if (kvh_) kvh_swap(S);
-    };
-    if (far_) std::swap(q4_pool_pos_, q4_pool_pos_alt_);   // park and fetch in the home card's order
-    swap_in(park_[slot_]);   // park the current slot
-    swap_in(park_[s]);       // bring s in
-    if (far_) std::swap(q4_pool_pos_, q4_pool_pos_alt_);
-    slot_ = s;
+}
+
+void Qwen35::lend(int s, Qwen35 & r) {
+    if (s == slot_ || s < 0 || s >= (int) park_.size() || last_n_ || split_ || ts_ || comm_ || !r.o_.reader) throw std::runtime_error("qwen35: lend");
+    SlotState & S = park_[s];
+    std::swap(S.cl, r.cl_);     // the commit table names an instance's forward_n buffers: r keeps its own
+    r.swap_state(S);
+    r.build_commit_table(r.ssm_, r.conv_, r.cl_);
+    r.kstep_ = kstep_; r.last_n_ = 0; r.q8_src_ = nullptr;
+}
+
+void Qwen35::take_back(int s, Qwen35 & r) {
+    SlotState & S = park_[s];
+    std::swap(S.cl, r.cl_);
+    r.swap_state(S);
+    kstep_ = std::max(kstep_, r.kstep_);   // the lent slot's block stamps stay in the past
+}
+
+void Qwen35::set_cus(int n) {
+    if (n == cus_) return;
+    if (cu_st_.empty()) cu_st_.push_back({0, st_});
+    hipStream_t s = nullptr;
+    for (auto & c : cu_st_) if (c.first == n) s = c.second;
+    if (!s) {
+        s = stream_own_queue(n);
+        cu_st_.push_back({n, s});
+    }
+    G9_CK(hipStreamSynchronize(st_));
+    st_ = s; cus_ = n;
+    if (gemm_) gemm_->set_stream(s);
 }
 
 const DevMat & Qwen35::M(const std::string & n) const {
@@ -2738,6 +2777,7 @@ Qwen35::~Qwen35() {
     if (pin_) (void) hipHostFree(pin_);
     if (pin_ev_) (void) hipEventDestroy(pin_ev_);
     qsa_free();
+    for (auto & c : cu_st_) if (c.second != st_) (void) hipStreamDestroy(c.second);
     if (st_) (void) hipStreamDestroy(st_);
 }
 
@@ -3159,7 +3199,7 @@ void Qwen35::layer_moe(int il, int nt) {
     k_moe_out<<<dim3((E + 255) / 256, nt), 256, 0, st_>>>(mdn_.as<float>(), K, E, wts, srow, msh_.as<float>(), sg, t_.as<float>());
 }
 
-void Qwen35::layer_gdn_n(int il, int nt) {
+void Qwen35::layer_gdn_n(int il, int nt, const int * slots, int C) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, H = c.ssm_v_heads, Hk = c.ssm_k_heads, SV = c.ssm_state;
     int r = 0;
@@ -3193,7 +3233,7 @@ void Qwen35::layer_gdn_n(int il, int nt) {
         throw std::runtime_error("qwen35: forward_n needs the fused GDN head (ROW alpha, beta)");
     const size_t half = (size_t) c.conv_dim() * (c.ssm_conv - 1);
     const int NM = NMAX;
-    if (nb) {
+    if (nb && !slots) {
         auto * kb = (ff32 ? k_gdn_head_nb<128, 2, NMAX> : fbf ? k_gdn_head_nb<128, 1, NMAX> : k_gdn_head_nb<128, 0, NMAX>);
         kb<<<H, 512, 0, st_>>>(nt, (const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0), E / 32, (int64_t) Wa.L.row_bytes,
             Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkvs, c.conv_dim(), conv_[il].as<float>() + (n_past_ & 1) * half,
@@ -3202,11 +3242,16 @@ void Qwen35::layer_gdn_n(int il, int nt) {
             Hk, H, c.eps, 1.0f / sqrtf((float) SV), qst, zst);
     } else {
     auto * kern = (ff32 ? k_gdn_head_n<128, 2> : fbf ? k_gdn_head_n<128, 1> : k_gdn_head_n<128, 0>);
-    kern<<<H, 512, 0, st_>>>(nt, (const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0), E / 32, (int64_t) Wa.L.row_bytes,
-        Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkvs, c.conv_dim(), conv_[il].as<float>() + (n_past_ & 1) * half,
-        Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), ssm_[il].as<float>(), zp,
-        Vv(L(il, "ssm_norm.weight")), gn_.as<float>(), (block_q8_1 *) q8b_.p, g, g + NM * Hk * SV, g + NM * (Hk * SV + H * SV),
-        Hk, H, c.eps, 1.0f / sqrtf((float) SV), nullptr, qst, zst);
+    for (int o = 0; o < nt; o += slots ? C : nt) {   // verify_batch: a launch a slot on its own state and columns
+        const int s = slots ? slots[o / C] : slot_;
+        const size_t SI = (size_t) H * SV;
+        kern<<<H, 512, 0, st_>>>(slots ? C : nt, (const block_q8_1 *) q8_.p + (size_t) o * (E / 32), xn_.as<float>() + (size_t) o * E, Wa.mat(0), Wb.mat(0),
+            E / 32, (int64_t) Wa.L.row_bytes, Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkvs + o * qst, c.conv_dim(),
+            st_conv(s)[il].as<float>() + (st_np(s) & 1) * half, Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), st_ssm(s)[il].as<float>(),
+            zp + o * zst, Vv(L(il, "ssm_norm.weight")), gn_.as<float>() + o * SI, (block_q8_1 *) q8b_.p + o * (SI / 32),
+            g + (size_t) o * Hk * SV, g + NM * Hk * SV + o * SI, g + NM * (Hk * SV + H * SV) + (size_t) o * 2 * H,
+            Hk, H, c.eps, 1.0f / sqrtf((float) SV), nullptr, qst, zst);
+    }
     }
     const DevMat & Wo = M(L(il, "ssm_out.weight"));
     mv_q8(Wo, 0, q8b_.p, Wo.L.K / QK8, t_.as<float>(), Wo.L.N, nt, st_);
@@ -3631,6 +3676,31 @@ std::vector<StateRegion> Qwen35::seq_regions(int n) {
         for (size_t il = 0; il < ip_.size(); ++il) if (ip_[il].p) r.push_back({ip_[il].p, (size_t) n / P * DI * 2});
     }
     return r;
+}
+
+void Qwen35::commit_col(int s, int col, int a) {
+    const QwenConfig & c = c_;
+    if (a < 1 || a > vc_last_ || col + a > (int) vtoks_.size()) throw std::runtime_error("qwen35: commit_col");
+    use_slot(s);
+    DevBuf & cl = vcl_[{s, col}];
+    if (!cl.p) {
+        const size_t SV = c.ssm_state, Hv = c.ssm_v_heads, Hk = c.ssm_k_heads, NM = NMAX;
+        std::vector<GdnCommitL> tab;
+        for (int il = 0, r = 0; il < c.n_layer; ++il) {
+            if (!c.is_recr[il]) continue;
+            float * g = gsv_.as<float>() + gsv_per_ * r;
+            tab.push_back({ssm_[il].as<float>(), conv_[il].as<float>(), qkvs_.as<float>() + qkvs_per_ * r + col * qst_, g + col * Hk * SV,
+                           g + NM * Hk * SV + col * Hv * SV, g + NM * (Hk * SV + Hv * SV) + (size_t) col * 2 * Hv});
+            ++r;
+        }
+        cl.alloc(tab.size() * sizeof(GdnCommitL));
+        G9_CK(hipMemcpy(cl.p, tab.data(), cl.n, hipMemcpyHostToDevice));
+    }
+    k_gdn_commit<128><<<dim3(c.ssm_v_heads, nr_home_), 512, 0, st_>>>((const GdnCommitL *) cl.p, a, c.conv_dim(), c.ssm_conv, c.key_dim(),
+        (int64_t) c.conv_dim() * (c.ssm_conv - 1), n_past_ & 1, (n_past_ + a) & 1, c.ssm_k_heads, c.ssm_v_heads, qst_);
+    if (c.ple_layer >= 0) ple_commit(vtoks_.data() + col, a, col);
+    n_past_ += a;
+    kvh_flush();
 }
 
 void Qwen35::commit(int a) {

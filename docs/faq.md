@@ -93,7 +93,7 @@ Chat resume is off with `--kv-host`, a two-card split, and image prompts.
 
 More slots also keep chats warm: `-e SLOTS=4` (or `--slots 4`), and a request goes to the slot whose conversation
 matches it the longest. Each slot needs its own KV cache, so less context fits. A reply goes on while another slot
-reads its prompt: the two split the GPU's time evenly (`G9_DECODE_SHARE`, see [env.md](env.md)). MTP stays on while
+reads its prompt: on Qwen4 side by side (`G9_READ_CUS`), else in turns (`G9_DECODE_SHARE`, see [env.md](env.md)). MTP stays on while
 one reply is being written; several at once use it or batched steps, whichever is faster.
 
 ## How were the numbers measured?

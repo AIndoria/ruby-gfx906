@@ -45,9 +45,9 @@ const float * Qwen35::q4_decode_batch(const int * slots, const int32_t * toks, i
     const int lim = c.idx_pool > 0 ? c.idx_topk + c.idx_pool - 1 : o_.n_ctx;
     for (int b = 0; b < B; ++b) {
         if (slots[b] < 0 || slots[b] >= (int) park_.size()) throw std::runtime_error("qwen4: decode_batch: no such slot");
-        for (int j = 0; j < b; ++j) if (slots[j] == slots[b]) throw std::runtime_error("qwen4: decode_batch: a slot twice");
-        if (st_np(slots[b]) + 1 > o_.n_ctx) throw std::runtime_error("qwen4: context full");
-        if (st_np(slots[b]) + 1 > lim && !qsa_dense_ && !qsa_on_)
+        for (int j = 0; j < b / vc_ * vc_; ++j) if (slots[j] == slots[b]) throw std::runtime_error("qwen4: decode_batch: a slot twice");
+        if (st_np(slots[b]) + vc_ > o_.n_ctx) throw std::runtime_error("qwen4: context full");
+        if (st_np(slots[b]) + vc_ > lim && !qsa_dense_ && !qsa_on_)
             throw std::runtime_error("qwen4: past " + std::to_string(lim) + " tokens QSA selects blocks (G9_QSA_DENSE=1 runs dense)");
     }
     const int keep = slot_;
@@ -64,7 +64,8 @@ const float * Qwen35::q4_decode_batch(const int * slots, const int32_t * toks, i
         for (int b = 0; b < B; ++b) {
             use_slot(slots[b]);
             int64_t * w = ple_bat_.data() + (size_t) b * (NP + 1);
-            for (int j = 0; j < NP; ++j) w[j] = ptok_[j];
+            const int i = b % vc_;   // the window: the slot's history, then its columns before this one
+            for (int j = 0; j < NP; ++j) w[j] = j + i < NP ? ptok_[j + i] : toks[b - NP + j];
             w[NP] = toks[b] >= 0 ? toks[b] : c.ple_img;
         }
         ple_B_ = B; ple_n_ = B;
@@ -83,7 +84,7 @@ const float * Qwen35::q4_decode_batch(const int * slots, const int32_t * toks, i
             }
         }
     }
-    for (int b = 0; b < B; ++b) { use_slot(slots[b]); q4_record_pool_positions(n_past_, 1); }
+    for (int b = 0; b < B; b += vc_) { use_slot(slots[b]); q4_record_pool_positions(n_past_, vc_); }
     use_slot(keep);
     const float * pend = nullptr;
     for (int il = 0; il < c.n_layer; ++il) {
@@ -103,7 +104,7 @@ const float * Qwen35::q4_decode_batch(const int * slots, const int32_t * toks, i
     hc_pre("output_hc_", hres_.as<float>(), B, false, pend);
     G9_CK(hipMemcpyAsync(hbuf_.p, hres_.p, (size_t) B * HW * 4, hipMemcpyDeviceToDevice, st_));
     mv(q4_lm(f_), xn_.as<float>(), E, logits_.as<float>(), B);
-    for (int b = 0; b < B; ++b) {
+    for (int b = 0; vc_ == 1 && b < B; ++b) {   // verify_batch: commit_col
         use_slot(slots[b]);
         if (c.ple_layer >= 0) ple_commit(&toks[b], 1, b);
         ++n_past_;
@@ -113,10 +114,33 @@ const float * Qwen35::q4_decode_batch(const int * slots, const int32_t * toks, i
     return logits_.as<float>();
 }
 
+bool Qwen35::can_verify_batch(int S, int C) const {
+    static const bool on = !getenv("G9_MTP_BATCH") || atoi(getenv("G9_MTP_BATCH")) != 0;
+    return on && c_.qwen4 && mtp_on_ && S * C <= NMAX && !split_ && !ts_ && !comm_ && (!kvh_ || qsa_S_ >= C * qsa_kb_);
+}
+
+// decode_batch's pass with C columns a slot: every per-column launch takes row n_past + i of its slot (the KV and indexer
+// rows of all columns are written before any is read), the GDN head is forward_n's (a launch a slot, the state untouched
+// until commit_col), the PLE conv runs over the slot's C rows.
+void Qwen35::verify_batch(const int * slots, int S, const int32_t * toks, int C) {
+    if (!can_verify_batch(S, C)) throw std::runtime_error("qwen4: verify_batch");
+    int cs[BMAX];
+    for (int b = 0; b < S * C; ++b) cs[b] = slots[b / C];
+    struct Vc { int & v; Vc(int & v_, int c) : v(v_) { v = c; } ~Vc() { v = 1; } } vc(vc_, C);
+    q4_decode_batch(cs, toks, S * C);
+    vtoks_.assign(toks, toks + S * C); vc_last_ = C;
+}
+
 // GDN layer il for the B columns: qkv + z as one multi-column matvec (decode's merged attn_qkv_gate shape, else the two
 // views), the fused head per column on its slot's conv window and state, ssm_out over the B columns
 void Qwen35::q4_gdn_b(int il, const int * slots, int B) {
     const QwenConfig & c = c_;
+    if (vc_ > 1) {
+        int s[BMAX];
+        for (int b = 0; b < B; b += vc_) s[b / vc_] = slots[b];
+        layer_gdn_n(il, B, s, vc_);
+        return;
+    }
     const int E = c.n_embd, H = c.ssm_v_heads, Hk = c.ssm_k_heads, SV = c.ssm_state, SI = c.ssm_inner;
     const int64_t C = c.conv_dim();
     const DevMat * Wm = q4_qkvz_mat(il);
@@ -192,14 +216,14 @@ void Qwen35::q4_attn_b(int il, const int * slots, int B) {
     // all columns in the dense range on an f16 cache: their attention runs as one launch a step (G9_ATTN_B=0: off)
     static const bool ab = !getenv("G9_ATTN_B") || atoi(getenv("G9_ATTN_B")) != 0;
     bool dense = ab && !kvq8_ && !attn_old_ && !img_pos_ && c.n_head == 8 * c.n_head_kv && c.n_head <= 48;
-    for (int b = 0; dense && b < B; ++b) { use_slot(slots[b]); dense = !(qsa_on_ && n_past_ + 1 > (P > 0 ? c.idx_topk + P - 1 : o_.n_ctx)); }
+    for (int b = 0; dense && b < B; ++b) { use_slot(slots[b]); dense = !(qsa_on_ && (n_past_ + b % vc_) + 1 > (P > 0 ? c.idx_topk + P - 1 : o_.n_ctx)); }
     // q4-slotsmax: every column past the dense range: q4_attn_col's selection launches once for all B columns
     // (qwen4_slots_qsa.inc), not once a column; host KV: each column's kvh_get on its slot between top-K and the
     // attention, as before (G9_QSA_B=0: off; 2: VRAM f16 KV only)
     static const int qb = getenv("G9_QSA_B") ? atoi(getenv("G9_QSA_B")) : 1;
     bool selb = qb > 0 && !dense && B > 1 && qsa_on_ && P > 0 && !img_pos_ && !attn_old_ && c.n_head == 8 * c.n_head_kv &&
                 (qb == 1 || (!kvh_ && !kvq8_)) && (!kvh_ || qsa_S_ >= qsa_kb_);
-    for (int b = 0; selb && b < B; ++b) { use_slot(slots[b]); selb = n_past_ + 1 > c.idx_topk + P - 1; }
+    for (int b = 0; selb && b < B; ++b) { use_slot(slots[b]); selb = (n_past_ + b % vc_) + 1 > c.idx_topk + P - 1; }
     // q4-slotsmax: the indexer cache rows of all B columns in two launches, not two a column (G9_IDX_B=0: off)
     static const bool ixb = !getenv("G9_IDX_B") || atoi(getenv("G9_IDX_B")) != 0;
     const bool idxb = ixb && idx_on_ && B > 1;
@@ -208,7 +232,7 @@ void Qwen35::q4_attn_b(int il, const int * slots, int B) {
         bool pool = false;
         for (int b = 0; b < B; ++b) {
             use_slot(slots[b]);
-            const int pb = n_past_, j0 = pb / P, j1 = (pb + 1) / P;
+            const int pb = (n_past_ + b % vc_), j0 = pb / P, j1 = (pb + 1) / P;
             it.ik[b] = ik_[il].as<__half>(); it.ip[b] = ip_[il].as<__half>(); it.pp[b] = q4_pool_pos_.as<int>();
             it.pb[b] = pb; it.j0[b] = j1 > j0 ? j0 : -1; it.pos_off[b] = pos_off_;
             pool = pool || j1 > j0;
@@ -219,7 +243,7 @@ void Qwen35::q4_attn_b(int il, const int * slots, int B) {
     }
     for (int b = 0; b < B; ++b) {
         use_slot(slots[b]);
-        const int pb = n_past_;
+        const int pb = (n_past_ + b % vc_);
         if (idx_on_ && !idxb) {   // qsa_index for one token at row pb
             k_idx_raw<<<1, DI, 0, st_>>>(kidx_.as<float>() + (size_t) b * DI, ik_[il].as<__half>(), pb, DI, qsa_W_);
             const int j0 = pb / P, j1 = (pb + 1) / P;
@@ -227,7 +251,10 @@ void Qwen35::q4_attn_b(int il, const int * slots, int B) {
                 k_idx_pool<<<j1 - j0, 128, 0, st_>>>(ik_[il].as<__half>(), Vv(L(il, "indexer.k_norm.weight")), ip_[il].as<__half>(), j0, P, DI,
                                                      c.eps, rp, pos_off_, qsa_W_, q4_pool_pos_.as<int>());
         }
-        if (!dense && !selb) q4_attn_col(il, b);
+        if (!dense && !selb) {
+            struct At { int & n; int o; At(int & n_, int o_) : n(n_), o(o_) { n += o; } ~At() { n -= o; } } at(n_past_, b % vc_);
+            q4_attn_col(il, b);
+        }
     }
     use_slot(keep);
     if (selb) {   // q4_attn_col's selection path (prep at the ring row, indexer query, scores, top-K, attention) for B columns
@@ -238,7 +265,7 @@ void Qwen35::q4_attn_b(int il, const int * slots, int B) {
         int nbmax = 0;
         for (int b = 0; b < B; ++b) {
             use_slot(slots[b]);
-            const int pb = n_past_;
+            const int pb = (n_past_ + b % vc_);
             const size_t row = (size_t) (pb % qsa_W_);
             pt.c[b].kc = (uint8_t *) kv_k_[il].p + row * rowb; pt.c[b].vc = (uint8_t *) kv_v_[il].p + row * rowb;
             pt.c[b].pos = pb + pos_off_;
@@ -255,9 +282,9 @@ void Qwen35::q4_attn_b(int il, const int * slots, int B) {
         k_qsa_score_b<4><<<dim3((nbmax + 255) / 256, B), 256, 0, st_>>>(qt, qiq_.as<float>(), qsc_.as<float>(), qsa_ldsc_, P, 1.0f / sqrtf((float) DI));
         k_qsa_topk_b<<<B, 1024, 0, st_>>>(qt, qsc_.as<float>(), qsa_ldsc_, P, qsa_kb_, qsel_.as<int>(), qsa_ldsel_);
         if (kvh_) {   // each column's selected blocks into its slot's VRAM cache (S >= KB: kvh_get never splits one query)
-            for (int b = 0; b < B; ++b) {
+            for (int b = 0; b < B; b += vc_) {   // a slot's columns together: one must not evict the other's blocks
                 use_slot(slots[b]);
-                if (!kvh_get(il, b, 1)) throw std::runtime_error("qwen4: batched QSA host KV");
+                if (!kvh_get(il, b, vc_)) throw std::runtime_error("qwen4: batched QSA host KV");
             }
             use_slot(keep);
         }
@@ -285,11 +312,11 @@ bool Qwen35::q4_attn_dense_b(int il, const int * slots, int B) {
     for (int b = 0; b < B; ++b) {
         use_slot(slots[b]);
         AttnBCol & a = tab.c[b];
-        const size_t off = (size_t) n_past_ * nkv * kv_rb_;
+        const size_t off = (size_t) (n_past_ + b % vc_) * nkv * kv_rb_;
         a.kc = (uint8_t *) kv_k_[il].p + off; a.vc = (uint8_t *) kv_v_[il].p + off;
         a.K = (const __half *) kv_k_[il].p; a.V = (const __half *) kv_v_[il].p;
-        a.pos = n_past_ + pos_off_;
-        a.n_kv = n_past_ + 1;
+        a.pos = (n_past_ + b % vc_) + pos_off_;
+        a.n_kv = (n_past_ + b % vc_) + 1;
         a.CH = 32 * (((a.n_kv + 31) / 32 + attn_nch() - 1) / attn_nch());
         a.nch = (a.n_kv + a.CH - 1) / a.CH;
         ncm = std::max(ncm, a.nch);

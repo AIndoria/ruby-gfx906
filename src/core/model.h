@@ -30,6 +30,7 @@ public:
     const float * vec(const std::string & name) const;
     const float * find_vec(const std::string & name) const;
     size_t bytes() const { return arena_.n; }
+    void share(const Weights & o) { mats_ = o.mats_; vecs_ = o.vecs_; }   // o's tensors, no copy: o must outlive this
 
 private:
     DevBuf arena_;

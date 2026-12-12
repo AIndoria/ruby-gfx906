@@ -47,7 +47,7 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
         static const int hp = getenv("G9_HC_P") ? atoi(getenv("G9_HC_P")) : 0;
         static const bool hf = !getenv("G9_HC_F") || atoi(getenv("G9_HC_F")) != 0;   // one column: k_q4_hcf (one launch); G9_HC_F=0 off
         // one card only (layer split and tensor split keep the two launches: not tested with k_q4_hcf)
-        if (hf && nt == 1 && m == 3 && split_ == 0 && comm_ == nullptr && Wd.L.n_rg * 12 >= Q4_E / 64 && Wd.L.n_rg * 12 <= 60) {
+        if (hf && !card_shared && nt == 1 && m == 3 && split_ == 0 && comm_ == nullptr && Wd.L.n_rg * 12 >= Q4_E / 64 && Wd.L.n_rg * 12 <= 60) {
             k_q4_hcf<3><<<dim3((unsigned) Wd.L.n_rg * 12), 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, (int) Wd.L.n_rg,
                 R, bo, io, inn, nw, hl, ps, NL, sc, c.eps, xo, qo);
         } else if (g_q4_slots && nt > 1 && nt <= 8 && m == 3 && q4_hc_b()) {
@@ -251,11 +251,11 @@ void Qwen35::ple_apply(int nt, const int * slots) {
         Vv(p + "norm_query.weight"), Vv(p + "norm_conv.weight"), pg_.as<float>(), pn_.as<float>(), E, c.eps);
     if (slots) {   // decode_batch: each column's conv over its own slot's history
         const int keep = slot_;
-        for (int b = 0; b < nt; ++b) {
+        for (int b = 0; b < nt; b += vc_) {
             use_slot(slots[b]);
             const size_t o = (size_t) b * HW;
             k_ple_conv<<<(HW + 255) / 256, 256, 0, st_>>>(pn_.as<float>() + o, pg_.as<float>() + o, pconv_.as<float>() + (size_t) pcp_ * HN * HW,
-                Vv(p + "conv1d.weight"), hres_.as<float>() + o, 1, HW, c.ple_conv, c.ple_ngram);
+                Vv(p + "conv1d.weight"), hres_.as<float>() + o, vc_, HW, c.ple_conv, c.ple_ngram);
         }
         use_slot(keep);
         return;
@@ -527,7 +527,7 @@ bool Qwen35::q4_moe(int il, int nt) {
                                                      ids, wts, sg, nrb, nt);
         else
         k_q4_router<<<dim3(nrb, nt), 256, 0, st_>>>(Vv(L(il, "ffn_gate_inp.weight")), x, NE, mlog_.as<float>(), K,
-                                                                           c.expert_weights_scale, ws, ids, wts, sg);
+                                                                           c.expert_weights_scale, ws, ids, wts, sg, o_.reader ? 64 : 0);
     }
     else {
         k_router_f32<<<dim3((NE + 3) / 4, nt), 256, 0, st_>>>(Vv(L(il, "ffn_gate_inp.weight")), x, E, NE, mlog_.as<float>());
