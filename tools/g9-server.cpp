@@ -218,10 +218,10 @@ static int chat_resume_min = 512;
 class Engine : public GenEngine {
 public:
     bool kv_host() const override { return m_->kv_host(); }
-    Engine(const std::string & path, int n_ctx, int mtp_d, const std::string & mtp_file, bool kv_q8, int n_slots, int bmax)
+    Engine(const std::string & path, int n_ctx, int mtp_d, const std::string & mtp_file, bool kv_q8, int n_slots, int bmax, int dev = 0)
         : mtp_d_(mtp_d), n_ctx_(n_ctx), bmax_(std::max(1, std::min(bmax, (int) Qwen35::BMAX))) {
         tx = std::make_unique<Text>(path);
-        G9_CK(hipSetDevice(0));   // the llama backend init leaves another card current when several are visible
+        G9_CK(hipSetDevice(dev));   // the llama backend init leaves another card current when several are visible
         f_.open(path);
         mc_ = load_config(f_);
         if (mc_.arch != Arch::QWEN35) throw std::runtime_error("g9-server: only qwen35 so far");
@@ -1256,6 +1256,69 @@ private:
 };
 
 // Inkling 2 Mini: one sequence, requests in turn (the HTTP thread runs its request under the lock)
+// --cards A,B (or G9_CARDS): the whole model on each card, an Engine a card with its share of the slots, and this router in
+// front. A request runs on one card from start to end, so its reply is that card's reply. It goes to the card where it
+// is expected to finish first: the tokens left to read there (a card that ran this conversation's last turn keeps it), plus a charge
+// for every request the card already runs, plus a large one when all its slots are taken.
+class Cards : public GenEngine {
+public:
+    Cards(const std::string & path, int n_ctx, int mtp_d, const std::string & mtp_file, bool kv_q8, int n_slots, int bmax, const std::vector<int> & devs) {
+        tx = std::make_unique<Text>(path);
+        const int n = (int) devs.size(), per = (n_slots + n - 1) / n;
+        chat_resume_mb /= n;
+        for (int d : devs) {
+            fprintf(stderr, "g9-server: card %d: the whole model, %d slots\n", d, per);
+            C_.emplace_back();
+            C_.back().dev = d;
+            C_.back().e = std::make_unique<Engine>(path, n_ctx, mtp_d, mtp_file, kv_q8, per, std::min(bmax, per), d);
+        }
+        per_ = per;
+        G9_CK(hipSetDevice(devs[0]));
+    }
+    int n_slots() const override { return per_ * (int) C_.size(); }
+    int n_embd() const override { return C_[0].e->n_embd(); }
+    bool kv_host() const override { return C_[0].e->kv_host(); }
+    GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) override {
+        int c;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            c = route(T);
+            ++C_[c].run;
+            auto & h = C_[c].hist;   // an earlier turn of this conversation is replaced
+            for (size_t i = 0; i < h.size();) if (extends(T, h[i])) h.erase(h.begin() + i); else ++i;
+            h.push_back(T);
+            while ((int) h.size() > std::max(1, per_)) h.pop_front();
+        }
+        struct Done { Cards & o; int c; ~Done() { std::lock_guard<std::mutex> lk(o.mu_); --o.C_[c].run; } } done{*this, c};
+        return C_[c].e->generate(T, r, on_text);
+    }
+
+private:
+    struct Card { int dev = 0, run = 0; std::unique_ptr<Engine> e; std::deque<std::vector<int32_t>> hist; };
+    // T continues (or repeats, up to a tenth of it) the prompt P. The state is recurrent: a shorter shared start reuses nothing
+    static bool extends(const std::vector<int32_t> & T, const std::vector<int32_t> & P) {
+        size_t L = 0;
+        while (L < P.size() && L < T.size() && P[L] == T[L]) ++L;
+        return L * 10 >= P.size() * 9;
+    }
+    int route(const std::vector<int32_t> & T) {
+        // tokens: a request beside another costs both about as long as reading this many more
+        static const double share = getenv("G9_CARDS_SHARE") ? atof(getenv("G9_CARDS_SHARE")) : 3000;
+        int best = 0;
+        double bv = 1e30;
+        for (int i = 0; i < (int) C_.size(); ++i) {
+            size_t have = 0;
+            for (auto & P : C_[i].hist) if (extends(T, P)) have = std::max(have, std::min(P.size(), T.size()));
+            double v = (double) (T.size() - have) + share * C_[i].run + (C_[i].run >= per_ ? 1e7 * (C_[i].run - per_ + 1) : 0) + (double) C_[i].hist.size() / 64;
+            if (v < bv) { bv = v; best = i; }
+        }
+        return best;
+    }
+    int per_ = 1;
+    std::mutex mu_;        // run, hist
+    std::vector<Card> C_;
+};
+
 class InkEngine : public GenEngine {
 public:
     InkEngine(const std::string & path, int n_ctx, bool kv_q8) : n_ctx_(n_ctx) {
@@ -1913,6 +1976,7 @@ static int64_t file_size(const std::string & p) {
 }
 
 int main(int argc, char ** argv) {
+    std::string cards_arg = getenv("G9_CARDS") ? getenv("G9_CARDS") : "";   // --cards A,B
     g9diag::log_init();   // stderr unchanged; its last 200 lines kept for /v1/diag
     if (const char * e = getenv("G9_EDIT_CHECKPOINT")) edit_checkpoint = atoi(e) != 0;   // --edit-checkpoint also turns it on
     if (const char * e = getenv("G9_SYS_CHECKPOINT")) sys_checkpoint = atoi(e) != 0;     // --sys-checkpoint also turns it on
@@ -1983,6 +2047,7 @@ int main(int argc, char ** argv) {
             struct stat sb;
             if (stat(mmproj.c_str(), &sb) == 0) vision_vram = (size_t) sb.st_size + ((size_t) 1 << 30);   // and its work buffers
         }
+        else if (a == "--cards") cards_arg = next();
         else if (a == "--video-fps") video_def.fps = std::stof(next());
         else if (a == "--video-max-frames") video_def.max_frames = std::max(1, std::stoi(next()));
         else if (a == "--video-dir") video_dir = next();
@@ -1993,6 +2058,7 @@ int main(int argc, char ** argv) {
     // embedding / reranker models first: the chat model's fit check then sees the VRAM they hold
     try { rag.load(); } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     Arch arch = Arch::QWEN35;
+    std::vector<int> cards;
     try {   // check the model fits before loading it; the default context shrinks to what fits
         vram_limit_from_env();
         GGUFFile ff;
@@ -2019,13 +2085,36 @@ int main(int argc, char ** argv) {
         if (mc.arch == Arch::QWEN35 && mc.qwen.qwen4 && n_slots > 1 && getenv("G9_KV_HOST") && atoi(getenv("G9_KV_HOST")))
             setenv("G9_KV_SLOTS", "4096", 0);   // host KV: a smaller VRAM block cache a slot (the fit and the model read it)
         if (mc.arch == Arch::QWEN35)
-            n_ctx = fit_qwen_ctx(ff, mc.qwen, mtp_d > 0, kv_q8, std::max(1, 4 / n_slots), mtp_file, n_ctx, ctx_given, n_slots, argv[1]);
+        {
+            for (size_t i = 0; i < cards_arg.size();) {
+                size_t k = cards_arg.find(',', i);
+                if (k == std::string::npos) k = cards_arg.size();
+                cards.push_back(std::stoi(cards_arg.substr(i, k - i)));
+                i = k + 1;
+            }
+            int nd = 0;
+            G9_CK(hipGetDeviceCount(&nd));
+            for (size_t i = 0; i < cards.size(); ++i) {
+                if (cards[i] < 0 || cards[i] >= nd) throw std::runtime_error("--cards " + cards_arg + ": no card " + std::to_string(cards[i]));
+                for (size_t k = 0; k < i; ++k) if (cards[k] == cards[i]) throw std::runtime_error("--cards " + cards_arg + ": a card twice");
+            }
+            if (cards.size() > 1 && (getenv("G9_SPLIT") || getenv("G9_TSPLIT")))
+                throw std::runtime_error("--cards puts the whole model on each card: not with G9_SPLIT or G9_TSPLIT");
+            if (cards.empty()) cards.push_back(0);
+            const int per = (n_slots + (int) cards.size() - 1) / (int) cards.size();
+            for (size_t i = cards.size(); i-- > 0;) {   // the context every card has room for
+                if (cards.size() > 1 || cards[0]) G9_CK(hipSetDevice(cards[i]));
+                n_ctx = fit_qwen_ctx(ff, mc.qwen, mtp_d > 0, kv_q8, std::max(1, 4 / per), mtp_file, n_ctx, ctx_given, per, argv[1]);
+            }
+        }
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     std::unique_ptr<GenEngine> engp;
     try {
+        if (arch == Arch::QWEN35 && cards.size() > 1) engp = std::make_unique<Cards>(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax, cards);
+        else
         if (arch == Arch::INKLING && n_slots > 1) engp = std::make_unique<InkSlots>(argv[1], n_ctx, kv_q8, n_slots);
         else if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_q8);
-        else engp = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax);
+        else engp = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax, cards.empty() ? 0 : cards[0]);
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     GenEngine & eng = *engp;
     print_vram_use("g9-server");

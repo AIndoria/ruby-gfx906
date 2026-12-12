@@ -1,7 +1,7 @@
 # Two GPUs
 
-Ruby can run one model across two cards in two ways. Both are switched on with an environment variable; with Docker,
-pass it with `-e` (the container sees every card by default).
+Ruby can run one model across two cards in two ways, or put a whole copy on each ([`--cards`](#the-whole-model-on-each-card---cards-opt-in)).
+All are switched on with an environment variable; with Docker, pass it with `-e` (the container sees every card by default).
 
 | | Layer split (`G9_SPLIT`) | Tensor split (`G9_TSPLIT`), opt-in |
 |---|---|---|
@@ -47,6 +47,21 @@ Qwen3.8-27B UD-IQ3_XXS:
 
 A single chat does not get faster: each token still passes every layer one after the other. The split pays off for
 long prompts, for several chats at once and for models or contexts that do not fit one card.
+
+## The whole model on each card (`--cards`, opt-in)
+
+```
+docker run ... -e G9_CARDS=0,1 ...          # or --cards 0,1 on g9-server
+```
+
+Each card holds the whole model and half of the slots (`--slots 8`: 4 a card), so requests on different cards do not slow
+each other down. A request runs on one card from start to end, and its reply is that card's reply. The server sends it
+where it is expected to finish first: a chat stays on the card that still holds its last turn, unless that card is busy
+enough that reading the prompt again on the other one is faster (`G9_CARDS_SHARE`).
+
+- The model and the context have to fit one card: for two 16 GB cards, or a model over 32 GB, use the layer split.
+- One chat alone runs at one card's speed, and so does reading one long prompt (the layer split reads it faster).
+- Qwen3.8-27B and Qwen4-35B-A3B; only Qwen4 has been tested. Not together with `G9_SPLIT` or `G9_TSPLIT`.
 
 ## Tensor split (opt-in)
 
