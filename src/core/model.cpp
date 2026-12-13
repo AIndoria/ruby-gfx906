@@ -39,6 +39,11 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
         const TensorInfo & t = it.sh;
         if (it.mat) {
             it.L = weight_layout(t);
+            if (it.cut.dim == 1 && it.cut.full && t.ne[1] > 64) {   // the layout goes by the row count: the whole matrix's
+                const V4Layout F = weight_layout(*it.t);
+                const int64_t nm = t.ne[2] * t.ne[3];
+                it.L = F.r4 ? row4_layout(t.type, t.ne[0], t.ne[1], nm) : F.row ? row_layout(t.type, t.ne[0], t.ne[1], nm) : v4_layout(t.type, t.ne[0], t.ne[1], nm);
+            }
             if (it.cut.dim == 1 && it.cut.same) it.L.cut = 2;
             // fp32 rows of a GDN alpha / beta of another type (Q4_K, ...): dequantised by ggml at load (gdn_ab_raw)
             const ggml_type raw = gdn_ab_raw(t.type, t.name, t.ne[1], t.ne[2] * t.ne[3]);

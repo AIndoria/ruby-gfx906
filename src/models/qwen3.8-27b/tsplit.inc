@@ -174,10 +174,12 @@ static TensorSlice rs_slice(const QwenConfig & c, const TensorInfo & t) {
     if (t.name == "output.weight" || t.name == "token_embd.weight") s = {1, 2 * Qwen35::RS_RUN};
     else if (t.name.rfind("blk.", 0) != 0) return {};
     else if (has(".attn_q.weight") || has(".attn_k.weight") || has(".attn_v.weight")) s = ts_slice(c, t);   // the MTP block's too
+    else if (!c.moe && (has(".ffn_gate.weight") || has(".ffn_up.weight") || has(".ffn_down.weight"))) s = {1, t.ne[1]};   // Qwen3.8-27B, its MTP block's too
     else if (std::stoi(t.name.substr(4)) >= c.n_layer || has(".attn_output.weight") || has(".ssm_out.weight")) return {};   // these two read whole rows of heads
     else if (has(".ffn_gate_exps.weight") || has(".ffn_up_exps.weight") || has(".ffn_down_exps.weight")) s = {1, t.ne[1]};
     else if (has(".attn_") || has(".ssm_")) s = ts_slice(c, t);
     s.same = true;
+    s.full = !c.moe;
     return s;
 }
 

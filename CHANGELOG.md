@@ -20,6 +20,13 @@ server, so they do not slow each other down.
 - **A DFlash2 drafter** (`--dflash FILE`, opt-in) works beside the MTP head. It was no faster overall than the MTP head in
   our tests, so it stays off unless you ask for it.
 
+**Qwen3.8-27B, edits and rewrites faster** (with MTP, same replies): when the reply repeats an earlier stretch of the chat, the next
+tokens there are the drafts, 3, 4 or 7 of them, by how often such copies broke off in this reply; and 5 to 8 tokens are checked in
+fewer passes over the weights. One MI50, `--mtp 3`, against 2.1.0, alternated runs:
+- UD-IQ3_XXS: edits 73.0 -> 83.1 tok/s, rewrites 73.4 -> 81.3, tool calls 74.3 -> 75.8.
+- Q4_K_M: edits 60.9 -> 66.9, rewrites 61.0 -> 64.6, tool calls 61.7 -> 62.8, code 54.2 -> 54.9, chat unchanged (44.7 and 44.9).
+- `G9_LOOKUP=0`, `G9_MV_WIDE=0` and `G9_MV_Q4KN=0` turn the parts off.
+
 **First prompts, up to 6x faster** (Qwen4): when the n-gram table (11.5 GB on disk) is not in RAM, after a restart or on a
 machine with little free memory, its rows were read one page fault at a time. Ruby now asks for a whole prompt's rows ahead.
 One MI50, UD-Q4_K_XL, table out of RAM: an 8K-token prompt 33.8 -> 5.6 s, 28K tokens 55.0 -> 20.6 s, the same replies; about

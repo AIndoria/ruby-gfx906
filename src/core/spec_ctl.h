@@ -142,4 +142,47 @@ struct LookupCtl {
     }
 };
 
+// The choice for a dense model (Qwen3.8-27B), where a wrong copied token costs more: how many of the copied tokens to
+// check, 0: the MTP head's drafts. Every match is compared with what the reply then says, whether its tokens were used or
+// not, so the reply's own rate of broken copies is known without trying them (tool calls break often, file edits hardly
+// ever), and the length with the most expected tokens a ms is taken. It only picks drafts: the replies are the same.
+struct CopyCtl {
+    struct Reply {   // one reply's copies: tokens that came true, copies that broke (older ones count less)
+        double ok = 0, bad = 0;
+        std::vector<int32_t> c; int at = -1;   // the last match's tokens and their place in the text
+        template <class H> void score(const H & h, int n) {
+            if (at < 0) return;
+            int k = 0;
+            const int m = std::min((int) c.size(), n - at);
+            while (k < m && h(at + k) == c[k]) ++k;
+            if (m > 0) { ok = ok * 0.98 + k; bad = bad * 0.98 + (k < m ? 1 : 0); }
+            at = -1;
+        }
+        void match(const int32_t * t, int n, int at_) { c.assign(t, t + n); at = at_; }
+        double keep() const { return (ok + 20.0) / (ok + bad + 22.0); }   // the chance that the next copied token is right
+    };
+    // ms of a cycle by tokens checked, [0] after the head's drafts, [1] copied; the UD-IQ3_XXS times until measured
+    double ms[2][9] = {{0, 26, 34, 43, 54, 66, 81, 94, 101}, {0, 26, 34, 41, 50, 59, 72, 82, 87}};
+    long n[2][9] = {};
+    void seen(bool copy, int cols, double t) {
+        if (cols < 1 || cols > 8) return;
+        double & m = ms[copy][cols];
+        m += (t - m) * (n[copy][cols]++ < 4 ? 0.5 : 0.1);
+    }
+    // lc copied tokens on offer, the head drafts up to dmax
+    int pick(const Reply & r, int lc, int dmax) const {
+        double e = 1, p = 1;
+        dmax = std::min(dmax, 7);
+        for (int k = 0; k < dmax; ++k) e += p *= 0.95;
+        double best = 1.04 * e / ms[0][dmax + 1], q = r.keep();   // 4 % better, or the head's
+        int c = 0;
+        e = 1; p = 0.98;   // the head's own first draft is the copy's first token here
+        for (int k = 1; k <= std::min(lc, 7); ++k, p *= q) {
+            e += p;
+            if ((k == 3 || k == 4 || k == 7 || k == lc) && e / ms[1][k + 1] > best) { best = e / ms[1][k + 1]; c = k; }
+        }
+        return c;
+    }
+};
+
 } // namespace g9
