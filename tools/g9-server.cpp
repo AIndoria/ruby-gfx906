@@ -225,7 +225,8 @@ public:
         if (draft_vocab > 0) m_->mtp_vocab = draft_vocab;   // the draft lm_head scores only ids 0 .. N - 1 (the verify is exact)
         S_.resize(n_slots);
         const char *verify = getenv("G9_BATCH_VERIFY");
-        batch_verify_ = verify && atoi(verify) == 1 && mtp_d_ >= 1 && mtp_d_ <= VerifyBatch::max_drafts &&
+        const bool warm = !getenv("G9_WARMUP") || atoi(getenv("G9_WARMUP")) != 0;
+        batch_verify_ = warm && verify && atoi(verify) == 1 && mtp_d_ >= 1 && mtp_d_ <= VerifyBatch::max_drafts &&
                         n_slots == 2 && bmax_ >= 2 && m_->enable_verify_batch();
         if (batch_verify_) {
             for (auto &slot : S_) slot.saved_h.alloc((size_t)Qwen35::NMAX * m_->h_width() * sizeof(float));
@@ -290,6 +291,26 @@ public:
         G9_CK(hipStreamSynchronize(st));
         S_[0].ck->clear();
         m.reset();
+        if (batch_verify_) {
+            // Exercise all packed target widths (4..8) before admitting requests.
+            // The synthetic rows use warmup tokens and never enter a slot's history.
+            const auto begin = clk::now();
+            m.use_slot(1);
+            m.reset();
+            for (int total = 2; total <= 2 * VerifyBatch::max_drafts; ++total) {
+                VerifyBatch batch;
+                const int a = total / 2;
+                batch.add(0, w[0], &w[1], a);
+                batch.add(1, w[4], &w[5], total - a);
+                m.forward_verify(batch);
+                int keep[] = {1, total - a + 1};
+                m.commit_verify(keep);
+            }
+            for (int s = 1; s >= 0; --s) { m.use_slot(s); m.reset(); }
+            G9_CK(hipStreamSynchronize(st));
+            fprintf(stderr, "g9-server: batched verify warm-up %.1f ms\n",
+                    std::chrono::duration<double, std::milli>(clk::now() - begin).count());
+        }
         fprintf(stderr, "g9-server: warm-up prefill %.2f s (G9_WARMUP=0 skips)\n", std::chrono::duration<double>(clk::now() - t0).count());
     }
     ~Engine() {
