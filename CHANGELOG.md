@@ -6,7 +6,8 @@ Ruby 2.1: see the [release notes](https://github.com/G0ldd1/ruby-gfx906/releases
 
 **One chat on two cards** (`G9_RSPLIT=0,1`, opt-in, Qwen4-35B-A3B): both cards work on every token, and one chat is now
 faster on two cards than on one. Each matrix is cut by its output rows and the halves are exchanged whole, so the replies
-are the one-card replies, byte for byte. Prompts are read by both cards too. See [docs/multi-gpu.md](docs/multi-gpu.md).
+are the one-card replies, byte for byte. Against one card: an 8K prompt read 22 % faster, edits written 23 %
+faster and chat 11 %. See [docs/multi-gpu.md](docs/multi-gpu.md).
 
 **The whole model on each card** (`--cards 0,1` / `G9_CARDS=0,1`, opt-in): requests run on separate cards behind one
 server, so they do not slow each other down.
@@ -33,8 +34,8 @@ One MI50, UD-Q4_K_XL, table out of RAM: an 8K-token prompt 33.8 -> 5.6 s, 28K to
 as fast as with the table in RAM. `G9_PLE_AHEAD=0`: off.
 
 **Prompts past 2K tokens, faster** (Qwen4, f16 KV, same replies): new attention kernels for reading. One MI50, against the
-old ones, alternated runs: a 31K prompt 9 % faster; a main chat with 3 subagents at 45K context took 14 to 15 % less time
-a turn. `G9_QSA_RD=0`: off. Choosing which blocks to attend to is faster too: a 77K prompt with
+old ones on a development build, alternated runs: a 31K prompt 9 % faster, and the turns of 3 subagents at 45K context 14 to
+15 % shorter than without them. `G9_QSA_RD=0`: off. Choosing which blocks to attend to is faster too: a 77K prompt with
 `--kv-host` about 2 % faster (`G9_QSA_SC=0`: off).
 
 **Long pauses: fixed for memory that fits the pinned pool.** When Linux moved pages of Ruby's host buffers, for example while
@@ -54,18 +55,19 @@ prompt up to the checkpoint in each slot, by [@AIndoria](https://github.com/AInd
 **Slots, building on 2.1.0's:** a reply goes on while another slot reads its prompt, with MTP. Before, every other slot waited
 for the whole prompt and MTP stayed off while requests shared the card.
 - One MI50, Qwen4-35B-A3B UD-Q4_K_XL, a long reply in one slot and an agent doing 12 short read/write turns in the
-  other (`bench/agent_slots.py`), both slots together: 42 -> 84 tok/s with a 90K-token chat and `--kv-host`, 16 -> 93
-  with short chats in VRAM. The long reply alone: 22 -> 72 and 9 -> 80 tok/s; its longest pause 12 s -> 0.3 s and
-  4.7 s -> 0.6 s. The agent's turns get longer (3.0 -> 5.0 s and 2.2 -> 4.9 s): the reply no longer stops for them.
+  other (`bench/agent_slots.py`), the 2.1.0 image against this one: the long reply 21 -> 104 tok/s with short chats in VRAM
+  and 21 -> 85 with a 90K-token chat and `--kv-host`; both slots together 40 -> 122 and 41 -> 101; the reply's longest pause
+  4.3 s -> 0.1 s and 12.2 s -> 0.1 s. The agent's turns get longer (2.5 -> 3.1 s and 3.1 -> 3.8 s): the reply no longer stops
+  for them. With a 30K-token chat and three agents: the main chat 9 -> 68 tok/s, an agent's turn 8.1 -> 10.5 s.
   `G9_DECODE_SHARE` (default 0.5) sets the split.
-- A short question sent while a 100K-token prompt is read: 97 s -> 1.0 s.
+- A short question sent while a 100K-token prompt is read: 96 s -> 0.5 s.
 - Every reply equals the same request run alone, greedy and seeded. In 2.1 a later turn of a chat could differ after a
   turn that had shared the card.
 - **Fixed:** with `--kv-host`, going back to a checkpoint after a long reply could read wrong KV rows and change the
   text.
 - `G9_SLOT_SCHED=0` brings back 2.1's scheduling.
 
-**Qwen4 slots, faster again** (same replies; one MI50, against the scheduling above):
+**Parts of that** (same replies; one MI50, development builds, each with against without it):
 - A prompt is read beside decode, not in turns with it: a second set of buffers on the same weights, on its own stream
   and 40 of the 60 compute units while other slots write. `bench/agent_slots.py`: 98 -> 104 tok/s with short chats, 83 ->
   93 with three agents, 85 -> 95 with a 90K-token chat and `--kv-host`; the long reply's longest pause 0.2 s -> 0.05 s. It
