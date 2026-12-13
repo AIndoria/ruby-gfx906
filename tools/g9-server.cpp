@@ -1923,7 +1923,12 @@ private:
         auto ck_save = [&](const std::vector<int32_t> & p) { S.ck->save(p, m.stream(), img_ident(req, p.size())); };
         int z = 0;   // a checkpoint where the last image span ends (InkEngine's)
         for (auto & im : r.imgs) z = std::max(z, im.at + im.nx);
-        if ((int) L < N - 1) {
+        if (edit_checkpoint) {
+            // For images keep the existing fixed cut at the last image end. An extra text cut
+            // could evict that snapshot on a slot with room for only two checkpoints.
+            S.ck->prefill(T, (int) L, m.stream(), feed, [] {},
+                          [&](size_t n) { return img_ident(req, n); }, z, z == 0);
+        } else if ((int) L < N - 1) {
             int a = (int) L;
             if (a < z && z < N - 1) { feed(a, z); ck_save(std::vector<int32_t>(T.begin(), T.begin() + z)); a = z; }
             feed(a, N - 1);
