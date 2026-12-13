@@ -7,7 +7,8 @@ For a Qwen4 27B: what is general, what has to be looked at again.
   type, layout and number of columns, not by model. The table was measured on the shapes of two 27B files (UD-IQ3_XXS, Q4_K_M):
   measure again for other files with `g9-vbench MODEL --mv`.
 - `tools/g9-vbench.cpp`: time of a pass at 1 to 8 tokens, `--check` (bits against one token at a time), `--mv` (each matrix).
-- Copied-text drafts (`LookupCtl` in `src/core/spec_ctl.h`, `G9_LOOKUP`): picks by measured rate; no model knowledge.
+- Copied-text drafts (`CopyCtl` in `src/core/spec_ctl.h`, `G9_LOOKUP`): how many copied tokens to check, by how often copies broke
+  off in this reply and the measured time of a pass. Any dense model; its first pass times are UD-IQ3_XXS ones, replaced as it runs.
 - Layout of a half matrix taken from the whole one (`TensorSlice::full`, `src/core/model.*`): any split by rows needs it.
 
 **Row split (`G9_RSPLIT`)**
