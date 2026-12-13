@@ -73,7 +73,7 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | `G9_HC_FN` | 3 | Qwen4 draft checks of 2 up to this many columns: the hyper-connection mixer in one launch that reads each weight once (same numbers). `0`: off (norm, down and up launches). Above 3 columns the launches are faster. | A/B only. | default |
 | `G9_QSA_QG` | `64` | Qwen4 QSA prefill: query tokens scored and selected per group. | Tuning prefill memory. | debug |
 | `G9_QSA_RD` | `512` | Qwen4 prompts past 2K, f16 KV: queries a launch of the attention kernels without partials (same bits). `0`: the kernels before them. Measured on one MI50 against `0`, alternated runs: a 31K prompt with host KV 9 % faster, server chats with KV in VRAM about 13 %, server chats with host KV about 8 %. | Comparing the two. | debug |
-| `G9_QSA_SC` | `1` | Qwen4 prompts past 2K: the indexer scores without LDS (same bits). `0`: the kernel decoding uses. With host KV, against `0`: 1 % faster at 43K tokens, about 3 % at 77K and 117K. | Comparing the two. | debug |
+| `G9_QSA_SC` | `1` | Qwen4 prompts past 2K: the indexer scores without LDS (same bits). `0`: the kernel decoding uses. With host KV, against `0`: 1 % faster at 43K tokens, 2 to 3 % at 77K and 117K. | Comparing the two. | debug |
 
 ## Prefill (GEMM path)
 

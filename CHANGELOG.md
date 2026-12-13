@@ -34,7 +34,8 @@ as fast as with the table in RAM. `G9_PLE_AHEAD=0`: off.
 
 **Prompts past 2K tokens, faster** (Qwen4, f16 KV, same replies): new attention kernels for reading. One MI50, against the
 old ones, alternated runs: a 31K prompt 9 % faster; a main chat with 3 subagents at 45K context took 14 to 15 % less time
-a turn. `G9_QSA_RD=0`: off.
+a turn. `G9_QSA_RD=0`: off. Choosing which blocks to attend to is faster too: a 77K prompt with
+`--kv-host` about 2 % faster (`G9_QSA_SC=0`: off).
 
 **Long pauses: fixed for memory that fits the pinned pool.** When Linux moved pages of Ruby's host buffers, for example while
 another program read large files, the GPU driver stopped all work until they were mapped again, at times for seconds. The
