@@ -12,6 +12,8 @@ For a Qwen4 27B: what is general, what has to be looked at again.
 - Layout of a half matrix taken from the whole one (`TensorSlice::full`, `src/core/model.*`): any split by rows needs it.
 
 **Row split (`G9_RSPLIT`)**
+- On Qwen3.8-27B it is unfinished and refused unless `G9_RSPLIT_DENSE=1` is set: short prompts gave the one-card text, long prompts and
+  speed are untested.
 - Shared with Qwen4: the heads and their joins, the output head, the merge of the candidates, the exchange itself (`tsplit.inc`,
   `qwen4_rsplit.inc`).
 - `ffn_dense_rs` in `rsplit27.inc`: any dense SwiGLU feed-forward (gate, up, down) with an even number of rows.
