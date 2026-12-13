@@ -171,6 +171,16 @@ while read -r name dir file env; do
     fi
   fi
 
+  if [ $name = inkling ]; then   # --edit-checkpoint with slots: edits reuse the prompt, the first prompt again gives the same reply
+    layer I "edited prompts with slots: $name"
+    for sl in 2 4; do
+      if srv_start $name-I-edit$sl "$(dirname "$M")" "$(basename "$M")" $env CTX=16384 SLOTS=$sl G9_EDIT_CHECKPOINT=1; then
+        if timeout 900 python3 -I "$T/edited_prefix.py" http://127.0.0.1:$PORT --ink-slots $sl > "$OUT/I-$name-edit$sl.txt" 2>&1; then res I.$name.edit$sl PASS "$(tail -1 "$OUT/I-$name-edit$sl.txt")"
+        else res I.$name.edit$sl FAIL "$(tail -1 "$OUT/I-$name-edit$sl.txt" | cut -c1-200)"; fi
+      else res I.$name.edit$sl.start FAIL "server did not come up with SLOTS=$sl"; fi
+      srv_stop $name-I-edit$sl; gpu_clean "after $name edit$sl" || break 2
+    done
+  fi
   if so=$(scope soak $name); then
     read -r sl sc <<< "$so"; layer I "slots soak: $name"
     if srv_start $name-I-soak "$(dirname "$M")" "$(basename "$M")" $env CTX=$sc SLOTS=$sl; then

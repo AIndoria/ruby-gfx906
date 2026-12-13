@@ -37,6 +37,10 @@ buffers are now pinned (`HSA_USERPTR_FOR_PAGED_MEM=1`: the old way). Steps over 
   cache that does not fit stays movable, and replies can still stop for seconds (the longest in our tests: 16.5 s). The log
   says when this applies; a smaller context or fewer slots avoids it.
 
+**`--edit-checkpoint` on Inkling with several slots:** it had no effect there. An edited or replaced last message now reuses the
+prompt up to the checkpoint in each slot, by [@AIndoria](https://github.com/AIndoria)
+([#30](https://github.com/G0ldd1/ruby-gfx906/pull/30)).
+
 **Fixed:** with 6 to 8 slots on short chats, batched attention wrote past its scratch buffer.
 
 **Slots, building on 2.1.0's:** a reply goes on while another slot reads its prompt, with MTP. Before, every other slot waited
