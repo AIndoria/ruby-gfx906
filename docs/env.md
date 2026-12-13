@@ -56,7 +56,7 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | `G9_ATTN_PF_OLD` | unset | Prefill: the old attention path instead of the f16 GEMM attention. | A/B. | debug |
 | `G9_ATTN_PF_MB` | `512` | MiB budget for the prefill attention scores + probabilities (sets query tiles a pass). | Lower it if a long prefill runs out of memory. | opt-in |
 | `G9_KV_HOST` | unset | Qwen4: `1` keeps the full K/V (and the raw indexer keys) in pinned host RAM. VRAM holds a ring of the newest rows and a cache of `G9_KV_SLOTS` selected blocks a layer; attention reads only the selected blocks. Same output as the in-VRAM path. Same as `--kv-host` / the `kv_host` option. Context up to 1,048,576 on one MI50 (24 GB host RAM at 1M). See [qwen4-long-context.md](qwen4-long-context.md). | Qwen4 contexts that do not fit in VRAM. | opt-in |
-| `G9_KV_HOST_MOVABLE` | 0 | Qwen4 host KV: `1` keeps it out of the pool of pinned memory (half of the RAM, all cards and programs). By default only what does not fit the pool is movable, and the log says how much. Movable memory can pause replies while other programs read large files. | Two engines with large host KV on one machine. | debug |
+| `G9_KV_HOST_MOVABLE` | 0 | Qwen4 host KV: `1` keeps it out of the pool of pinned memory (half of the RAM, all cards and programs). By default only what does not fit the pool is movable, and the log says how much. When Linux moves such pages (low or fragmented memory) the driver stops the GPU, at times for seconds. | Two engines with large host KV on one machine. | debug |
 | `G9_KV_SLOTS` | `8192` | Qwen4 host KV: cached blocks a layer in VRAM (minimum 4096; one block is 4 tokens). | Tuning the host-KV cache. | debug |
 | `G9_DFLASH` | unset | Qwen4-35B-A3B: a DFlash2 drafter GGUF, up to 7 drafts a pass for a reply that writes alone, beside the MTP head (same as `--dflash`; needs `--mtp` on). Replies are the same as without it. One card, `--cards` or the row split; not with the layer split. | Code, edits and tool calls with one chat. | opt-in |
 | `G9_DFLASH_SWITCH` | `1` | With `G9_DFLASH`: use the MTP head or DFlash2, whichever made more tokens a second lately in this reply. `0`: DFlash2 only. | A/B. | debug |
@@ -70,6 +70,7 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | `G9_GDN_COLS` | 2 | Qwen4 draft checks of this many columns or more: the GDN head runs as a prompt chunk's three launches over many blocks, not one block a head (same numbers). `0`: off. | A/B only. | default |
 | `G9_HC_FN` | 3 | Qwen4 draft checks of 2 up to this many columns: the hyper-connection mixer in one launch that reads each weight once (same numbers). `0`: off (norm, down and up launches). Above 3 columns the launches are faster. | A/B only. | default |
 | `G9_QSA_QG` | `64` | Qwen4 QSA prefill: query tokens scored and selected per group. | Tuning prefill memory. | debug |
+| `G9_QSA_RD` | `512` | Qwen4 prompts past 2K, f16 KV: queries a launch of the attention kernels without partials (same bits). `0`: the kernels before them. Measured on one MI50 against `0`, alternated runs: a 31K prompt with host KV 9 % faster, server chats with KV in VRAM about 13 %, server chats with host KV about 8 %. | Comparing the two. | debug |
 
 ## Prefill (GEMM path)
 

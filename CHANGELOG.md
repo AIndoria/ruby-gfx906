@@ -25,6 +25,10 @@ machine with little free memory, its rows were read one page fault at a time. Ru
 One MI50, UD-Q4_K_XL, table out of RAM: an 8K-token prompt 33.8 -> 5.6 s, 28K tokens 55.0 -> 20.6 s, the same replies; about
 as fast as with the table in RAM. `G9_PLE_AHEAD=0`: off.
 
+**Prompts past 2K tokens, faster** (Qwen4, f16 KV, same replies): new attention kernels for reading. One MI50, against the
+old ones, alternated runs: a 31K prompt 9 % faster; a main chat with 3 subagents at 45K context took 14 to 15 % less time
+a turn. `G9_QSA_RD=0`: off.
+
 **Fixed: replies that stopped for up to seconds.** When another program read large files, Linux moved pages of Ruby's host
 buffers and the GPU driver stopped all work until they were mapped again. The buffers are now pinned
 (`HSA_USERPTR_FOR_PAGED_MEM=1`: the old way). Host KV that does not fit the machine's pool of pinned memory (half of

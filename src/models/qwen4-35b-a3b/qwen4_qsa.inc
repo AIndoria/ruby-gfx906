@@ -303,6 +303,8 @@ __global__ void __launch_bounds__(256) k_attn_sel(const float * __restrict__ q, 
     if (t < G) { pm[(r0 + t) * 2] = ml[t][0]; pm[(r0 + t) * 2 + 1] = ml[t][1]; }
 }
 
+#include "qwen4_qsread.inc"
+
 // host KV: the selected blocks below hcb of nq queries (one block of 1024 threads). Each distinct block once (need[id]
 // = step marks it): a hit stamps its slot with step; a miss goes to the miss list. More distinct blocks than slots:
 // st[3] = 1, nothing changed (the caller splits the queries). Then a slot for every miss: candidates from st[0] on,
@@ -385,6 +387,13 @@ int Qwen35::qsa_half(const QwenOptions & o) {
 int Qwen35::qsa_slots() { static const int s = getenv("G9_KV_SLOTS") ? std::max(4096, atoi(getenv("G9_KV_SLOTS"))) : 8192; return s; }
 int Qwen35::qsa_group() { static const int g = getenv("G9_QSA_QG") ? std::max((int) NMAX, atoi(getenv("G9_QSA_QG"))) : 64; return g; }
 
+// G9_QSA_RD: queries a launch of the prompt attention without partials (qwen4_qsread.inc); 0: k_attn_sel + k_attn_combine.
+// 0 with a q8_0 KV; host KV keeps groups of QG (its cache slots are planned a group)
+int Qwen35::qsa_read_group() const {
+    static const int g = getenv("G9_QSA_RD") ? std::max(0, atoi(getenv("G9_QSA_RD"))) : 512;
+    return kvq8_ || g == 0 ? 0 : kvh_ ? qsa_group() : std::max(g, qsa_group());
+}
+
 // rows of an attention layer's K / V buffers: n_ctx, or (host KV) the ring and the cache slots
 size_t Qwen35::qsa_kv_rows(const QwenConfig & c, const QwenOptions & o) {
     if (!(c.qwen4 && c.idx_pool > 0 && (o.kv_host || qsa_kv_host_env()))) return (size_t) o.n_ctx;
@@ -422,8 +431,9 @@ void Qwen35::qsa_init(const QwenOptions & o, size_t NB) {
     qir_.alloc(NB * c.idx_heads * DI * 4);
     qiq_.alloc(NB * c.idx_heads * DI * 4);
     qsc_.alloc((size_t) QG * qsa_ldsc_ * 4);
-    qsel_.alloc((size_t) QG * qsa_ldsel_ * 4);
-    qpart_.alloc((size_t) QSA_NCH * QG * c.n_head * (c.head_dim + 2) * 4);
+    const int AG = qsa_read_group();
+    qsel_.alloc((size_t) std::max(QG, AG) * qsa_ldsel_ * 4);
+    qpart_.alloc(std::max((size_t) QSA_NCH * QG * c.n_head * (c.head_dim + 2) * 4, (size_t) AG * c.n_head * QS_ROW * 4));
     if (!kvh_) return;
     const auto t0 = std::chrono::steady_clock::now();
     const size_t host = kvh_alloc(o.reader ? 1 : o.n_ctx);
@@ -455,7 +465,7 @@ static void * kvh_block(size_t n, bool both) {
 }
 static void kvh_report() {   // once all slots have their rows
     if (kvh_mov_b_) fprintf(stderr, "qwen4: host KV: %.1f GB of it is movable memory: the pool of pinned memory (half of the RAM, all cards and programs) is nearly full. "
-        "Heavy disk reads can then pause replies for a moment; a smaller --ctx or fewer slots fit the pool\n", kvh_mov_b_ / 1e9);
+        "Linux can move those pages, which pauses replies, at times for seconds; a smaller --ctx or fewer slots fit the pool\n", kvh_mov_b_ / 1e9);
 }
 static void kvh_free(void * p) {
     auto it = kvh_mov_.find(p);
@@ -619,6 +629,14 @@ void Qwen35::qsa_attn_q(int il, int qt0, int a, int n) {
     const int * sel = qsel_.as<int>() + (size_t) a * qsa_ldsel_;
     const int * map = kvh_ ? kmap_[il].as<int>() : nullptr;
     const int hcb = kvh_ ? hc_ / c.idx_pool : 0, Wb = kvh_ ? qsa_W_ / c.idx_pool : 1;
+    if (qsa_read_group() >= n && n > NMAX) {
+        float * e = qpart_.as<float>(), * ml = e + (size_t) rows * QS_KEYS, * wd = ml + (size_t) rows * QS_LDC * 2;
+        const uint8_t * K = (const uint8_t *) kv_k_[il].p, * V = (const uint8_t *) kv_v_[il].p;
+        k_qs_e<11><<<dim3(3, c.n_head_kv, n), 704, 0, st_>>>(q_.as<float>() + qo, K, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, e, ml, c.n_head_kv, nh, c.attn_scale);
+        k_qs_w<<<rows, 64, 0, st_>>>(ml, wd);
+        k_qs_v<4><<<dim3(1, c.n_head_kv, n), 256, 0, st_>>>(V, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, e, wd, gate_.as<float>() + qo, ao_.as<float>() + qo, c.n_head_kv, nh);
+        return;
+    }
     const dim3 gr(c.n_head_kv, QSA_NCH, n);
     const uint8_t * Kp = (const uint8_t *) kv_k_[il].p, * Vp = (const uint8_t *) kv_v_[il].p;
     if (kvq8_) k_attn_sel<8, true><<<gr, 256, 0, st_>>>(q_.as<float>() + qo, Kp, Vp, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, qpart_.as<float>(),
@@ -664,14 +682,17 @@ bool Qwen35::q4_attn(int il, const int pos4[4], int nt, int pbase) {
     const int nq = nt - s0, NHI = c.idx_heads, DI = c.idx_dim;
     mv(L(il, "indexer.q_proj.weight"), xn_.as<float>() + (size_t) s0 * E, E, qir_.as<float>(), nq);   // BF16: mv_f32
     k_idx_q<<<dim3(NHI, nq), DI, 0, st_>>>(qir_.as<float>(), Vv(L(il, "indexer.q_norm.weight")), qiq_.as<float>(), NHI, c.eps, rp, pos4[0] + s0, img_pos_ ? img_pos_ + 4 * s0 : nullptr);
-    const int QG = qsa_group();
+    const int QG = qsa_group(), AG = std::max(QG, qsa_read_group());
     const float scale = 1.0f / sqrtf((float) DI);
-    for (int g0 = 0; g0 < nq; g0 += QG) {
-        const int ng = std::min(QG, nq - g0), t0 = pbase + s0 + g0, nbm = (t0 + ng) / P;
+    for (int a0 = 0; a0 < nq; a0 += AG) {
+    const int na = std::min(AG, nq - a0);
+    for (int g0 = a0; g0 < a0 + na; g0 += QG) {
+        const int ng = std::min(QG, a0 + na - g0), t0 = pbase + s0 + g0, nbm = (t0 + ng) / P;
         k_qsa_score<4><<<dim3((nbm + 255) / 256, (ng + QSA_QT - 1) / QSA_QT), 256, 0, st_>>>(qiq_.as<float>() + (size_t) g0 * NHI * DI,
             ip_[il].as<__half>(), qsc_.as<float>(), qsa_ldsc_, ng, t0, P, scale);
-        k_qsa_topk<<<ng, 1024, 0, st_>>>(qsc_.as<float>(), qsa_ldsc_, t0, P, qsa_kb_, qsel_.as<int>(), qsa_ldsel_);
-        qsa_attn_q(il, s0 + g0, 0, ng);
+        k_qsa_topk<<<ng, 1024, 0, st_>>>(qsc_.as<float>(), qsa_ldsc_, t0, P, qsa_kb_, qsel_.as<int>() + (size_t) (g0 - a0) * qsa_ldsel_, qsa_ldsel_);
+    }
+    qsa_attn_q(il, s0 + a0, 0, na);
     }
     out_attn(il, nt);
     return true;

@@ -433,6 +433,7 @@ private:
     static int qsa_half(const QwenOptions & o);
     static int qsa_slots();
     static int qsa_group();
+    int qsa_read_group() const;
 public:
     static size_t qsa_kv_rows(const QwenConfig & c, const QwenOptions & o);   // rows of an attention layer's K / V buffers
     bool kv_host() const { return kvh_; }

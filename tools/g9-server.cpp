@@ -1154,6 +1154,16 @@ private:
             if (best < 0) break;
             Slot & S = S_[best];
             S.need = T.size() - bl;
+            if (S.need >= 4096) {   // a long read: where the prompt stops being one of the chats the slots hold
+                size_t at = 0; int w = -1;
+                for (int s = 0; s < (int) S_.size(); ++s) {
+                    const auto & c = S_[s].cur; size_t L = 0;
+                    while (L < c.size() && L < T.size() && c[L] == T[L]) ++L;
+                    if (c.size() >= 4096 && L < c.size() && (w < 0 || L > at)) { w = s; at = L; }
+                }
+                if (w >= 0) fprintf(stderr, "g9-server: slot %d reads %zu of %zu tokens: the prompt differs from slot %d's chat (%zu tokens) from token %zu on\n",
+                                    best, S.need, T.size(), w, S_[w].cur.size(), at);
+            }
             S.ready = S.reading = S.done = false; S.skips = 0;
             S.job = q_.front(); q_.pop_front();
         }
