@@ -27,7 +27,8 @@ as fast as with the table in RAM. `G9_PLE_AHEAD=0`: off.
 
 **Fixed: replies that stopped for up to seconds.** When another program read large files, Linux moved pages of Ruby's host
 buffers and the GPU driver stopped all work until they were mapped again. The buffers are now pinned
-(`HSA_USERPTR_FOR_PAGED_MEM=1`: the old way). Steps over 0.25 s are logged with what they waited for (`G9_SLOW_MS`).
+(`HSA_USERPTR_FOR_PAGED_MEM=1`: the old way). Host KV that does not fit the machine's pool of pinned memory (half of
+the RAM) stays movable, and the log says so. Steps over 0.25 s are logged with what they waited for (`G9_SLOW_MS`).
 
 **Fixed:** with 6 to 8 slots on short chats, batched attention wrote past its scratch buffer.
 

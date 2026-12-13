@@ -1,5 +1,6 @@
 // GPU helpers shared by host code: error checks, device buffers, streams.
 #pragma once
+#include <algorithm>
 #include <hip/hip_runtime.h>
 #include <cstdio>
 #include <cstdlib>
@@ -18,7 +19,22 @@ inline const bool g9_blit_copy_default = (setenv("GPU_FORCE_BLIT_COPY_SIZE", "64
 // The runtime's host memory (queues, signals, hipHostMalloc) as driver memory, not as pages of this process: when Linux moves
 // or swaps such a page (another program reads large files), the driver stops all GPU queues of the process until it is
 // mapped again, 10 ms to seconds each (/sys/class/kfd/kfd/proc/*/stats_*/evicted_ms). Read when the runtime starts.
-inline const bool g9_userptr_default = (setenv("HSA_USERPTR_FOR_PAGED_MEM", "0", 0), true);
+// That memory comes from one pool for all cards and programs (Linux: half of the RAM). Bytes left in it, or -1 if unknown:
+inline long long g9_pinned_room() {
+    long long tot = -1, used = 0;
+    for (int i = 0; i < 64; ++i)
+        for (int k = 0; k < 2; ++k) {
+            const std::string p = "/sys/class/drm/card" + std::to_string(i) + "/device/mem_info_gtt_" + (k ? "used" : "total");
+            if (FILE * f = fopen(p.c_str(), "r")) { long long v = 0; if (fscanf(f, "%lld", &v) == 1) { if (k) used += v; else tot = std::max(tot, v); } fclose(f); }
+        }
+    return tot < 0 ? -1 : std::max(0ll, tot - used);
+}
+constexpr long long G9_PINNED_SPARE = 1536ll << 20;   // left in the pool for the runtime and the small buffers
+inline const bool g9_userptr_default = [] {   // a pool that is full already (another program's): the old way, so that we start at all
+    const long long r = g9_pinned_room();
+    if (r < 0 || r >= G9_PINNED_SPARE) setenv("HSA_USERPTR_FOR_PAGED_MEM", "0", 0);
+    return true;
+}();
 
 namespace g9 {
 

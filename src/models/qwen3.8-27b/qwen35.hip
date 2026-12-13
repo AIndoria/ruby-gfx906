@@ -24,9 +24,11 @@
 #include <thread>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace g9 {
+static void kvh_report();   // qwen4_qsa.inc
 
 struct block_q8_1 { __half2 ds; int8_t qs[32]; };   // ggml q8_1 (36 bytes)
 static_assert(sizeof(block_q8_1) == 36, "q8_1");
@@ -2494,7 +2496,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     pm_ = getenv("G9_PCHUNK") ? atoi(getenv("G9_PCHUNK")) : o.prefill_chunk;
     if (getenv("G9_PF_MIN")) pf_min_ = atoi(getenv("G9_PF_MIN"));
     if (pm_ > 0 && pm_ <= (int) NMAX) pm_ = 0;
-    if (pm_ > 0 && !getenv("G9_PCHUNK")) {   // shrink the chunk until its buffers fit next to the KV cache (+ 1.5 GB spare)
+    if (pm_ > 0 && !o.reader && !getenv("G9_PCHUNK")) {   // (a reader keeps the main instance's chunk: the server checked the room) shrink the chunk until its buffers fit next to the KV cache (+ 1.5 GB spare)
         const size_t hdz = c.head_dim, row = 4 * (6 * E + c.conv_dim() + 2 * c.ssm_inner + 5 * c.n_head * hdz + 2 * c.n_head_kv * hdz + 3 * F +
                            2 * c.key_dim() + 2 * c.ssm_v_heads * c.ssm_state) + 2 * q8_bytes(std::max<int64_t>(F, 2 * E)) + 2 * (F + 2 * F);
         // MoE: K expert rows a token, up to 7 padding rows an expert; the widest GEMM is then an input projection
@@ -2622,6 +2624,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
             go_far(); build_commit_table(S.ssm, S.conv, S.alt_cl, 0, split_); go_home();
         } else build_commit_table(S.ssm, S.conv, S.cl);
     }
+    if (kvh_ && !o.reader) kvh_report();
     if (!o.dflash_path.empty()) dfl_init(o.share ? o.share->dfl_.get() : nullptr);
     if (comm_) ts_hin_.alloc((size_t) std::max<int>(NMAX, pm_) * h_width() * 4);
     if (ts_) {

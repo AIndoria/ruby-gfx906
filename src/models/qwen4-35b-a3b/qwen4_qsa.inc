@@ -433,8 +433,34 @@ void Qwen35::qsa_init(const QwenOptions & o, size_t NB) {
     G9_CK(hipHostMalloc((void **) &kflag_, 16 * 4, hipHostMallocDefault));
     if (!split_) kvh_reset();   // layer split: reset() does it once both cards' streams and scratch exist
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    if (!o.reader) fprintf(stderr, "qwen4: host KV: %.1f GB pinned host RAM (%d ctx), VRAM ring %d rows + %d cached blocks a layer (%.2f s)\n",
+    if (!o.reader) fprintf(stderr, "qwen4: host KV: %.1f GB host RAM a slot (%d ctx), VRAM ring %d rows + %d cached blocks a layer (%.2f s)\n",
             host / 1e9, o.n_ctx, qsa_W_, qsa_S_, s);
+}
+
+// Host KV blocks: pinned driver memory while the pool for it has room, else pages of this process the GPU may read (2.1.0's
+// way: Linux can move them, which stops the GPU for a moment).
+static std::unordered_map<void *, size_t> kvh_mov_;   // the movable blocks
+static size_t kvh_mov_b_ = 0;
+static void * kvh_block(size_t n, bool both) {
+    void * p = nullptr;
+    const long long room = g9_pinned_room();
+    static const bool force = getenv("G9_KV_HOST_MOVABLE") && atoi(getenv("G9_KV_HOST_MOVABLE"));
+    if (!force && (room < 0 || room >= (long long) n + G9_PINNED_SPARE) &&
+        hipHostMalloc(&p, n, both ? hipHostMallocPortable | hipHostMallocMapped : hipHostMallocDefault) == hipSuccess) return p;
+    p = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return nullptr;
+    if (hipHostRegister(p, n, hipHostRegisterMapped | (both ? hipHostRegisterPortable : 0)) != hipSuccess) { munmap(p, n); return nullptr; }
+    kvh_mov_[p] = n; kvh_mov_b_ += n;
+    return p;
+}
+static void kvh_report() {   // once all slots have their rows
+    if (kvh_mov_b_) fprintf(stderr, "qwen4: host KV: %.1f GB of it is movable memory: the pool of pinned memory (half of the RAM, all cards and programs) is nearly full. "
+        "Heavy disk reads can then pause replies for a moment; a smaller --ctx or fewer slots fit the pool\n", kvh_mov_b_ / 1e9);
+}
+static void kvh_free(void * p) {
+    auto it = kvh_mov_.find(p);
+    if (it == kvh_mov_.end()) { (void) hipHostFree(p); return; }
+    (void) hipHostUnregister(p); munmap(p, it->second); kvh_mov_b_ -= it->second; kvh_mov_.erase(it);
 }
 
 size_t Qwen35::kvh_alloc(int n_ctx) {
@@ -448,10 +474,8 @@ size_t Qwen35::kvh_alloc(int n_ctx) {
     for (int il = 0; il < nl; ++il) {
         if (!kv_k_[il].n) continue;
         auto hal = [&](size_t n) {
-            void * p = nullptr;
-            if (hipHostMalloc(&p, n, split_ ? hipHostMallocPortable | hipHostMallocMapped : hipHostMallocDefault) != hipSuccess)   // split: both cards read it
-                throw std::runtime_error("qwen4: host KV: no pinned memory left after " + std::to_string(host >> 20) + " MB (Linux lets a GPU pin about half of the RAM): "
-                                         "a smaller --ctx, or HSA_USERPTR_FOR_PAGED_MEM=1 for movable memory");
+            void * p = kvh_block(n, split_);   // split: both cards read it
+            if (!p) throw std::runtime_error("qwen4: host KV: no host memory left for the GPU after " + std::to_string(host >> 20) + " MB: a smaller --ctx");
             host += n;
             return (uint8_t *) p;
         };
@@ -475,14 +499,14 @@ void Qwen35::kvh_swap(SlotState & S) {
 
 void Qwen35::qsa_free() {
     for (auto & S : park_) {   // the parked slots' host rows
-        for (auto * p : S.hk) if (p) (void) hipHostFree(p);
-        for (auto * p : S.hv) if (p) (void) hipHostFree(p);
-        for (auto * p : S.hik) if (p) (void) hipHostFree(p);
+        for (auto * p : S.hk) if (p) kvh_free(p);
+        for (auto * p : S.hv) if (p) kvh_free(p);
+        for (auto * p : S.hik) if (p) kvh_free(p);
         S.hk.clear(); S.hv.clear(); S.hik.clear();
     }
-    for (auto * p : hk_) if (p) (void) hipHostFree(p);
-    for (auto * p : hv_) if (p) (void) hipHostFree(p);
-    for (auto * p : hik_) if (p) (void) hipHostFree(p);
+    for (auto * p : hk_) if (p) kvh_free(p);
+    for (auto * p : hv_) if (p) kvh_free(p);
+    for (auto * p : hik_) if (p) kvh_free(p);
     if (kflag_) (void) hipHostFree(kflag_);
     hk_.clear(); hv_.clear(); hik_.clear(); kflag_ = nullptr;
 }

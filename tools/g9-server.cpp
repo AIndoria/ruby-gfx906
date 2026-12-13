@@ -1227,8 +1227,12 @@ private:
             return;
         }
         o.share = m_.get(); o.reader = true; o.n_slots = 1; o.prefill_chunk = m_->pchunk();
-        rd_ = std::make_unique<Qwen35>(f_, mc_.qwen, o);
-        if (rd_->pchunk() != m_->pchunk()) { rd_.reset(); return; }   // other chunks would be other arithmetic
+        try { rd_ = std::make_unique<Qwen35>(f_, mc_.qwen, o); }
+        catch (const std::exception & e) { fprintf(stderr, "g9-server: prompts are read in turns with decode (no reader beside it: %s)\n", e.what()); rd_.reset(); return; }
+        if (rd_->pchunk() != m_->pchunk()) {   // other chunks would be other arithmetic
+            fprintf(stderr, "g9-server: prompts are read in turns with decode (the reader's chunk would be %d tokens, not %d)\n", rd_->pchunk(), m_->pchunk());
+            rd_.reset(); return;
+        }
         rd_->set_cus(rd_cus_);
         rd_->card_shared = true;   // never a kernel that needs more blocks resident than its CUs hold
         rd_->yield_fn = [](bool) {};
