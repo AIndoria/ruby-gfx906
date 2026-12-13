@@ -29,14 +29,17 @@ as fast as with the table in RAM. `G9_PLE_AHEAD=0`: off.
 old ones, alternated runs: a 31K prompt 9 % faster; a main chat with 3 subagents at 45K context took 14 to 15 % less time
 a turn. `G9_QSA_RD=0`: off.
 
-**Fixed: replies that stopped for up to seconds.** When another program read large files, Linux moved pages of Ruby's host
-buffers and the GPU driver stopped all work until they were mapped again. The buffers are now pinned
-(`HSA_USERPTR_FOR_PAGED_MEM=1`: the old way). Host KV that does not fit the machine's pool of pinned memory (half of
-the RAM) stays movable, and the log says so. Steps over 0.25 s are logged with what they waited for (`G9_SLOW_MS`).
+**Long pauses: fixed for memory that fits the pinned pool.** When Linux moved pages of Ruby's host buffers, for example while
+another program read large files, the GPU driver stopped all work until they were mapped again, at times for seconds. The
+buffers are now pinned (`HSA_USERPTR_FOR_PAGED_MEM=1`: the old way). Steps over 0.25 s are logged with what they waited for
+(`G9_SLOW_MS`).
+- **Known limit:** all cards and programs share one pool of pinned memory, about half of the RAM. The part of a `--kv-host`
+  cache that does not fit stays movable, and replies can still stop for seconds (the longest in our tests: 16.5 s). The log
+  says when this applies; a smaller context or fewer slots avoids it.
 
 **Fixed:** with 6 to 8 slots on short chats, batched attention wrote past its scratch buffer.
 
-**Agents on one card:** a reply goes on while another slot reads its prompt, with MTP. Before, every other slot waited
+**Slots, building on 2.1.0's:** a reply goes on while another slot reads its prompt, with MTP. Before, every other slot waited
 for the whole prompt and MTP stayed off while requests shared the card.
 - One MI50, Qwen4-35B-A3B UD-Q4_K_XL, a long reply in one slot and an agent doing 12 short read/write turns in the
   other (`bench/agent_slots.py`), both slots together: 42 -> 84 tok/s with a 90K-token chat and `--kv-host`, 16 -> 93
@@ -54,12 +57,13 @@ for the whole prompt and MTP stayed off while requests shared the card.
 - A prompt is read beside decode, not in turns with it: a second set of buffers on the same weights, on its own stream
   and 40 of the 60 compute units while other slots write. `bench/agent_slots.py`: 98 -> 104 tok/s with short chats, 83 ->
   93 with three agents, 85 -> 95 with a 90K-token chat and `--kv-host`; the long reply's longest pause 0.2 s -> 0.05 s. It
-  takes about 1 GB more VRAM; without room for it prompts are read in turns as before. `G9_OVERLAP=0`: off.
+  takes about 1.3 GB more VRAM; without room for it prompts are read in turns as before. `G9_OVERLAP=0`: off.
 - Two replies at once share one MTP pass (a draft each, checked together): 197 -> 238 tok/s in total on short chats, 179
   -> 196 at 8K tokens. Four and eight slots are unchanged (293 and 349). `G9_MTP_BATCH=0`: off.
 
-Slots for agents are not finished: more work on one-card slots is under way (drafting with 3 or more chats, shorter waits when
-several chats read prompts).
+This is a step, not the end: chats that share a card still slow each other down. The goal is a main chat and its subagents each
+running as fast as alone, and that work goes on after this release (drafting with 3 or more chats, shorter waits when several
+chats read prompts).
 
 ## 2.1
 

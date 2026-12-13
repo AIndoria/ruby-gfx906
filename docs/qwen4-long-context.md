@@ -80,4 +80,8 @@ with the KV cache in VRAM and in host RAM (the same reply), and with host KV at 
 12 and 25 minutes). In a chat, a follow-up turn reuses everything before it: at 482K tokens it began answering in
 1 s, against 12 minutes for the same conversation sent to a fresh server.
 
+**Pinned memory:** the host KV is pinned, and all cards and programs share one pool of pinned memory, about half of the RAM.
+What does not fit stays movable (the log says how much). When Linux moves such pages the driver stops the GPU and replies can
+pause for seconds. A smaller context or fewer slots keeps it all in the pool.
+
 Variables: `G9_KV_HOST`, `G9_KV_SLOTS`, `G9_QSA`, `G9_QSA_QG` (see [env.md](env.md)).
