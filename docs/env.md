@@ -65,7 +65,9 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | `G9_QSA` | `1` | Qwen4: `0` turns off the QSA block selection past 2051 tokens (the old behaviour: long prompts stop with an error). | A/B. | debug |
 | `G9_VERIFY_B` | 1 | Qwen4: a draft check reads the mixer and router weights once for all its columns, as several slots' steps do (same numbers). `0`: once a column. | A/B only. | default |
 | `G9_ATTN_COLS` | 1 | Qwen4, 2 to 8 columns: a draft check's attention (short contexts, f16 KV in VRAM) runs all columns in one launch (same numbers). `0`: two launches a column. | A/B only. | default |
-| `G9_GDN_COLS` | 2 | Qwen4 draft checks of this many columns or more: the GDN head runs as a prompt chunk's three launches over many blocks, not one block a head (same numbers). `0`: off. | A/B only. | default |
+| `G9_GDN_COLS` | 2 | Qwen4 and Qwen3.8-27B draft checks of this many columns or more: the GDN head runs as a prompt chunk's three launches over many blocks, not one block a head (same numbers). `0`: off. | A/B only. | default |
+| `G9_MV_WIDE` | 1 | 5 to 8 columns of a matrix in one launch where that measured faster, and the 2-bit types at 8 columns as 4 + 4 (same numbers). `0`: split as before. | A/B only. | default |
+| `G9_MV_Q4KN` | 1 | Q4_K in the v4 layout: two columns a launch with one decode of the weights (same numbers). `0`: off. | A/B only. | default |
 | `G9_HC_FN` | 3 | Qwen4 draft checks of 2 up to this many columns: the hyper-connection mixer in one launch that reads each weight once (same numbers). `0`: off (norm, down and up launches). Above 3 columns the launches are faster. | A/B only. | default |
 | `G9_QSA_QG` | `64` | Qwen4 QSA prefill: query tokens scored and selected per group. | Tuning prefill memory. | debug |
 

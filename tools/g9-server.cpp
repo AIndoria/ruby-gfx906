@@ -678,7 +678,7 @@ private:
         static const bool lk_on = !getenv("G9_LOOKUP") || atoi(getenv("G9_LOOKUP")) != 0;
         int lc = 0, lb = -1;   // a long match (LookupCtl): its tokens, its length's bucket
         const auto lt0 = clk::now();
-        if (lk_on && ng == 0 && ctl.ngk == 0 && m.cfg().qwen4) {
+        if (lk_on && ng == 0 && ctl.ngk == 0 && (m.cfg().qwen4 || !m.cfg().moe)) {
             const int len = LookupCtl::find([&](int i) { return i < nh - 1 ? S.cur[i] : S.y; }, nh, nd.data(), NM - 1, lc);
             if (len > 0 && lc > 0 && m.n_past() + lc + 1 < n_ctx_) lb = LookupCtl::bucket(len);
         }

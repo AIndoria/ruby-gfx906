@@ -2319,7 +2319,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     const char * tse = getenv("G9_TSPLIT"), * rse = getenv("G9_RSPLIT");
     if (rse && *rse) {
         if (tse && *tse) throw std::runtime_error("G9_RSPLIT and G9_TSPLIT exclude each other");
-        if (!c0.qwen4) throw std::runtime_error("row split (G9_RSPLIT): Qwen4 only");
+        if (!c0.qwen4 && c0.moe) throw std::runtime_error("row split (G9_RSPLIT): Qwen4 and Qwen3.8-27B only");
         rs_ = true; tse = rse;
     }
     if (peer_of) {
@@ -2340,7 +2340,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
                                      "including two 16 GB cards, use the layer split: G9_SPLIT=1,0 (docs/multi-gpu.md)");
         ts_ = std::make_unique<TsGroup>(a, b);
         comm_ = &ts_->comm; ts_rank_ = 0; ts_dev_ = a;
-        if (rs_) fprintf(stderr, "g9: row split: half of the heads and of every expert's rows on card %d, half on card %d, the rest on both\n", a, b);
+        if (rs_) fprintf(stderr, "g9: row split: half of the heads and of every %s rows on card %d, half on card %d, the rest on both\n", c0.moe ? "expert's" : "feed-forward matrix's", a, b);
         else fprintf(stderr, "g9: tensor split: half of every layer on card %d and half on card %d\n", a, b);
     }
     if (comm_) c_ = rs_ ? rs_config(c0) : ts_config(c0);
@@ -2940,13 +2940,13 @@ void Qwen35::out_gdn_f(int il, int nt) {
 }
 
 // a prompt chunk: each card quantises its half of the inputs, and the int8 halves are exchanged (0.28 of the floats)
-bool Qwen35::rs_out_i8(const std::string & name, const float * x, int kd, int nt) {
+bool Qwen35::rs_out_i8(const std::string & name, const float * x, int kd, int nt, float * out) {
     static const bool on = !getenv("G9_RS_I8") || atoi(getenv("G9_RS_I8")) != 0;
     const DevMat & W = M(name);
     if (!on || nt <= mv_cols_ || !gemm_ || kd % 64 || !Gemm::int8_path(W)) return false;
     gemm_->xj_kd = kd;
     gemm_->xjoin = [this](const void * s, void * d, int w, int n) { part(POTHER); comm_->join(ts_rank_, s, w, d, 2 * w, w, n, st_); part(PJOIN); };
-    gemm_->run(W, x, W.L.K / 2, t_.as<float>(), W.L.N, nt);
+    gemm_->run(W, x, W.L.K / 2, out ? out : t_.as<float>(), W.L.N, nt);
     gemm_->xjoin = nullptr;
     return true;
 }
@@ -3101,6 +3101,7 @@ void Qwen35::layer_ffn(int il, int nt) {
 }
 
 void Qwen35::ffn_dense(int il, int nt, const char * gate, const char * up, const char * down, float * out) {
+    if (rs_ && !c_.moe) { ffn_dense_rs(il, nt, gate, up, down, out); return; }
     const int E = c_.n_embd;
     const std::string gn = L(il, gate), un = L(il, up), dn = L(il, down);
     const DevMat & Wg = M(gn), & Wu = M(un);
@@ -3360,7 +3361,7 @@ void Qwen35::layer_gdn_n(int il, int nt, const int * slots, int C) {
             Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), ssm_[il].as<float>(), zp,
             Vv(L(il, "ssm_norm.weight")), gn_.as<float>(), (block_q8_1 *) q8b_.p, g, g + NM * Hk * SV, g + NM * (Hk * SV + H * SV),
             Hk, H, c.eps, 1.0f / sqrtf((float) SV), qst, zst);
-    } else if (static const int gc = getenv("G9_GDN_COLS") ? atoi(getenv("G9_GDN_COLS")) : 2; !slots && c.qwen4 && gc > 0 && nt >= gc && pm_ > 0) {
+    } else if (static const int gc = getenv("G9_GDN_COLS") ? atoi(getenv("G9_GDN_COLS")) : 2; !slots && (c.qwen4 || !c.moe) && gc > 0 && nt >= gc && pm_ > 0) {
         // k_gdn_head_n's steps spread over more blocks, as a prompt chunk's: 1-3 a block a (head, token), the recurrence 8 blocks a
         // head, the norm a block a (head, token). Same sums; the state and the conv window stay for k_gdn_commit
         float * ks = g, * vs = g + NM * Hk * SV, * gs = g + NM * (Hk * SV + H * SV), * qs = gpf_.as<float>(), * so = qs + (size_t) nt * c.key_dim();
@@ -3523,7 +3524,8 @@ const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float
             for (int r = 0; r < P; r += NMAX) {
                 const int k = std::min(NMAX, P - r);
                 mv(lm, hbuf_.as<float>() + (size_t) r * E, E, logits_.as<float>(), k);
-                if (!ts_rank_) G9_CK(hipMemcpyAsync(all_logits + (size_t) (s + r) * V, logits_.p, (size_t) k * V * 4, hipMemcpyDeviceToHost, st_));
+                if (rs_) for (int i = 0; i < k; ++i) rs_row(false, (int64_t) i * V, all_logits + (size_t) (s + r + i) * V);
+                else if (!ts_rank_) G9_CK(hipMemcpyAsync(all_logits + (size_t) (s + r) * V, logits_.p, (size_t) k * V * 4, hipMemcpyDeviceToHost, st_));
                 G9_CK(hipStreamSynchronize(st_));
             }
         if (mtp_on_ && mtp_pairs) {   // pairs (h_{j-1}, x_j) at MTP positions n_past .. n_past + P - 1
@@ -3876,7 +3878,8 @@ const float * Qwen35::mtp(const float * h, const int32_t * toks, int n, int pos0
     norm_q8(t_.as<float>(), Vv(nx + "shared_head_norm.weight"), n);
     const float * hl = xn_.as<float>() + (size_t) (n - 1) * E;
     G9_CK(hipMemcpyAsync(mtph_.p, hl, (size_t) E * 4, hipMemcpyDeviceToDevice, st_));
-    if (!want_logits || ts_rank_) return nullptr;
+    if (!want_logits || (ts_rank_ && !rs_)) return nullptr;
+    if (rs_) return rs_draft_head(hl);
     if (prof_lm) G9_CK(hipEventRecord(prof_lm, st_));
     const bool tied = f_.find("output.weight") == nullptr;
     return draft_head(M(tied ? "token_embd.weight" : "output.weight"), hl);
@@ -4087,5 +4090,6 @@ void Qwen35::logits_to_host(float * out) const {
 #include "qwen4_vision.inc"
 #include "qwen4_ple_checkpoint.inc"
 #include "qwen4_dflash.inc"
+#include "rsplit27.inc"
 
 } // namespace g9

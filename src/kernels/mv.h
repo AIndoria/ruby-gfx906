@@ -89,6 +89,7 @@ int tune_load(const std::string & path);   // entries read ("key type value" lin
 std::string tune_dump();
 void tune_record(bool on);   // on: clear, then count the lookups by (key, type, N, K)
 std::string tune_seen();     // "key type/NxK count" lines
+void mv_set_wide(bool on);   // 5 to 8 columns in one launch (mv_wide.inc; G9_MV_WIDE), for A/B
 void mv_force_generic(bool on);   // A/B: the vecdotq baseline for every type (also G9_GENERIC=1)
 
 } // namespace g9

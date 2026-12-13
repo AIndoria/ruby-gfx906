@@ -546,10 +546,14 @@ static bool mv_wide(const DevMat & W, int64_t m, const block_q8_1 * y, int64_t y
     return true;
 }
 
+#include "mv_wide.inc"
+
 void mv_q8(const DevMat & W, int64_t m, const void * y, int64_t ys, float * out, int64_t os, int nt, hipStream_t s, int ks, int64_t ps) {
     const block_q8_1 * yb = (const block_q8_1 *) y;
     if (nt == 5 && mv_wide<5>(W, m, yb, ys, out, os, s, ks, ps)) return;
     if (nt == 6 && mv_wide<6>(W, m, yb, ys, out, os, s, ks, ps)) return;
+    if (nt >= 2 && nt <= 8 && mv_q4kn(W, m, yb, ys, out, os, nt, s, ks, ps)) return;
+    if (nt >= 5 && nt <= 8 && mv_wide_n(W, m, yb, ys, out, os, nt, s, ks, ps)) return;
     if (W.L.row) {   // ks is always 1 here (mv_splits)
         const int cmax = (W.L.K / 32 + 255) / 256 <= 2 ? 4 : 2;   // row_launch1: chunks a thread x columns <= 8
         while (nt > 0) {
@@ -566,6 +570,7 @@ void mv_q8(const DevMat & W, int64_t m, const void * y, int64_t ys, float * out,
     const int mask = q8_nt_mask(W.L.type);
     while (nt > 0) {
         int c = v4one ? 1 : nt >= 8 ? 8 : nt >= 4 ? 4 : nt == 3 ? 3 : nt >= 2 ? 2 : 1;
+        c = mv_v4_max(W.L.type, c);
         while (c > 1 && !(mask >> c & 1)) c = c == 8 ? 4 : c - 1;
         if (c == 8) dispatch_q8<8>(W, m, yb, ys, out, os, ks, ps, s);
         else if (c == 4) dispatch_q8<4>(W, m, yb, ys, out, os, ks, ps, s);
