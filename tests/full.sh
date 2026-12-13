@@ -253,6 +253,7 @@ else
   else res I.agents.start FAIL "server did not come up with SLOTS=4"; fi
   srv_stop qwen4-I-agents; gpu_clean "after I agents" || finish
   # the same beside one agent with host KV in the pinned pool (a long-context desk setup): 2 slots, about 10 minutes
+  if skips qwen4 desk; then :; else
   if srv_start qwen4-I-desk "$(dirname "$M")" "$(basename "$M")" $env CTX=262144 SLOTS=2 G9_KV_HOST=1; then
     rm -f "$OUT/I-desk.json"
     timeout 2400 python3 -I bench/agent_slots.py http://127.0.0.1:$PORT --doc third_party/llama.cpp/src --main 20000 --sub 8000 --subs 1 --turns 40 --main-max 30000 --json "$OUT/I-desk.json" > "$OUT/I-desk.txt" 2>&1
@@ -263,6 +264,7 @@ else
     else res I.desk FAIL "a pause over 1.5 s: $l"; fi
   else res I.desk.start FAIL "server did not come up with host KV and SLOTS=2"; fi
   srv_stop qwen4-I-desk; gpu_clean "after I desk" || finish
+  fi
   # prompt checkpoints spilling to host RAM in a container with a memory limit: a failed host allocation drops
   # checkpoints and the server keeps going (PR 16)
   if SRV_DOCKER="--memory=8g" srv_start qwen4-I-ckpt "$(dirname "$M")" "$(basename "$M")" $env; then
