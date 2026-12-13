@@ -203,6 +203,17 @@ else
     else res I.agents FAIL "a pause over 1.5 s: $l"; fi
   else res I.agents.start FAIL "server did not come up with SLOTS=4"; fi
   srv_stop qwen4-I-agents; gpu_clean "after I agents" || finish
+  # the same beside one agent with host KV in the pinned pool (a long-context desk setup): 2 slots, about 10 minutes
+  if srv_start qwen4-I-desk "$(dirname "$M")" "$(basename "$M")" $env CTX=262144 SLOTS=2 G9_KV_HOST=1; then
+    rm -f "$OUT/I-desk.json"
+    timeout 2400 python3 -I bench/agent_slots.py http://127.0.0.1:$PORT --doc third_party/llama.cpp/src --main 20000 --sub 8000 --subs 1 --turns 40 --main-max 30000 --json "$OUT/I-desk.json" > "$OUT/I-desk.txt" 2>&1
+    l=$(grep -E '^shared:' "$OUT/I-desk.txt")
+    if ! grep -q '^AGENT PASS' "$OUT/I-desk.txt"; then res I.desk FAIL "a reply differs from its solo one, or no result (I-desk.txt) $l"
+    elif docker logs "$TPRE-qwen4-I-desk" 2>&1 | grep -q "movable memory"; then res I.desk FAIL "the host KV did not fit the pinned pool: not the setup this check is for"
+    elif python3 -c "import json, sys; sys.exit(json.loads(open('$OUT/I-desk.json').readlines()[-1])['main_longest_pause_s'] > 1.5)"; then res I.desk PASS "$l"
+    else res I.desk FAIL "a pause over 1.5 s: $l"; fi
+  else res I.desk.start FAIL "server did not come up with host KV and SLOTS=2"; fi
+  srv_stop qwen4-I-desk; gpu_clean "after I desk" || finish
   # prompt checkpoints spilling to host RAM in a container with a memory limit: a failed host allocation drops
   # checkpoints and the server keeps going (PR 16)
   if SRV_DOCKER="--memory=8g" srv_start qwen4-I-ckpt "$(dirname "$M")" "$(basename "$M")" $env; then

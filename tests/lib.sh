@@ -57,4 +57,12 @@ srv_start() {   # srv_start NAME MODELDIR FILE [ENV=VAL ...]: a named, labelled 
   done
   return 1
 }
-srv_stop() { docker logs "$TPRE-$1" > "$OUT/$1-server.log" 2>&1; docker rm -f "$TPRE-$1" > /dev/null 2>&1; }
+srv_stop() { docker logs "$TPRE-$1" > "$OUT/$1-server.log" 2>&1; docker rm -f "$TPRE-$1" > /dev/null 2>&1; pauses "$1"; }
+# the server's own "slow step" lines (a step of the writing chats over 250 ms; the Qwen engines log them): one over 1.5 s
+# fails. Not judged under the memory limit of I-ckpt, which starves the server on purpose.
+pauses() {
+  local l="$OUT/$1-server.log" m n; grep -aq "g9-server: .* on http://" "$l" || return 0
+  case "$1" in *-prev|*-I-ckpt) return 0 ;; esac
+  n=$(grep -ac "slow step:" "$l"); m=$(grep -a "slow step:" "$l" | grep -oE ", [0-9]+ ms \(" | grep -oE "[0-9]+" | sort -n | tail -1); m=${m:-0}
+  if [ "$m" -gt 1500 ]; then res "P.$1.pauses" FAIL "$n slow steps, the longest $m ms ($1-server.log)"; else res "P.$1.pauses" PASS "$n slow steps, the longest $m ms"; fi
+}
