@@ -1219,8 +1219,11 @@ private:
         // Qwen3.8-27B: measured no gain in total (the reply slows as much as the reading speeds up): opt-in
         if (getenv("G9_OVERLAP") ? atoi(getenv("G9_OVERLAP")) == 0 : !mc_.qwen.qwen4) return;
         const size_t need = m_->reader_bytes(), fr = device_free_bytes();
-        if (fr < need + ((size_t) 1 << 30) + vision_vram) {
-            fprintf(stderr, "g9-server: prompts are read in turns with decode (a reader beside it needs %.1f GB of VRAM, %.1f GB free)\n", need / 1e9, fr / 1e9);
+        // what decode still allocates after the warm-up is small (commit tables, a yield's buffers)
+        static const size_t spare = (size_t) (getenv("G9_READER_SPARE_MB") ? std::max(0, atoi(getenv("G9_READER_SPARE_MB"))) : 384) << 20;
+        rd_fr_ = fr;
+        if (fr < need + spare + vision_vram) {
+            fprintf(stderr, "g9-server: prompts are read in turns with decode (a reader beside it needs %.1f GB of VRAM, %.1f GB free)\n", (need + spare + vision_vram) / 1e9, fr / 1e9);
             return;
         }
         o.share = m_.get(); o.reader = true; o.n_slots = 1; o.prefill_chunk = m_->pchunk();
@@ -1251,6 +1254,7 @@ private:
                 catch (const std::exception & e) { rd_->drop_n(); rd_err_ = e.what()[0] ? e.what() : "prefill failed"; }
                 rd_->set_cus(rd_cus_);
                 G9_CK(hipStreamSynchronize(rd_->stream()));
+                if (rd_fr_) { fprintf(stderr, "g9-server: the reader holds %.2f GB of VRAM after its first prompt, %.2f GB free\n", (rd_fr_ - std::min(rd_fr_, device_free_bytes())) / 1e9, device_free_bytes() / 1e9); rd_fr_ = 0; }
                 { std::lock_guard<std::mutex> lk(qm_); rd_done_ = true; }
                 qcv_.notify_one();
             }
@@ -1370,6 +1374,7 @@ private:
     std::string rd_err_;
     size_t rd_total_ = 0;
     std::atomic<size_t> rd_left_{0};
+    size_t rd_fr_ = 0;                     // VRAM free before the reader was made (0 once its use has been logged)
     std::atomic<bool> rd_share_{false};    // other slots decode: it keeps to rd_cus_
     const bool prof_ = getenv("G9_SRV_PROF") != nullptr;   // step profile in the request log (syncs after decode)
     int pf_steps_ = 0, pf_cols_ = 0;

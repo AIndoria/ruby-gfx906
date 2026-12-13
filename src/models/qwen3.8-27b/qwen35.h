@@ -151,7 +151,7 @@ public:
     // streams must be idle for it. Until take_back nothing here may touch slot s.
     void lend(int s, Qwen35 & r);
     void take_back(int s, Qwen35 & r);
-    size_t reader_bytes() const { return scratch_b_ + ((size_t) 1 << 30); }   // what a reader allocates (its buffers + the GEMMs')
+    size_t reader_bytes() const { return scratch_b_ + ((size_t) 128 << 20); }   // what a reader allocates (measured, Qwen4 after full chunks: 1.25 GB, scratch_b_ 1.1 to 1.2)
     void set_cus(int n);                   // the stream runs on the card's first n CUs (0: all); waits for the old stream
     bool card_shared = false;              // another stream runs kernels: no kernel that needs all its blocks resident at once
     // MTP verify for S slots in one pass (qwen4, one card): C tokens a slot (toks [S][C]), S * C <= VMAX columns. Column
