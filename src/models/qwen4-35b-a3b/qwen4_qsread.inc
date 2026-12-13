@@ -156,3 +156,62 @@ __global__ void __launch_bounds__(64 * BW) k_qs_v(const uint8_t * __restrict__ V
         out[i] = (n[h] / wp[h * QS_LDW + 65]) * (1.0f / (1.0f + expf(-gate[i])));
     }
 }
+
+// k_qsa_score for a prompt group, without LDS: a wave = 64 blocks, QT queries as SGPR operands. The key comes in 16 pieces of 8
+// dims, a piece used by all the tile's queries. Each sum runs over the dims in the same order: the same bits. Isolated, 64
+// queries: 96 -> 47 us over 2.5K blocks, 734 -> 355 us over 25K (a 100K chat), 1430 -> 763 us over 50K (QT 4; 8 and 16: slower).
+template <int NH, int QT, int BW>
+__global__ void __launch_bounds__(64 * BW) k_qs_score(const float * __restrict__ qi, const __half * __restrict__ ip, float * __restrict__ sc,
+                                                      int64_t ldsc, int nq, int t0, int P, float scale) {
+    constexpr int DI = 128;
+    const int qb = blockIdx.y * QT, j = blockIdx.x * 64 * BW + threadIdx.x;
+    const int nqt = min(QT, nq - qb);
+    if (j >= (t0 + qb + nqt) / P) return;   // not visible to the tile's last query
+    const uint4 * kp = (const uint4 *) (ip + (int64_t) j * DI);
+    const QS_CAS float * qp = (const QS_CAS float *) (qi + (int64_t) qb * NH * DI);
+    float d0[QT][NH], d1[QT][NH];
+#pragma unroll
+    for (int q = 0; q < QT; ++q)
+#pragma unroll
+        for (int h = 0; h < NH; ++h) d0[q][h] = d1[q][h] = 0.0f;
+    uint4 kw = kp[0];
+    qs_f8 y[NH];   // the next (piece, query)'s values are asked for while this one is summed: the empty asm ties the order
+#pragma unroll
+    for (int h = 0; h < NH; ++h) y[h] = *(const QS_CAS qs_f8 *) (qp + h * DI);
+#pragma unroll
+    for (int u = 0; u < DI / 8; ++u) {
+        uint4 kn;
+        if (u + 1 < DI / 8) kn = kp[u + 1];
+        float2 f[4];
+        const __half2 * h2 = (const __half2 *) &kw;
+#pragma unroll
+        for (int e = 0; e < 4; ++e) f[e] = __half22float2(h2[e]);
+#pragma unroll
+        for (int q = 0; q < QT; ++q) {
+            const int un = q + 1 < QT ? u : u + 1, qn = q + 1 < QT ? min(q + 1, nqt - 1) : 0;
+            qs_f8 yn[NH];
+            if (un < DI / 8) {
+                asm volatile("" : "+s"(qp));
+#pragma unroll
+                for (int h = 0; h < NH; ++h) yn[h] = *(const QS_CAS qs_f8 *) (qp + (qn * NH + h) * DI + 8 * un);
+            }
+#pragma unroll
+            for (int h = 0; h < NH; ++h) {
+#pragma unroll
+                for (int e = 0; e < 4; ++e) { d0[q][h] += y[h][2 * e] * f[e].x; d1[q][h] += y[h][2 * e + 1] * f[e].y; }
+                asm volatile("" : "+v"(d0[q][h]), "+v"(d1[q][h]), "+s"(qp), "+v"(kp));
+            }
+#pragma unroll
+            for (int h = 0; h < NH; ++h) y[h] = yn[h];
+        }
+        kw = kn;
+    }
+#pragma unroll
+    for (int q = 0; q < QT; ++q) {
+        if (q >= nqt || j >= (t0 + qb + q + 1) / P) continue;
+        float s = 0.0f;
+#pragma unroll
+        for (int h = 0; h < NH; ++h) s += fmaxf(d0[q][h] + d1[q][h], 0.0f);
+        sc[(int64_t) (qb + q) * ldsc + j] = s * scale;
+    }
+}
