@@ -1072,11 +1072,15 @@ private:
         double ms = 0, tok = 0;
         for (int s : mt) { const Slot & S = S_[s]; if (S.mt_n[h] < 4) return TURNS; ms += S.mt_ms[h]; tok += S.mt_tok[h]; }
         if (pl_n[B] < 4) return PLAIN;
-        if (pair && pr_n_[h] < 4) return PAIR;
+        // how many drafts hold varies a lot from pass to pass: 4 of them misjudge PAIR by 10 % and more, and then it was not tried
+        // again for seconds. 24 first; while another kind leads by less than a quarter, 8 of 128 rounds stay PAIR (G9_PAIR_TRY=0: 4, none)
+        static const bool try_ = !getenv("G9_PAIR_TRY") || atoi(getenv("G9_PAIR_TRY")) != 0;
+        if (pair && pr_n_[h] < (try_ ? 24 : 4)) return PAIR;
         if (const size_t r = B - mt.size()) { ms += pl_n[r] ? pl_ms[r] : pl_ms[B]; tok += (double) r; }
         const double v[3] = {B / pl_ms[B], tok / ms, pair ? pr_tok_[h] / pr_ms_[h] : 0.0};
         const Round best = v[PAIR] > v[PLAIN] && v[PAIR] > v[TURNS] ? PAIR : v[TURNS] > v[PLAIN] ? TURNS : PLAIN;
         const unsigned k = ++rounds_ % 768;   // now and then the others, so their times stay current
+        if (try_ && pair && best != PAIR && k % 128 >= 120 && v[PAIR] * 1.25 > v[best]) return PAIR;
         if (k % 256 < 4) { const Round o = (Round) (k / 256); if (o != PAIR || pair) return o; }
         return best;
     }
@@ -1113,7 +1117,8 @@ private:
             if (timed && n1 > n0) {
                 ++pr_n_[h];
                 mean(pr_ms_[h], std::chrono::duration<double, std::milli>(clk::now() - t0).count(), pr_n_[h]);
-                mean(pr_tok_[h], (double) (n1 - n0), pr_n_[h]);
+                static const int win = getenv("G9_PAIR_TRY") && atoi(getenv("G9_PAIR_TRY")) == 0 ? 16 : 48;
+                pr_tok_[h] += ((double) (n1 - n0) - pr_tok_[h]) / std::min(pr_n_[h], win);
             }
         }
         else {

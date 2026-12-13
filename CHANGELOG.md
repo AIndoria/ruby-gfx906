@@ -60,6 +60,9 @@ for the whole prompt and MTP stayed off while requests shared the card.
   takes about 1.3 GB more VRAM; without room for it prompts are read in turns as before. `G9_OVERLAP=0`: off.
 - Two replies at once share one MTP pass (a draft each, checked together): 197 -> 238 tok/s in total on short chats, 179
   -> 196 at 8K tokens. Four and eight slots are unchanged (293 and 349). `G9_MTP_BATCH=0`: off.
+- That pass is now tried for longer before it is judged, so it is not dropped after a few unlucky drafts: two 512-token replies
+  at once, six pairs of mixed prompts, 192 -> 207 tok/s in total in a first round and 170 -> 185 in a second (4 runs each,
+  alternated). `G9_PAIR_TRY=0`: off.
 
 This is a step, not the end: chats that share a card still slow each other down. The goal is a main chat and its subagents each
 running as fast as alone, and that work goes on after this release (drafting with 3 or more chats, shorter waits when several
