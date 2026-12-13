@@ -10,7 +10,7 @@ closer; 0 is identical). The Measured column gives the date, the commit and the 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="charts/headline-dark.svg">
-  <img alt="Ruby vs llama.cpp: decode and prefill speed, same session" src="charts/headline-light.svg" width="100%">
+  <img alt="Ruby vs llama.cpp: decode and prefill speed, same card and file" src="charts/headline-light.svg" width="100%">
 </picture>
 
 ## Latest, per model
@@ -675,9 +675,9 @@ At long context (KLD only where it was measured at that context):
 | Prefill, 512 tokens | **1714.1** | 1152.2 | **1.49×** | 0.01757 | 2026-12-05 · `74a2eca` · 190 W |
 | decode-mtp1 | **101.3** |  |  |  | 2026-12-04 · `ee107d0` · 190 W |
 | decode_mtp1 | **160.9** | 59.93 | **2.68×** |  | 2026-12-05 · `3a2578e` · 190 W |
-| server_chat | **166.8** | 67.4 | **2.47×** |  | 2026-12-09 · `c93fd01` · 190 W |
-| server_code | **191.4** | 67.6 | **2.83×** |  | 2026-12-09 · `c93fd01` · 190 W |
-| server_edit | **232.2** | 67 | **3.47×** |  | 2026-12-09 · `c93fd01` · 190 W |
+| server_chat | **157** | 67.4 | **2.33×** |  | 2026-12-13 · `0094df0` · 190 W |
+| server_code | **216** | 67.6 | **3.20×** |  | 2026-12-13 · `0094df0` · 190 W |
+| server_edit | **296** | 67 | **4.42×** |  | 2026-12-13 · `0094df0` · 190 W |
 
 At long context (KLD only where it was measured at that context):
 
@@ -685,13 +685,17 @@ At long context (KLD only where it was measured at that context):
 |---|--:|--:|--:|--:|---|
 | KLD at 512 | **0.01689** |  |  | 0.01689 | 2026-12-05 · `d9d3359` · 190 W |
 | tune at 512 | **1307.9** |  |  |  | 2026-12-05 · `0cb5ad4` · 190 W |
-| Prefill at 512 | **1720.5** | 960.36 | **1.79×** |  | 2026-12-09 · `c93fd01` · 190 W |
+| Prefill at 512 | **1786** | 1150.3 | **1.55×** |  | 2026-12-13 · `0094df0` · 190 W |
 | Prefill at 4096 | **1579.3** | 1149.86 | **1.37×** |  | 2026-12-09 · `c93fd01` · 190 W |
 
-<details><summary>All 24 runs</summary>
+<details><summary>All 28 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-13 | `0094df0` | Prefill | 512 | 1786 | 1150.3 |  | v2.1.1 release image: pp512 in the release gate; llama-bench 15dd330 as recorded 2026-12-05 (not the same session; 1131.7 on 2026-12-13) |
+| 2026-12-13 | `0094df0` | server_edit | empty | 296 | 67 |  | v2.1.1 release image: server 512 tokens; MTP auto; average of 3 runs 297.4 293.8 297.5; llama-server 15dd330 as recorded 2026-12-09 (not the same session) |
+| 2026-12-13 | `0094df0` | server_code | empty | 216 | 67.6 |  | v2.1.1 release image: server 512 tokens; MTP auto; average of 3 runs 217.3 212.6 217.4; llama-server 15dd330 as recorded 2026-12-09 (not the same session) |
+| 2026-12-13 | `0094df0` | server_chat | empty | 157 | 67.4 |  | v2.1.1 release image: server 512 tokens; MTP auto; average of 3 runs 157.9 154.8 158.5; llama-server 15dd330 as recorded 2026-12-09 (not the same session) |
 | 2026-12-09 | `c93fd01` | Server, requests at once (total) | empty | 306.1 |  |  | v2.0 release bench: 8 slots 256 tokens each aggregate (runs 274.0 306.1); 4 slots 261.8; built-in head (MTP off with more than one slot); 1.1.8 cannot run slots on Qwen4 |
 | 2026-12-09 | `c93fd01` | Prefill | 4096 | 1579.3 | 1149.86 |  | v2.0 release bench: pp4096 warm runs 1579.3 1578.0; llama-bench 1149.86 +- 1.18; 1.1.8 1573.4 |
 | 2026-12-09 | `c93fd01` | Prefill | 512 | 1720.5 | 960.36 |  | v2.0 release bench: g9-gen --pp 512 warm runs 1714.3 1720.5; llama-bench pp512 960.36 +- 56.09 same session; 1.1.8 1718.7 |

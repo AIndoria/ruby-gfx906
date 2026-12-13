@@ -34,21 +34,20 @@ Every kernel is checked against llama.cpp on the same file with a KLD gate, at s
 
 <a href="models/qwen4-35b-a3b/README.md">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/v2-hero-dark.svg">
-    <img alt="New in Ruby 2.0: Qwen4-35B-A3B on one MI50 at 232 tok/s editing (3.5x llama.cpp) and 167 tok/s chat (2.5x) with MTP, 1721 tok/s prefill (1.8x)." src="assets/v2-hero-light.svg" width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/v211-hero-dark.svg">
+    <img alt="Ruby 2.1.1: Qwen4-35B-A3B on one MI50 with MTP at 296 tok/s editing (4.4x llama.cpp), 216 tok/s code (3.2x) and 157 tok/s chat (2.3x); prefill 1786 tok/s (1.6x)." src="assets/v211-hero-light.svg" width="100%">
   </picture>
 </a>
 
-**Qwen4-35B-A3B on Ruby 2.0**, one MI50 32 GB, UD-Q4_K_XL, through the server with the MTP head file
-([mtp-head.md](docs/mtp-head.md)), same session as llama.cpp 15dd330:
+**Qwen4-35B-A3B on Ruby 2.1.1**, one MI50 32 GB, UD-Q4_K_XL, through the server with MTP ([mtp-head.md](docs/mtp-head.md)), tok/s:
 
-| <img width="1000" height="0"> | Chat <img width="1000" height="0"> | Code <img width="1000" height="0"> | Edit <img width="1000" height="0"> | Prefill 512 <img width="1000" height="0"> | Prefill 4K <img width="1000" height="0"> |
-|---|--:|--:|--:|--:|--:|
-| Ruby 2.0 | **167** (2.5x) | **191** (2.8x) | **232** (3.5x) | **1721** (1.8x) | **1579** (1.4x) |
-| Ruby 1.1.8 (built-in head) | 153 | 158 | 187 | 1719 | 1573 |
-| llama.cpp | 67.4 | 67.6 | 67.0 | 960 | 1150 |
+| <img width="1000" height="0"> | Chat <img width="1000" height="0"> | Code <img width="1000" height="0"> | Edit <img width="1000" height="0"> | Prefill 512 <img width="1000" height="0"> |
+|---|--:|--:|--:|--:|
+| Ruby 2.1.1 | **157** (2.3x) | **216** (3.2x) | **296** (4.4x) | **1786** (1.6x) |
+| Ruby 2.1.0 | 148 | 195 | 231 | 1808 |
+| llama.cpp | 67.4 | 67.6 | 67.0 | 1150 |
 
-Speed depends on the text: an edit repeats much of its input, so MTP drafts more of it. Several chats at once: about
+Same card and GGUF file; the llama.cpp 15dd330 numbers are from 5 and 9 December. Speed depends on the text: an edit repeats much of its input, so MTP drafts more of it. Several chats at once: about
 340 tok/s in total with 8 slots in 2.1 (306 in 2.0). Seven Qwen4 quants are tested, UD-IQ2_M to UD-Q5_K_XL, and context goes up to 1M
 tokens with the KV cache in host RAM. Details: [Qwen4-35B-A3B](models/qwen4-35b-a3b/README.md).
 
@@ -61,10 +60,10 @@ tokens with the KV cache in host RAM. Details: [Qwen4-35B-A3B](models/qwen4-35b-
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="bench/charts/headline-dark.svg">
-  <img alt="Ruby vs llama.cpp, decode and prefill speed, same session" src="bench/charts/headline-light.svg" width="100%">
+  <img alt="Ruby vs llama.cpp, decode and prefill speed, same card and file" src="bench/charts/headline-light.svg" width="100%">
 </picture>
 
-One Instinct MI50 32 GB, both engines measured in the same session on the same GGUF file, cool GPU, 190 W cap. Qwen4 rows: Ruby 2.0 through the server with the MTP head file (2026-12-09); the per-quant table below has the v1.1 g9-gen numbers.
+One Instinct MI50 32 GB, both engines on the same card and GGUF file, cool GPU, 190 W cap. Qwen4 rows: Ruby 2.1.1 through the server with MTP; the per-quant tables below are from earlier releases, measured with g9-gen.
 
 Click a model for its quants. Speed is Ruby's, with the speed-up over llama.cpp on the same file in brackets.
 Quality is the mean KL divergence against llama.cpp's own output (0 is identical).

@@ -9,7 +9,7 @@
 <text x="46" y="120" font-size="13" font-weight="600" fill="#C3C2B7">Long reply, short chats</text>
 <text x="46" y="164" fill="#F0EFEC"><tspan font-size="40" font-weight="700">104</tspan><tspan font-size="15" font-weight="600" fill="#C3C2B7" dx="6">tok/s</tspan></text>
 <text x="46" y="192" font-size="12" fill="#898781">2.1.0: 21 tok/s</text>
-<text x="226" y="192" font-size="14" font-weight="700" text-anchor="end" fill="#3FB97A">5.0×</text>
+<text x="226" y="192" font-size="14" font-weight="700" text-anchor="end" fill="#3FB97A">4.9×</text>
 <rect x="254" y="92" width="214" height="118" rx="6" fill="#1C1F24"/>
 <text x="272" y="120" font-size="13" font-weight="600" fill="#C3C2B7">Long reply, 90K chat</text>
 <text x="272" y="164" fill="#F0EFEC"><tspan font-size="40" font-weight="700">85</tspan><tspan font-size="15" font-weight="600" fill="#C3C2B7" dx="6">tok/s</tspan></text>

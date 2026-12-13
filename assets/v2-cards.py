@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Ruby 2.0 / 2.1 README cards: assets/v2-{hero,vision,gpus}-{light,dark}.svg, assets/v21-slots-{light,dark}.svg and
-assets/v211-{agents,gpus}-{light,dark}.svg.
+assets/v211-{hero,agents,gpus}-{light,dark}.svg.
 Every number comes from N below; fill it from the release bench (scratch/relbench/rel.out) and the two-card run
 (scratch/tsplit/SUMMARY) before committing. python3 v2-cards.py OUTDIR"""
 import os, sys
@@ -17,8 +17,10 @@ N = {
     "s1_q4": 150, "s4_q4": 285, "s8_q4": 340, "s1_ink": 79, "s4_ink": 156, "res_cold": 13.4, "res_back": 0.9,
     "q4_dec_one": 151.6, "q4_dec_split": 144.2, "q38_dec_one": 55.7, "q38_dec_ts": 74.7,
     # 2.1.1 cards: the 2.1.0 and 2.1.1 release images, Qwen4 UD-Q4_K_XL, MI50 32 GB at 190 W (2026-12-13, averages)
-    "ag_short": (21, 104), "ag_90k": (21, 85), "ag_pause": (12.2, 0.1), "ag_q": (96, 0.5), "ag_turn": (2.5, 3.1),
+    "ag_short": (21.1, 103.6), "ag_90k": (21.4, 85.2), "ag_pause": (12.2, 0.1), "ag_q": (96, 0.5), "ag_turn": (2.5, 3.1),
     "rs_pp": (1607, 1958), "rs_chat": (158, 175), "rs_edit": (298, 367), "cards8": 563,
+    # 2.1.1 headline: the one-chat figures of the release image; llama.cpp (15dd330) as recorded: server 2026-12-09, pp512 2026-12-05
+    "h211": (("Editing, MTP", 296, 67.0), ("Code, MTP", 216, 67.6), ("Chat, MTP", 157, 67.4), ("Prefill, 512 tokens", 1786, 1150)),
 }
 THEMES = {
     "light": dict(bg="#FCFCFB", ink="#0B0B0B", ink2="#52514E", muted="#898781", line="#E1E0D9", ruby="#D4143F",
@@ -159,16 +161,28 @@ def mark(t, x, y, s):
     return f'<text x="{x}" y="{y}" font-size="14" font-weight="700" text-anchor="end" fill="{t["good"]}">{esc(s)}</text>'
 
 
+def hero211(t):
+    h, tw, gap, x = 250, 214, 12, 28
+    o = head(t, h, "Ruby 2.1.1: Qwen4-35B-A3B on one MI50, " + ", ".join(f"{a} {b} tok/s" for a, b, _ in N["h211"]), "RUBY 2.1.1")
+    o += [f'<text x="28" y="70" font-size="28" font-weight="700" fill="{t["ink"]}">Qwen4-35B-A3B at up to {N["h211"][0][1]} tok/s on one MI50</text>',
+          f'<text x="932" y="38" font-size="13" text-anchor="end" fill="{t["ink2"]}">UD-Q4_K_XL · MI50 32 GB · against llama.cpp</text>']
+    for i, (lab, v, f) in enumerate(N["h211"]):
+        o += tile(t, x + i * (tw + gap), 92, tw, lab, v, "tok/s", "", f"llama.cpp {f:g} tok/s")
+        o.append(mark(t, x + i * (tw + gap) + tw - 16, 120, f"{v / f:.1f}×"))
+    o += [f'<text x="28" y="234" font-size="13" fill="{t["ink2"]}">The more a reply repeats text from the chat, the faster MTP writes it: edits gain most</text>', "</svg>"]
+    return "\n".join(o)
+
+
 def agents(t):
     h, tw, gap, x = 250, 214, 12, 28
     (s0, s1), (l0, l1), (p0, p1), (q0, q1), (a0, a1) = (N[k] for k in ("ag_short", "ag_90k", "ag_pause", "ag_q", "ag_turn"))
-    o = head(t, h, f"Ruby 2.1.1: a long reply with an agent working beside it. Short chats {s0} to {s1} tok/s, a 90K-token chat {l0} to {l1} tok/s, "
+    o = head(t, h, f"Ruby 2.1.1: a long reply with an agent working beside it. Short chats {s0:.0f} to {s1:.0f} tok/s, a 90K-token chat {l0:.0f} to {l1:.0f} tok/s, "
                    f"its longest pause {p0} to {p1} s, a short question during a 100K-token prompt {q0} to {q1} s", "NEW IN RUBY 2.1.1")
     o += [f'<text x="28" y="70" font-size="28" font-weight="700" fill="{t["ink"]}">The main chat keeps writing while an agent works</text>',
           f'<text x="932" y="38" font-size="13" text-anchor="end" fill="{t["ink2"]}">Qwen4-35B-A3B · one MI50 32 GB · release images</text>']
     for i, (lab, v, unit, foot, m) in enumerate((
-            ("Long reply, short chats", s1, "tok/s", f"2.1.0: {s0} tok/s", f"{s1 / s0:.1f}×"),
-            ("Long reply, 90K chat", l1, "tok/s", f"2.1.0: {l0} tok/s", f"{l1 / l0:.1f}×"),
+            ("Long reply, short chats", f"{s1:.0f}", "tok/s", f"2.1.0: {s0:.0f} tok/s", f"{s1 / s0:.1f}×"),
+            ("Long reply, 90K chat", f"{l1:.0f}", "tok/s", f"2.1.0: {l0:.0f} tok/s", f"{l1 / l0:.1f}×"),
             ("Longest pause, 90K chat", p1, "s", f"2.1.0: {p0} s", ""),
             ("Question during a 100K read", q1, "s", f"2.1.0: {q0} s", ""))):
         o += tile(t, x + i * (tw + gap), 92, tw, lab, v, unit, "", foot)
@@ -202,7 +216,7 @@ for name, t in THEMES.items():
             f.write(fn(t))
     with open(os.path.join(OUT, f"v21-slots-{name}.svg"), "w", encoding="utf-8", newline="\n") as f:
         f.write(slots(t))
-    for card, fn in (("agents", agents), ("gpus", gpus211)):
+    for card, fn in (("hero", hero211), ("agents", agents), ("gpus", gpus211)):
         with open(os.path.join(OUT, f"v211-{card}-{name}.svg"), "w", encoding="utf-8", newline="\n") as f:
             f.write(fn(t))
 print("wrote", OUT)
