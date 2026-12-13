@@ -47,7 +47,8 @@ Every kernel is checked against llama.cpp on the same file with a KLD gate, at s
 | Ruby 2.1.0 | 148 | 195 | 231 | 1808 |
 | llama.cpp | 67.4 | 67.6 | 67.0 | 1150 |
 
-Same card and GGUF file; the llama.cpp 15dd330 numbers are from 5 and 9 December. Speed depends on the text: an edit repeats much of its input, so MTP drafts more of it. Several chats at once: about
+Same card and GGUF file; the llama.cpp 15dd330 numbers are from 5 and 9 December and were measured
+with other prompts; its speed hardly changes with the text. Ruby's does: an edit repeats much of its input, so MTP drafts more of it. Several chats at once: about
 340 tok/s in total with 8 slots in 2.1 (306 in 2.0). Seven Qwen4 quants are tested, UD-IQ2_M to UD-Q5_K_XL, and context goes up to 1M
 tokens with the KV cache in host RAM. Details: [Qwen4-35B-A3B](models/qwen4-35b-a3b/README.md).
 

@@ -1,7 +1,7 @@
 # Benchmarks
 
 Ruby on one **Instinct MI50 32 GB**, in tokens a second (higher is better). Where a result has a llama.cpp
-number, both were measured in the same session on the same GGUF file: llama.cpp-gfx906 (llama.cpp with the
+number, both were measured on the same card and GGUF file, in the same session unless the run's note says otherwise: llama.cpp-gfx906 (llama.cpp with the
 [mi50-playground](https://github.com/G0ldd1/mi50-playground) gfx906 kernels) for Qwen, upstream llama.cpp for
 the Inkling family. KLD is the mean KL divergence of Ruby's output against a llama.cpp reference (lower is
 closer; 0 is identical). The Measured column gives the date, the commit and the GPU power cap.
@@ -693,9 +693,9 @@ At long context (KLD only where it was measured at that context):
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
 | 2026-12-13 | `0094df0` | Prefill | 512 | 1786 | 1150.3 |  | v2.1.1 release image: pp512 in the release gate; llama-bench 15dd330 as recorded 2026-12-05 (not the same session; 1131.7 on 2026-12-13) |
-| 2026-12-13 | `0094df0` | server_edit | empty | 296 | 67 |  | v2.1.1 release image: server 512 tokens; MTP auto; average of 3 runs 297.4 293.8 297.5; llama-server 15dd330 as recorded 2026-12-09 (not the same session) |
-| 2026-12-13 | `0094df0` | server_code | empty | 216 | 67.6 |  | v2.1.1 release image: server 512 tokens; MTP auto; average of 3 runs 217.3 212.6 217.4; llama-server 15dd330 as recorded 2026-12-09 (not the same session) |
-| 2026-12-13 | `0094df0` | server_chat | empty | 157 | 67.4 |  | v2.1.1 release image: server 512 tokens; MTP auto; average of 3 runs 157.9 154.8 158.5; llama-server 15dd330 as recorded 2026-12-09 (not the same session) |
+| 2026-12-13 | `0094df0` | server_edit | empty | 296 | 67 |  | v2.1.1 release image: server 512 tokens; MTP auto; average of 3 runs 297.4 293.8 297.5; llama-server 15dd330 as recorded 2026-12-09 (not the same session; other prompts) |
+| 2026-12-13 | `0094df0` | server_code | empty | 216 | 67.6 |  | v2.1.1 release image: server 512 tokens; MTP auto; average of 3 runs 217.3 212.6 217.4; llama-server 15dd330 as recorded 2026-12-09 (not the same session; other prompts) |
+| 2026-12-13 | `0094df0` | server_chat | empty | 157 | 67.4 |  | v2.1.1 release image: server 512 tokens; MTP auto; average of 3 runs 157.9 154.8 158.5; llama-server 15dd330 as recorded 2026-12-09 (not the same session; other prompts) |
 | 2026-12-09 | `c93fd01` | Server, requests at once (total) | empty | 306.1 |  |  | v2.0 release bench: 8 slots 256 tokens each aggregate (runs 274.0 306.1); 4 slots 261.8; built-in head (MTP off with more than one slot); 1.1.8 cannot run slots on Qwen4 |
 | 2026-12-09 | `c93fd01` | Prefill | 4096 | 1579.3 | 1149.86 |  | v2.0 release bench: pp4096 warm runs 1579.3 1578.0; llama-bench 1149.86 +- 1.18; 1.1.8 1573.4 |
 | 2026-12-09 | `c93fd01` | Prefill | 512 | 1720.5 | 960.36 |  | v2.0 release bench: g9-gen --pp 512 warm runs 1714.3 1720.5; llama-bench pp512 960.36 +- 56.09 same session; 1.1.8 1718.7 |

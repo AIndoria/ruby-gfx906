@@ -122,13 +122,13 @@ def chart(metric, models, t):
     title = esc(METRICS.get(metric, metric))
     o = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" font-family="{FONT}">',
          f'<title>Ruby: {title}, tok/s</title>',
-         '<desc>Ruby versus llama.cpp measured in the same session (llama.cpp-gfx906 for Qwen, upstream llama.cpp '
+         '<desc>Ruby versus llama.cpp on the same card (llama.cpp-gfx906 for Qwen, upstream llama.cpp '
          'for Inkling), one panel per model, context 0. Per-model tables: bench/README.md</desc>',
          f'<rect width="100%" height="100%" rx="8" fill="{t["bg"]}"/>',
          f'<text x="20" y="30" font-size="17" font-weight="600" fill="{t["ink"]}">{title}'
          f'<tspan dx="10" font-weight="400" font-size="14" fill="{t["ink2"]}">tok/s on one MI50 32 GB, higher is better</tspan></text>']
     lx = 20
-    for lab, col, dash in (("Ruby", t["ruby"], ""), ("llama.cpp, same session", t["fork"], ' stroke-dasharray="6 4"')):
+    for lab, col, dash in (("Ruby", t["ruby"], ""), ("llama.cpp", t["fork"], ' stroke-dasharray="6 4"')):
         o.append(f'<line x1="{lx}" y1="52" x2="{lx + 24}" y2="52" stroke="{col}" stroke-width="2"{dash}/>'
                  f'<circle cx="{lx + 12}" cy="52" r="4" fill="{col}" stroke="{t["bg"]}" stroke-width="2"/>'
                  f'<text x="{lx + 32}" y="56" font-size="12" fill="{t["ink2"]}">{lab}</text>')
@@ -311,7 +311,7 @@ def page(data, rows):
                 "|---|--:|--:|--:|--:|---|")
     o = ["# Benchmarks", "",
          "Ruby on one **Instinct MI50 32 GB**, in tokens a second (higher is better). Where a result has a llama.cpp",
-         "number, both were measured in the same session on the same GGUF file: llama.cpp-gfx906 (llama.cpp with the",
+         "number, both were measured on the same card and GGUF file, in the same session unless the run's note says otherwise: llama.cpp-gfx906 (llama.cpp with the",
          "[mi50-playground](https://github.com/G0ldd1/mi50-playground) gfx906 kernels) for Qwen, upstream llama.cpp for",
          "the Inkling family. KLD is the mean KL divergence of Ruby's output against a llama.cpp reference (lower is",
          "closer; 0 is identical). The Measured column gives the date, the commit and the GPU power cap.", "",
