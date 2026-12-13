@@ -193,6 +193,16 @@ else
     [[ "$l" == *" 0 failures, 0 text mismatches"* ]] && res I.soak8 PASS "$l" || res I.soak8 FAIL "${l:-no result} (I-soak8.txt)"
   else res I.soak8.start FAIL "server did not come up with SLOTS=8"; fi
   srv_stop qwen4-I-soak8; gpu_clean "after I soak8" || finish
+  # a main chat and 3 subagents on one card (bench/agent_slots.py): every reply equal to its solo one, no pause over 1.5 s
+  if srv_start qwen4-I-agents "$(dirname "$M")" "$(basename "$M")" $env CTX=32768 SLOTS=4; then
+    rm -f "$OUT/I-agents.json"
+    timeout 1800 python3 -I bench/agent_slots.py http://127.0.0.1:$PORT --doc third_party/llama.cpp/src --main 8000 --sub 6000 --subs 3 --turns 6 --main-max 8000 --json "$OUT/I-agents.json" > "$OUT/I-agents.txt" 2>&1
+    l=$(grep -E '^shared:' "$OUT/I-agents.txt")
+    if ! grep -q '^AGENT PASS' "$OUT/I-agents.txt"; then res I.agents FAIL "a reply differs from its solo one, or no result (I-agents.txt) $l"
+    elif python3 -c "import json, sys; sys.exit(json.loads(open('$OUT/I-agents.json').readlines()[-1])['main_longest_pause_s'] > 1.5)"; then res I.agents PASS "$l"
+    else res I.agents FAIL "a pause over 1.5 s: $l"; fi
+  else res I.agents.start FAIL "server did not come up with SLOTS=4"; fi
+  srv_stop qwen4-I-agents; gpu_clean "after I agents" || finish
   # prompt checkpoints spilling to host RAM in a container with a memory limit: a failed host allocation drops
   # checkpoints and the server keeps going (PR 16)
   if SRV_DOCKER="--memory=8g" srv_start qwen4-I-ckpt "$(dirname "$M")" "$(basename "$M")" $env; then
