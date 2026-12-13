@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 250" width="960" height="250" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<title>Ruby 2.1.1: a long reply with an agent working beside it. Short chats 21 to 104 tok/s, a 90K-token chat 21 to 85 tok/s, its longest pause 12.2 to 0.1 s, a short question during a 100K-token prompt 96 to 0.5 s</title>
+<rect x="0.5" y="0.5" width="959" height="249" rx="8" fill="#14161A" stroke="#2C2C2A"/>
+<rect x="0" y="0" width="6" height="250" rx="3" fill="#F0446F"/>
+<text x="28" y="38" font-size="12" font-weight="600" letter-spacing="1.2" fill="#F0446F">NEW IN RUBY 2.1.1</text>
+<text x="28" y="70" font-size="28" font-weight="700" fill="#F0EFEC">The main chat keeps writing while an agent works</text>
+<text x="932" y="38" font-size="13" text-anchor="end" fill="#C3C2B7">Qwen4-35B-A3B · one MI50 32 GB · release images</text>
+<rect x="28" y="92" width="214" height="118" rx="6" fill="#1C1F24"/>
+<text x="46" y="120" font-size="13" font-weight="600" fill="#C3C2B7">Long reply, short chats</text>
+<text x="46" y="164" fill="#F0EFEC"><tspan font-size="40" font-weight="700">104</tspan><tspan font-size="15" font-weight="600" fill="#C3C2B7" dx="6">tok/s</tspan></text>
+<text x="46" y="192" font-size="12" fill="#898781">2.1.0: 21 tok/s</text>
+<text x="226" y="192" font-size="14" font-weight="700" text-anchor="end" fill="#3FB97A">5.0×</text>
+<rect x="254" y="92" width="214" height="118" rx="6" fill="#1C1F24"/>
+<text x="272" y="120" font-size="13" font-weight="600" fill="#C3C2B7">Long reply, 90K chat</text>
+<text x="272" y="164" fill="#F0EFEC"><tspan font-size="40" font-weight="700">85</tspan><tspan font-size="15" font-weight="600" fill="#C3C2B7" dx="6">tok/s</tspan></text>
+<text x="272" y="192" font-size="12" fill="#898781">2.1.0: 21 tok/s</text>
+<text x="452" y="192" font-size="14" font-weight="700" text-anchor="end" fill="#3FB97A">4.0×</text>
+<rect x="480" y="92" width="214" height="118" rx="6" fill="#1C1F24"/>
+<text x="498" y="120" font-size="13" font-weight="600" fill="#C3C2B7">Longest pause, 90K chat</text>
+<text x="498" y="164" fill="#F0EFEC"><tspan font-size="40" font-weight="700">0.1</tspan><tspan font-size="15" font-weight="600" fill="#C3C2B7" dx="6">s</tspan></text>
+<text x="498" y="192" font-size="12" fill="#898781">2.1.0: 12.2 s</text>
+<rect x="706" y="92" width="214" height="118" rx="6" fill="#1C1F24"/>
+<text x="724" y="120" font-size="13" font-weight="600" fill="#C3C2B7">Question during a 100K read</text>
+<text x="724" y="164" fill="#F0EFEC"><tspan font-size="40" font-weight="700">0.5</tspan><tspan font-size="15" font-weight="600" fill="#C3C2B7" dx="6">s</tspan></text>
+<text x="724" y="192" font-size="12" fill="#898781">2.1.0: 96 s</text>
+<text x="28" y="234" font-size="13" fill="#C3C2B7">The trade-off: the agent's own turns take longer (2.5 to 3.1 s with short chats), because the long reply no longer stops for them</text>
+</svg>

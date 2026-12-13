@@ -125,6 +125,11 @@ and notes, is in [bench/](bench/README.md).
 
 ## What's in 2.1.1
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/v211-agents-dark.svg">
+  <img alt="New in Ruby 2.1.1: the main chat keeps writing while an agent works. Qwen4-35B-A3B on one MI50, 2.1.0 to 2.1.1: the long reply 21 to 104 tok/s with short chats and 21 to 85 with a 90K-token chat, its longest pause 12.2 to 0.1 s, a short question during a 100K-token prompt 96 to 0.5 s. The agent's own turns take longer, 2.5 to 3.1 s." src="assets/v211-agents-light.svg" width="100%">
+</picture>
+
 2.1.1 builds on the slots from 2.1.0, mainly for coding agents: a main chat with subagents beside it. It isn't finished. The goal is for
 each of them to run as fast as it would alone, and they still slow each other down.
 
@@ -209,6 +214,11 @@ split is refused on Qwen4 in 2.0 (with several slots its replies differed from s
 than one card); see [known issues](https://github.com/G0ldd1/ruby-gfx906/issues/24). Numbers and settings: [docs/multi-gpu.md](docs/multi-gpu.md).
 
 New in 2.1.1, for two 32 GB cards and off by default; replies are the same as on one card:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/v211-gpus-dark.svg">
+  <img alt="New in Ruby 2.1.1: one Qwen4 chat on two cards against one: an 8K prompt 1958 vs 1607 tok/s, chat 175 vs 158, edits 367 vs 298. With a copy on each card, 8 chats write 563 tok/s in total." src="assets/v211-gpus-light.svg" width="100%">
+</picture>
 
 - **Row split** (`-e G9_RSPLIT=0,1`, Qwen4-35B-A3B): both cards work on every token of one chat. Against one card: an 8K prompt
   is read about 22 % faster (1607 -> 1958 tok/s), edits are written 23 % faster (298 -> 367 tok/s) and chat 11 % faster (158 -> 175).
