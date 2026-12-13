@@ -62,6 +62,9 @@ check the second's SUMMARY too).
 
 ## Against recorded figures
 
+A patch release can leave out what its diff does not touch: `G9_GATE_SCOPE=tests/scope-2.1.1.conf` (each skipped check gets a
+SKIP line with its reason in SUMMARY.txt), with `G9_GATE_RECORDED=DIR`, the previous release's gate output, to compare texts with.
+
 `G9_GATE_PAPER=tests/paper-1.1.8.conf` compares tool-call failures and speed with the previous releases recorded
 
 ## Against recorded figures

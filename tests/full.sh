@@ -18,6 +18,12 @@ gate() { awk -v n="$1" -v c="$2" '$1 == n { print $c }' "$GATE"; }
 # pp, d0, d1, d3 = tok/s). A check with a figure there does not run the previous image; one without runs it as before.
 PAPER=${G9_GATE_PAPER:-}; [ -z "$PAPER" ] || [ -f "$PAPER" ] || { res full.paper FAIL "no file $PAPER"; finish; }
 paper() { [ -n "$PAPER" ] && awk -v n="$1" -v t="$2" '$1 == n && $2 == t { print $3; exit }' "$PAPER"; }
+# G9_GATE_SCOPE=FILE (tests/scope-2.1.1.conf): a patch release's gate leaves out what its diff does not touch.
+# G9_GATE_RECORDED=DIR: the previous release's own gate output (DIR/*/): its texts are compared with, not made again.
+SCOPE=${G9_GATE_SCOPE:-}; [ -z "$SCOPE" ] || [ -f "$SCOPE" ] || { res full.scope FAIL "no file $SCOPE"; finish; }
+scope() { [ -n "$SCOPE" ] && awk -v k="$1" -v n="$2" -v c="${3:-}" '$1 == k && $2 == n && (c == "" || $3 == c) { $1 = $2 = ""; if (c != "") $3 = ""; sub(/^ +/, ""); print; f = 1; exit } END { exit !f }' "$SCOPE"; }
+skips() { local r; r=$(scope skip "$1" "$2") || return 1; [ -n "${3:-}" ] || echo "SKIP   $1.$2: $r" | tee -a "$OUT/SUMMARY.txt"; }
+recorded() { [ -n "${G9_GATE_RECORDED:-}" ] && ls "$G9_GATE_RECORDED"/*/"$1" 2>/dev/null | head -1; }
 if [ -z "$PREV" ]; then res full.prev FAIL "layers D-I compare with the last release: pass --prev IMAGE"; finish; fi
 docker image inspect "$PREV" > /dev/null 2>&1 || { res full.prev FAIL "no image $PREV"; finish; }
 [ -x "$NODE" ] && [ -f "$G9_TEST_OPENAI" ] || res D.sdk.setup FAIL "node ($NODE) or the OpenAI SDK (G9_TEST_OPENAI=$G9_TEST_OPENAI) missing"
@@ -50,24 +56,30 @@ while read -r name dir file env; do
   mp=$(gate $name 2); kb=$(gate $name 3); kmax=$(gate $name 4)
 
   layer D "tool calls: $name"
+  for k in tools chat sdk; do skips $name $k; done
+  tq=; scope quick $name tools > /dev/null && tq=--quick; rt=$(recorded "D-$name-tools-cur.json")
+  [ -n "$tq" ] && [ -z "$rt" ] && { res D.$name.tools FAIL "the short tool run needs the recorded one (G9_GATE_RECORDED)"; tq=; }
   ptools=$(paper $name tools); dws="cur prev"; [ -n "$ptools" ] && dws=cur   # a figure on paper: this image only
   for w in $dws; do
     IMG=$SRV_IMG_SAVE; [ $w = prev ] && IMG=$PREV
     if ! srv_start "$name-D-$w" "$(dirname "$M")" "$(basename "$M")" $env; then res D.$name.start-$w FAIL "server did not come up"; srv_stop "$name-D-$w"; continue; fi
-    timeout 5400 python3 -I "$T/tools.py" $PORT "$OUT/D-$name-tools-$w.json" > "$OUT/D-$name-tools-$w.txt" 2>&1
+    skips $name tools q || timeout 5400 python3 -I "$T/tools.py" $PORT "$OUT/D-$name-tools-$w.json" $tq > "$OUT/D-$name-tools-$w.txt" 2>&1
     timeout 1800 python3 -I "$T/agent.py" $PORT "$OUT" "D-$name-agent-$w" > "$OUT/D-$name-agent-$w.txt" 2>&1
-    timeout 2700 python3 -I "$T/chatdemo.py" $PORT "$OUT" "D-$name-chat-$w" > "$OUT/D-$name-chat-$w.txt" 2>&1
-    [ -x "$NODE" ] && timeout 1800 "$NODE" "$T/sdk.mjs" $PORT > "$OUT/D-$name-sdk-$w.txt" 2>&1
-    [ -x "$NODE" ] && timeout 1800 "$NODE" "$T/sdk-anthropic.mjs" $PORT >> "$OUT/D-$name-sdk-$w.txt" 2>&1
+    skips $name chat q || timeout 2700 python3 -I "$T/chatdemo.py" $PORT "$OUT" "D-$name-chat-$w" > "$OUT/D-$name-chat-$w.txt" 2>&1
+    skips $name sdk q || [ ! -x "$NODE" ] || timeout 1800 "$NODE" "$T/sdk.mjs" $PORT > "$OUT/D-$name-sdk-$w.txt" 2>&1
+    skips $name sdk q || [ ! -x "$NODE" ] || timeout 1800 "$NODE" "$T/sdk-anthropic.mjs" $PORT >> "$OUT/D-$name-sdk-$w.txt" 2>&1
     srv_stop "$name-D-$w"; gpu_clean "after $name D $w" || break 2
   done
   IMG=$SRV_IMG_SAVE
   fc=$(grep -oE '[0-9]+ FAILED' "$OUT/D-$name-tools-cur.txt" | grep -oE '^[0-9]+'); fp=$(grep -oE '[0-9]+ FAILED' "$OUT/D-$name-tools-prev.txt" 2>/dev/null | grep -oE '^[0-9]+')
   [ -n "$ptools" ] && fp=$ptools
-  if [ -z "$fc" ] || [ -z "$fp" ]; then res D.$name.tools FAIL "no result (cur '${fc}', prev '${fp}'; D-$name-tools-*.txt)"
+  if skips $name tools q; then :
+  elif [ -n "$tq" ]; then while read -r st c detail; do res "$c" "$st" "$detail"; done < <(python3 -I "$T/tools_same.py" D.$name.tools-quick "$OUT/D-$name-tools-cur.json" "$rt" 2>&1 || echo "FAIL D.$name.tools-quick no comparison")
+  elif [ -z "$fc" ] || [ -z "$fp" ]; then res D.$name.tools FAIL "no result (cur '${fc}', prev '${fp}'; D-$name-tools-*.txt)"
   elif [ "$fc" -le "$fp" ]; then res D.$name.tools PASS "$(grep SUM "$OUT/D-$name-tools-cur.txt" | cut -c1-90) (prev: $fp failed)"
   else res D.$name.tools FAIL "$fc failed, the previous release $fp ($(grep SUM "$OUT/D-$name-tools-cur.txt" | cut -c6-90))"; fi
   for k in agent sdk chat; do
+    skips $name $k q && continue
     [ -s "$OUT/D-$name-$k-cur.txt" ] || { res D.$name.$k FAIL "no output (D-$name-$k-cur.txt)"; continue; }
     while read -r st c detail; do   # a check failing here and on the previous release is not a regression: PASS, noted
       [ "$st" = FAIL ] && grep -q "^FAIL $c " "$OUT/D-$name-$k-prev.txt" 2>/dev/null && { st=PASS; detail="fails on the previous release too: $detail"; }
@@ -75,7 +87,23 @@ while read -r name dir file env; do
     done < <(grep -E '^(PASS|FAIL) ' "$OUT/D-$name-$k-cur.txt")
   done
 
-  if [ "$mp" != - ] && [ -n "$mp" ]; then
+  si=$(scope image $name)
+  if [ -n "$si" ]; then   # the short image check
+    layer E "images, short: $name"; skips $name vision; skips $name video
+    al=alone; [ $name = qwen4 ] && al=
+    pj=$(recorded "E-$name-cur.json"); ws=cur; [ -z "$pj" ] && { ws="cur prev"; pj="$OUT/E-$name-image-prev.json"; }
+    for w in $ws; do
+      IMG=$SRV_IMG_SAVE; [ $w = prev ] && { IMG=$PREV; al=alone; }
+      if SRV_VOL="-v $(models_dir):/all:ro" srv_start "$name-E-$w" "$(dirname "$M")" "$(basename "$M")" $env $([ -z "$al" ] && echo SLOTS=2 CTX=16384) MMPROJ="/all/$si"; then
+        timeout 1800 python3 -I "$T/vision_busy.py" $PORT "$OUT/E-$name-image-$w.json" "$T/img" $al > "$OUT/E-$name-image-$w.txt" 2>&1
+        [ $w = cur ] && while read -r st c detail; do res "${c/E./E.$name.}" "$st" "$detail"; done < <(grep -E '^(PASS|FAIL) ' "$OUT/E-$name-image-cur.txt" || echo "FAIL E.image no result")
+      else res E.$name.start-$w FAIL "server did not come up"; fi
+      srv_stop "$name-E-$w"; gpu_clean "after $name E $w" || break 2
+    done
+    IMG=$SRV_IMG_SAVE
+    if python3 -I -c 'import json, sys; a, b = (json.load(open(x))["one"] for x in sys.argv[1:]); sys.exit(a != b)' "$OUT/E-$name-image-cur.json" "$pj" 2>/dev/null; then res E.$name.image.same-as-prev PASS "the reply equals the previous release's"
+    else res E.$name.image.same-as-prev FAIL "differs from the previous release ($pj)"; fi
+  elif [ "$mp" != - ] && [ -n "$mp" ]; then
     layer E "vision: $name"
     for w in cur prev; do
       IMG=$SRV_IMG_SAVE; [ $w = prev ] && IMG=$PREV
@@ -97,7 +125,8 @@ while read -r name dir file env; do
 
   layer G "numerics: $name"
   P="The history of the Roman Empire, from the founding of the city to the fall of Constantinople, is long"
-  for w in cur prev; do gen $w "$M" -p "$P" --temp 0 -n 128 --mtp 0 > "$OUT/G-$name-text-$w.txt" 2> "$OUT/G-$name-text-$w.err"; done
+  rt=$(recorded "G-$name-text-cur.txt"); ws="cur prev"; [ -n "$rt" ] && { ws=cur; cp "$rt" "$OUT/G-$name-text-prev.txt"; }
+  for w in $ws; do gen $w "$M" -p "$P" --temp 0 -n 128 --mtp 0 > "$OUT/G-$name-text-$w.txt" 2> "$OUT/G-$name-text-$w.err"; done
   if [ ! -s "$OUT/G-$name-text-cur.txt" ]; then res G.$name.greedy FAIL "no text (G-$name-text-cur.err)"
   elif cmp -s "$OUT/G-$name-text-cur.txt" "$OUT/G-$name-text-prev.txt"; then res G.$name.greedy PASS "128 greedy tokens equal to the previous release"
   else res G.$name.greedy FAIL "greedy text differs from the previous release (G-$name-text-*.txt)"; fi
@@ -140,6 +169,16 @@ while read -r name dir file env; do
       elif python3 -c "import sys; sys.exit(0 if $k <= $kmax else 1)"; then res G.$name.kld PASS "mean KLD $k (bound $kmax)"
       else res G.$name.kld FAIL "mean KLD $k over the bound $kmax"; fi
     fi
+  fi
+
+  if so=$(scope soak $name); then
+    read -r sl sc <<< "$so"; layer I "slots soak: $name"
+    if srv_start $name-I-soak "$(dirname "$M")" "$(basename "$M")" $env CTX=$sc SLOTS=$sl; then
+      timeout 3600 python3 -I "$T/soak.py" $PORT "$OUT/I-$name-soak.json" 48 $sl "$T/longprompt.txt" > "$OUT/I-$name-soak.txt" 2>&1
+      l=$(grep -E '^soak:' "$OUT/I-$name-soak.txt")
+      [[ "$l" == *" 0 failures, 0 text mismatches"* ]] && res I.$name.soak PASS "$l" || res I.$name.soak FAIL "${l:-no result} (I-$name-soak.txt)"
+    else res I.$name.soak.start FAIL "server did not come up with SLOTS=$sl"; fi
+    srv_stop $name-I-soak; gpu_clean "after $name soak" || break
   fi
 
   layer H "speed (cool GPU): $name"
