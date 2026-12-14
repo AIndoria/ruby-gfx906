@@ -1435,8 +1435,8 @@ __global__ void __launch_bounds__(256) k_attn_split(const float * __restrict__ q
 // k_attn_split on the q8_0 KV cache (ruby): rows of 8 fp16 scales + 256 int8. Lane part8 of a key takes the 16-dim
 // chunks part8 and part8 + 8 (one 16-byte load each); V: thread d reads its int8 and its block's scale.
 template <int G>
-__global__ void __launch_bounds__(256) k_attn_split_q8(const float * __restrict__ q, const uint8_t * __restrict__ K,
-        const uint8_t * __restrict__ V, float * __restrict__ part, int n_kv, int n_head_kv, int CH, float scale, int n_head) {
+static __device__ __forceinline__ void attn_split_q8_body(const float * __restrict__ q, const uint8_t * __restrict__ K,
+        const uint8_t * __restrict__ V, float * __restrict__ part, int n_kv, int n_head_kv, int CH, float scale, int n_head, int nch) {
     constexpr int HD = 256, RB = 16 + HD;
     __shared__ float qs[G][HD], sc[G][32], cr[G], ml[G][2];
     const int kvh = blockIdx.x, ch = blockIdx.y, t = threadIdx.x, key = t >> 3, part8 = t & 7;
@@ -1514,12 +1514,17 @@ __global__ void __launch_bounds__(256) k_attn_split_q8(const float * __restrict_
         }
         __syncthreads();
     }
-    const int nch = gridDim.y;
     float * pa = part + (int64_t) ch * n_head * HD;
     float * pm = part + (int64_t) nch * n_head * HD + (int64_t) ch * n_head * 2;
 #pragma unroll
     for (int h = 0; h < G; ++h) pa[(kvh * G + h) * HD + t] = acc[h];
     if (t < G) { pm[(kvh * G + t) * 2] = ml[t][0]; pm[(kvh * G + t) * 2 + 1] = ml[t][1]; }
+}
+
+template <int G>
+__global__ void __launch_bounds__(256) k_attn_split_q8(const float * __restrict__ q, const uint8_t * __restrict__ K,
+        const uint8_t * __restrict__ V, float * __restrict__ part, int n_kv, int n_head_kv, int CH, float scale, int n_head) {
+    attn_split_q8_body<G>(q, K, V, part, n_kv, n_head_kv, CH, scale, n_head, gridDim.y);
 }
 
 // k_attn_split / k_attn_split_q8 reworked for long contexts (ruby; the default, G9_ATTN2=0: the old kernels; gqa 6).
@@ -3334,7 +3339,7 @@ void Qwen35::layer_moe(int il, int nt) {
     if (rs) { part(PFFN); comm_->join(ts_rank_, t_.as<float>() + eo, E, t_.p, E, Er, nt, st_); part(PJOIN); }
 }
 
-void Qwen35::layer_gdn_n(int il, int nt, const int * slots, int C) {
+void Qwen35::layer_gdn_n(int il, int nt, const int * slots, int C, const float *projected) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, H = c.ssm_v_heads, Hk = c.ssm_k_heads, SV = c.ssm_state;
     int r = 0;
@@ -3349,7 +3354,12 @@ void Qwen35::layer_gdn_n(int il, int nt, const int * slots, int C) {
     if (Wm && qkvs_per_ < (size_t) std::max((int) NMAX, (int) VMAX) * Wm->L.N) Wm = nullptr;
     int64_t qst = c.conv_dim(), zst = (int64_t) H * SV;
     float * zp = z_.as<float>();
-    if (Wm) {
+    if (projected) {
+        if (!Wm || slots) throw std::logic_error("invalid preprojected GDN input");
+        qst = zst = Wm->L.N;
+        G9_CK(hipMemcpyAsync(qkvs, projected, (size_t)nt * qst * sizeof(float), hipMemcpyDeviceToDevice, st_));
+        zp = qkvs + c.conv_dim();
+    } else if (Wm) {
         const float * x = xn_.as<float>();
         if (q8_src_ != x) { quantize_q8_1(x, q8_.p, E, nt, st_); q8_src_ = x; }
         mv_q8(*Wm, 0, q8_.p, E / QK8, qkvs, Wm->L.N, nt, st_);
@@ -3398,7 +3408,7 @@ void Qwen35::layer_gdn_n(int il, int nt, const int * slots, int C) {
             Hk, H, c.eps, 1.0f / sqrtf((float) SV), nullptr, qst, zst);
     }
     }
-    out_gdn(il, nt);
+    if (!projected) out_gdn(il, nt);  // otherwise project all lanes together
 }
 
 void Qwen35::layer_gdn_pf(int il, int nt) {
@@ -4103,6 +4113,7 @@ void Qwen35::logits_to_host(float * out) const {
 #include "qwen4_host.inc"
 #include "qwen4_qsa.inc"
 #include "qwen4_batch.inc"
+#include "qwen4_verify_batch.inc"
 #include "qwen4_vision.inc"
 #include "qwen4_ple_checkpoint.inc"
 #include "qwen4_dflash.inc"
