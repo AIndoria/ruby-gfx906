@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <img alt="v2.1.1" src="https://img.shields.io/badge/release-v2.1.1-d4143f">
+  <img alt="v2.1.2" src="https://img.shields.io/badge/release-v2.1.2-d4143f">
   <img alt="gfx906" src="https://img.shields.io/badge/GPU-MI50%20%2F%20MI60%20%2F%20Radeon%20VII-d4143f">
   <img alt="ROCm 7.14" src="https://img.shields.io/badge/ROCm-7.14-informational">
   <img alt="tested on MI50 32 GB" src="https://img.shields.io/badge/tested%20on-1%20or%202%20MI50%2032%20GB-success">
@@ -288,7 +288,7 @@ with a simulated 16 GB limit). Other gfx906 cards should work but are untested.
 
 ## What's next
 
-**Known issues, limits and what's planned** are kept in one place: [issue #24](https://github.com/G0ldd1/ruby-gfx906/issues/24). What 2.1.1 changed is in the [changelog](CHANGELOG.md).
+**Known issues, limits and what's planned** are kept in one place: [issue #24](https://github.com/G0ldd1/ruby-gfx906/issues/24). What each release changed is in the [changelog](CHANGELOG.md).
 
 ## How it works
 
