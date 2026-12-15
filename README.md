@@ -129,61 +129,7 @@ Details: [models/inkling-2-mini](models/inkling-2-mini/README.md).
 Each model folder has the logs and the scripts to reproduce these numbers; every run over time, with its commit
 and notes, is in [bench/](bench/README.md).
 
-## What's in 2.1.1
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/v211-agents-dark.svg">
-  <img alt="New in Ruby 2.1.1: the main chat keeps writing while an agent works. Qwen4-35B-A3B on one MI50, 2.1.0 to 2.1.1: the long reply 21 to 104 tok/s with short chats and 21 to 85 with a 90K-token chat, its longest pause 12.2 to 0.1 s, a short question during a 100K-token prompt 96 to 0.5 s. The agent's own turns take longer, 2.5 to 3.1 s." src="assets/v211-agents-light.svg" width="100%">
-</picture>
-
-2.1.1 builds on the slots from 2.1.0, mainly for coding agents: a main chat with subagents beside it. It isn't finished. The goal is for
-each of them to run as fast as it would alone, and they still slow each other down.
-
-- **A reply keeps going while another slot reads its prompt**, with MTP on. Before, it waited for the whole prompt. One long reply with an
-  agent doing 12 short turns beside it, 2.1.0 against 2.1.1 (Qwen4-35B-A3B UD-Q4_K_XL, one MI50, 190 W):
-
-  | | 2.1.0 | 2.1.1 |
-  |---|--:|--:|
-  | Long reply, short chats | 21 tok/s | **104 tok/s** |
-  | Long reply, 90K-token chat, KV in system RAM | 21 tok/s | **85 tok/s** |
-  | Longest pause of the long reply, short / 90K-token chat | 4.3 / 12.2 s | **0.1 / 0.1 s** |
-  | The agent's own turn, short chats | **2.5 s** | 3.1 s |
-  | The agent's own turn, 90K-token chat | **3.1 s** | 3.8 s |
-  | A short question sent while a 100K-token prompt is read | 96 s | **0.5 s** |
-
-  **The trade-off:** the agent's own turns take longer, because the long reply no longer stops for them. With a 30K-token main chat and three
-  subagents the main chat goes from 9 to 68 tok/s, and a subagent's turn from 8.1 to 10.5 s. `G9_DECODE_SHARE` sets the balance.
-  To try it on your own setup: [docs/agent-benchmark.md](docs/agent-benchmark.md).
-- **One chat is faster with MTP**, with the same replies. Qwen4-35B-A3B: chat 148 -> 157 tok/s, code 195 -> 216, edits
-  231 -> 296. Qwen3.8-27B UD-IQ3_XXS with `--mtp 3`: edits 73 -> 83 tok/s, rewrites 73 -> 81.
-- **Prompts are read faster** (Qwen4): after a restart, with the n-gram table not in RAM yet, 8K tokens in 5.6 s instead of 33.8 s. With the KV
-  in system RAM, a 31K prompt is 9 % faster and a 77K prompt another 2 %.
-- **Two new ways to use two cards**, both optional and off by default: [Two GPUs](#two-gpus).
-- **Long pauses with `--kv-host`:** fixed for chats that fit the pinned memory pool, which all programs on the machine share (about half the RAM).
-  **Known limit:** the part that doesn't fit can still stop replies for seconds, 16.5 s at worst in our tests. Ruby's log says when this
-  applies; a smaller context or fewer slots avoids it.
-
-<details>
-<summary><b>What was new in 2.1.0</b></summary>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/v21-slots-dark.svg">
-  <img alt="New in Ruby 2.1: several chats at once. Qwen4-35B-A3B about 285 tok/s in total with 4 slots and 340 with 8, Inkling 2 Mini 156 with 4, every reply identical to running it alone; going back to a chat in 0.9 s with --chat-resume." src="assets/v21-slots-light.svg" width="100%">
-</picture>
-
-- **Several chats at once, faster and exact.** Qwen4-35B-A3B decodes its slots in batched kernels: about 285 tok/s
-  total with `SLOTS=4` and 340 with `SLOTS=8` on one MI50 (release image, 190 W), every reply identical to running it
-  alone. **Inkling 2 Mini gets slots too** (`SLOTS=4`: 156 tok/s total vs 79 for one chat), images included.
-- **Seeds you can rely on.** A request with a `seed` gives the same text alone, next to other chats, and with MTP on or
-  off. The text for a given seed differs from 2.0.1; temperature 0 is unchanged.
-- **Going back to a chat is instant** (opt-in, Qwen): `--chat-resume MB` keeps the conversations a slot lets go in
-  host RAM, so returning to one restores it instead of reading it again (a 12K-token Qwen4 chat: 13.4 s -> 0.9 s to
-  the first word). `--sys-checkpoint` lets new chats that share a long system prompt and tools skip reading it.
-- **Faster:** Qwen4 prefill +5 % (pp512 1807 tok/s), Inkling decode +6 % (same card, same session as 2.0.1).
-
-</details>
-
-Earlier releases: [Releases](https://github.com/G0ldd1/ruby-gfx906/releases) and the [changelog](CHANGELOG.md).
+What each release changed: [Releases](https://github.com/G0ldd1/ruby-gfx906/releases) and the [changelog](CHANGELOG.md).
 
 ## What Ruby does
 
