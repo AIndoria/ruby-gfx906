@@ -181,6 +181,8 @@ private:
     DevBuf rsj_;                           // row split: both cards' head outputs, joined
     void out_gdn(int il, int nt);          // ssm_out on the GDN heads' q8_1 output (q8b_) -> t_
     void out_gdn_f(int il, int nt);        // the same from fp32 (gn_)
+    bool rs_gdn(int il, float * zp);       // rs_gdn.inc: GDN decode head, column-split, exchange inside (G9_RS_GDN)
+    DevBuf rsg_;                           // its counters and step outputs
     bool rs_out_i8(const std::string & name, const float * x, int kd, int nt, float * out = nullptr);   // out null: t_
     void ffn_dense_rs(int il, int nt, const char * gate, const char * up, const char * down, float * out);   // rsplit27.inc
     const float * rs_draft_head(const float * x);

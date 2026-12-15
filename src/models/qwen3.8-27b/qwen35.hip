@@ -2977,6 +2977,8 @@ void Qwen35::out_attn(int il, int nt) {
     q8_src_ = nullptr;
 }
 
+#include "../qwen4-35b-a3b/rs_gdn.inc"   // G9_RS_GDN: column-split GDN head + fused row-split exchange
+
 void Qwen35::layer_gdn(int il) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, H = c.ssm_v_heads, Hk = c.ssm_k_heads, SV = c.ssm_state;
@@ -2990,6 +2992,7 @@ void Qwen35::layer_gdn(int il) {
     const bool fq8 = Wa.L.type == GGML_TYPE_Q8_0 && Wb.L.type == GGML_TYPE_Q8_0, fbf = Wa.L.type == GGML_TYPE_BF16 && Wb.L.type == GGML_TYPE_BF16,
                ff32 = Wa.L.type == GGML_TYPE_F32 && Wb.L.type == GGML_TYPE_F32;
     if (fuse_ && Wa.L.row && Wb.L.row && (fq8 || fbf || ff32) && SV == 128 && c.ssm_conv <= 8) {
+        if (rs_gdn(il, zp)) return;   // rs_gdn.inc (G9_RS_GDN=0: off)
         const size_t half = (size_t) c.conv_dim() * (c.ssm_conv - 1);
         float * cs = conv_[il].as<float>();
         const int p = n_past_ & 1;
