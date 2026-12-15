@@ -2934,6 +2934,7 @@ void Qwen35::out_gdn(int il, int nt) {
     const DevMat & Wo = M(L(il, "ssm_out.weight"));
     const void * y = q8b_.p;
     if (rs_) {
+        if (rs_out(il, nt, true)) return;
         const int KD = c_.key_dim(), w = KD / 32 * 9;
         part(PGDN);
         comm_->join(ts_rank_, y, w, rsj_.p, 2 * w, w, nt * (c_.ssm_inner / KD), st_);
@@ -2968,6 +2969,7 @@ bool Qwen35::rs_out_i8(const std::string & name, const float * x, int kd, int nt
 void Qwen35::out_attn(int il, int nt) {
     const int K = c_.n_head * c_.head_dim;
     if (!rs_) { mv(L(il, "attn_output.weight"), ao_.as<float>(), K, t_.as<float>(), nt); return; }
+    if (rs_out(il, nt, false)) return;
     if (rs_out_i8(L(il, "attn_output.weight"), ao_.as<float>(), K, nt)) return;
     part(PATT);
     comm_->join(ts_rank_, ao_.p, K, rsj_.p, 2 * K, K, nt, st_);
@@ -4110,5 +4112,6 @@ void Qwen35::logits_to_host(float * out) const {
 #include "qwen4_ple_checkpoint.inc"
 #include "qwen4_dflash.inc"
 #include "rsplit27.inc"
+#include "../qwen4-35b-a3b/rs_out.inc"
 
 } // namespace g9

@@ -187,6 +187,7 @@ private:
     void ffn_dense_rs(int il, int nt, const char * gate, const char * up, const char * down, float * out);   // rsplit27.inc
     const float * rs_draft_head(const float * x);
     void out_attn(int il, int nt);         // attn_output on ao_ -> t_
+    bool rs_out(int il, int nt, bool gdn);   // rs_out.inc (G9_RS_OUT): the output matrix cut across the row split's cards
     bool rs_ = false;                      // row split (G9_RSPLIT; qwen4_rsplit.inc): block outputs are whole on both cards
     DevBuf rs_bar_;                        // its kernels' grid barrier counter, and the next arrival round
     unsigned rs_gen_ = 0;
