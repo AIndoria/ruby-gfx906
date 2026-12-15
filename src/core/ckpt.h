@@ -82,6 +82,7 @@ private:
     struct Item { std::vector<int32_t> prefix; std::string ident; void * vram = nullptr; void * host = nullptr; bool before_tail = false; };
     void discard_from(size_t first_length);
     void * alloc_host();
+    void * take_host(const Item * older_than = nullptr);
     void copy_out(void * dst, hipMemcpyKind k, hipStream_t s);
     void copy_in(const void * src, hipMemcpyKind k, hipStream_t s);
     void sync_all(hipStream_t s);

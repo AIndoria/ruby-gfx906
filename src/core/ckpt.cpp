@@ -61,6 +61,20 @@ void * CheckpointStore::alloc_host() {
     return p;
 }
 
+// a host buffer: a new one, or with the budget spent that of the least recently used host checkpoint, which is dropped (one
+// used after `older_than` is kept). Null: none.
+void * CheckpointStore::take_host(const Item * older_than) {
+    if (void * p = alloc_host()) return p;
+    for (auto it = items_.end(); it != items_.begin();) {
+        if (&*--it == older_than) return nullptr;
+        if (!it->host) continue;
+        void * p = it->host;
+        items_.erase(it);
+        return p;
+    }
+    return nullptr;
+}
+
 void CheckpointStore::save(const std::vector<int32_t> & prefix, hipStream_t s, const std::string & ident, bool before_tail) {
     // Refresh only if the state belongs to the same tokens and image spans.
     for (auto it = items_.begin(); it != items_.end(); ++it)
@@ -78,25 +92,22 @@ void CheckpointStore::save(const std::vector<int32_t> & prefix, hipStream_t s, c
     item.ident = ident;
     item.before_tail = before_tail;
     if (!item.vram && !item.host && free_vram_.empty() && !items_.empty()) {
-        // demote the least recently used VRAM checkpoint to host (or drop it when the host budget is spent)
-        for (auto it = items_.rbegin(); it != items_.rend(); ++it) {
-            if (!it->vram) continue;
-            it->host = alloc_host();
+        // demote the least recently used VRAM checkpoint to host (or drop it when no older one can make room there)
+        for (auto it = items_.end(); it != items_.begin();) {
+            if (!(--it)->vram) continue;
+            it->host = take_host(&*it);
+            free_vram_.push_back(it->vram);
             if (it->host) {
                 G9_CK(hipMemcpyAsync(it->host, it->vram, per_, hipMemcpyDeviceToHost, s));
                 G9_CK(hipStreamSynchronize(s));
-                free_vram_.push_back(it->vram);
                 it->vram = nullptr;
-            } else {
-                free_vram_.push_back(it->vram);
-                items_.erase(std::next(it).base());
-            }
+            } else items_.erase(it);
             break;
         }
     }
     if (!item.vram && !item.host) {
         if (!free_vram_.empty()) { item.vram = free_vram_.back(); free_vram_.pop_back(); }
-        else item.host = alloc_host();
+        else item.host = take_host();
     }
     if (item.vram) {
         copy_out(item.vram, hipMemcpyDeviceToDevice, s);
