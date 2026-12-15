@@ -583,6 +583,7 @@ struct Stamps {
         (void) hipHostFree(h);
     }
 };
+#include "rs_ffn3.inc"   // G9_RS_FFN3: k_ffn3
 } // namespace rs
 
 // src [n][w ints, ss apart] is this rank's half of the rows of dst (ds apart): rank r's half starts at int r w. Both halves -> dst
@@ -726,6 +727,17 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
                          (unsigned *) (scr + rs::SFG), (unsigned *) (scr + rs::SFR), (unsigned long long *) (scr + rs::SRC), ev, ++nl * (unsigned long long) (rs::NE + 1)};
         kern2<<<60, rs::BT, 0, st_>>>(A, S, nt, (int) (C.seq2[r] + 1));
         C.seq2[r] += 2;
+        return true;
+    }
+    static const bool ffn3 = !getenv("G9_RS_FFN3") || atoi(getenv("G9_RS_FFN3"));   // default on; =0: k_ffn
+    if (ffn3) {
+        auto * kern3 = tg == GGML_TYPE_Q8_0 && td == GGML_TYPE_Q8_0 ? rs::k_ffn3<GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>
+                     : tg == GGML_TYPE_Q4_K && td == GGML_TYPE_Q5_K ? rs::k_ffn3<GGML_TYPE_Q4_K, GGML_TYPE_Q5_K>
+                     : tg == GGML_TYPE_Q4_K && td == GGML_TYPE_Q6_K ? rs::k_ffn3<GGML_TYPE_Q4_K, GGML_TYPE_Q6_K>
+                     : tg == GGML_TYPE_Q5_K && td == GGML_TYPE_Q5_K ? rs::k_ffn3<GGML_TYPE_Q5_K, GGML_TYPE_Q5_K>
+                     : rs::k_ffn3<GGML_TYPE_Q5_K, GGML_TYPE_Q6_K>;
+        kern3<<<60, rs::BT, 0, st_>>>(A, nt, rs_gen_ + 1, (int) (C.seq2[r] + 1));   // 60 > rs::RB0: blocks RB0.. run the shared gate + up
+        rs_gen_ += 2; C.seq2[r] += 2;   // two grid barriers
         return true;
     }
     kern<<<60, rs::BT, 0, st_>>>(A, nt, rs_gen_ + 1, (int) (C.seq2[r] + 1));
