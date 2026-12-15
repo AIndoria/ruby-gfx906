@@ -29,7 +29,9 @@ programs have filled the memory. Also needs `--ulimit memlock=-1`.
 **Edits and copies of numbered files** (Qwen4 and Qwen3.8-27B with MTP, same replies), by Bryan Smith
 ([#32](https://github.com/G0ldd1/ruby-gfx906/pull/32), reviewed by Tan-Kayon; [#33](https://github.com/G0ldd1/ruby-gfx906/pull/33)): coding agents show files
 with line numbers, which the edit does not repeat. Ruby now finds the copied lines anyway and drafts from them, and long copies are
-checked without the MTP head. `G9_LOOKUP_STRIP=0`, `G9_LOOKUP_RUN=0`: off.
+checked without the MTP head. One MI50, Qwen4-35B-A3B UD-Q4_K_XL, against 2.1.1 with the other fixes, alternated runs from a cool
+card: edits of numbered files 5 to 13 % faster, other edits 4 %; chat, code and Chinese 1 to 2.5 % slower (the check without the head
+makes copying look faster than it is, so it is picked a little too often; a fix is next). `G9_LOOKUP_STRIP=0`, `G9_LOOKUP_RUN=0`: off.
 
 **Claude Code and dashboards**, by Bryan Smith ([#34](https://github.com/G0ldd1/ruby-gfx906/pull/34)): `/v1/messages` takes `system` and
 `developer` messages, tool references in tool results and `output_config.effort`, and skips Anthropic's server-side tools, which do
