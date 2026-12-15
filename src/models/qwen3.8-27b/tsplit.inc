@@ -65,6 +65,7 @@ struct TsComm {
             G9_CK(hipHostMalloc((void **) &rbuf[r], RS_INTS * 4, fl));
             G9_CK(hipHostMalloc((void **) &rflg[r], RS_FLAGS * 4, fl));
             memset(rflg[r], 0, RS_FLAGS * 4);
+            memset(rbuf[r], 0, RS_INTS * 4);   // k_ffn2's flags live in it
         }
         for (int r = 0; r < 2; ++r) G9_CK(hipHostMalloc((void **) &buf[r], 2 * TS_FLOATS * 4, fl));
         G9_CK(hipHostMalloc((void **) &flags, FLAG_INTS * 4, fl));
