@@ -621,9 +621,12 @@ __global__ void __launch_bounds__(256) k_rs_copy(const int * __restrict__ src, i
         *(int4 *) (dst + (i / w4) * ds + (i % w4) * 4) = *(const int4 *) (src + (i / w4) * ss + (i % w4) * 4);
 }
 
+#include "rs_pf.inc"   // G9_RS_PF: the large exchanges out and in at once
+
 // shares TsComm::sum's buffers, flags and sequence numbers. From G9_RS_DMA KiB (default 128; 0: never) the halves move with
 // the copy engine: a kernel writes host memory at a third of the link's rate
 void TsComm::join(int r, const void * src, int64_t ss, void * dst, int64_t ds, int w, int n, hipStream_t s) {
+    if (rs_pf_join(*this, r, src, ss, dst, ds, w, n, s)) return;
     const int step = (int) (TS_FLOATS / w);
     for (int o = 0; o < n; o += step) {
         const int m = std::min(step, n - o);
