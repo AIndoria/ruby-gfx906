@@ -361,7 +361,8 @@ def page(data, rows):
 def main():
     data = load()
     os.makedirs(OUT, exist_ok=True)
-    for metric in [m for m in METRICS if m in data] + sorted(m for m in data if m not in METRICS):
+    # one chart per metric only on request (CHART_ALL=1): no page shows them, only the headline chart below
+    for metric in ([m for m in METRICS if m in data] + sorted(m for m in data if m not in METRICS)) if os.environ.get("CHART_ALL") else []:
         for theme, t in THEMES.items():
             with open(os.path.join(OUT, f"{metric}-{theme}.svg"), "w", encoding="utf-8", newline="\n") as f:
                 f.write(chart(metric, data[metric], t))

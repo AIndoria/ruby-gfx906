@@ -1,4 +1,4 @@
-# FAQ
+# Ruby FAQ: LLMs on the MI50, MI60, Radeon VII and Radeon Pro VII
 
 Something broken? See [troubleshooting](troubleshooting.md) first.
 
@@ -11,12 +11,13 @@ Something broken? See [troubleshooting](troubleshooting.md) first.
 - [Docker or native?](#docker-or-native)
 - [How were the numbers measured?](#how-were-the-numbers-measured)
 - [How does it compare with llama.cpp?](#how-does-it-compare-with-llamacpp)
+- [How does it compare with other engines?](#how-does-it-compare-with-other-engines)
 
 ## Which model file should I download?
 
 | Card | Model | File |
 |---|---|---|
-| 32 GB | **Qwen4-35B-A3B** | UD-Q4_K_XL, both parts (36 GB on disk: 24.5 GB goes on the GPU, the 11.5 GB of per-layer embeddings stay in system RAM) from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF): 161 tok/s decode with MTP, 2.7x llama.cpp |
+| 32 GB | **Qwen4-35B-A3B** | UD-Q4_K_XL, both parts (36 GB on disk: 24.5 GB goes on the GPU, the 11.5 GB of per-layer embeddings stay in system RAM) from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF): 127 tok/s decode, 2.1x llama.cpp, and 161 with MTP |
 | 16 GB | Qwen3.8-27B | `Qwen3.8-27B-UD-IQ3_XXS.gguf` (11 GB) from [unsloth/Qwen3.8-27B-GGUF](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF), with `--kv q8_0` |
 | 32 GB | Qwen3.8-27B | The same UD-IQ3_XXS, or Q4_K_M (16.6 GB) for a little more quality |
 | 32 GB | Inkling 2 Mini | UD-Q4_K_XL (17.6 GB) |
@@ -115,3 +116,25 @@ before it ships, so the output should match llama.cpp's closely. The speed-ups a
 
 Use llama.cpp for other models, other GPUs, several GPUs or CPU offload. Use Ruby for Qwen4-35B-A3B, Qwen3.8-27B or
 Inkling 2 Mini on one gfx906 card.
+
+## How does it compare with other engines?
+
+On every model Ruby runs, it is faster than llama.cpp on the same card and GGUF file. That is what we have
+measured; we don't claim more. The figures:
+
+| Model | Against | Ruby | Other engine |
+|---|---|--:|--:|
+| Qwen4-35B-A3B UD-Q4_K_XL | upstream llama.cpp, decode, same session | 127.2 tok/s (161 with MTP) | 59.9 tok/s |
+| Qwen4-35B-A3B UD-Q4_K_XL | upstream llama.cpp, prefill 512, same session | 1807 tok/s | 1150 tok/s |
+| Qwen3.8-27B UD-IQ3_XXS | llama.cpp-gfx906 (mi50-playground kernels), decode | 38.9 tok/s (57.6 with MTP) | 30.3 tok/s |
+| Inkling 2 Mini UD-Q4_K_XL | upstream llama.cpp, decode | 84.1 tok/s | 28.1 tok/s |
+
+The 161 tok/s with MTP is against llama.cpp without speculative decoding. Users have measured both with MTP: on two
+Radeon Pro VII, Ruby 114-120 tok/s against llama.cpp's 57-58 ([#22](https://github.com/G0ldd1/ruby-gfx906/issues/22));
+on one MI50 with a GSQ-RCO IQ3_XXS file, Ruby 128.5 against 71.0, but there llama.cpp's prefill was faster
+([#23](https://github.com/G0ldd1/ruby-gfx906/discussions/23)). llama.cpp is also faster on a first image request while Ruby's vision encoder runs on the CPU (its default).
+
+Not measured yet on the same card and file: Strata, the vLLM forks for gfx906, other llama.cpp builds for gfx906
+(such as iacopPBK's fork and sixvolts' furnace) and reinstinct. Some of them publish Qwen4-35B-A3B figures from their
+own setups; until we run them side by side we make no claim either way. If you have numbers from one of them on your card, please post them in
+[Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions/2).

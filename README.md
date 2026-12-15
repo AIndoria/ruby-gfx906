@@ -5,10 +5,10 @@
   </picture>
 </p>
 
-<h3 align="center">An LLM inference engine for AMD gfx906 GPUs (MI50, MI60, Radeon VII).</h3>
+<h1 align="center">Ruby: an LLM inference engine for AMD MI50, MI60, Radeon VII and Radeon Pro VII (gfx906)</h1>
 
 <p align="center">
-  <a href="docs/quickstart.md"><b>Quickstart</b></a> · <a href="#speed">Speed</a> ·
+  <a href="docs/quickstart.md"><b>Quickstart</b></a> · <a href="#speed-on-the-mi50">Speed</a> ·
   <a href="docs/architecture.md">Architecture</a> · <a href="docs/env.md">Settings</a> ·
   <a href="https://github.com/G0ldd1/ruby-gfx906/discussions">Discussions</a>
 </p>
@@ -24,6 +24,12 @@
 </p>
 
 ---
+
+On one AMD Instinct MI50 32 GB (gfx906, Vega 20), Ruby runs Qwen4-35B-A3B UD-Q4_K_XL at 157 tok/s in chat, 216 in
+code and 296 in edits with MTP speculative decoding, and reads a 512-token prompt at 1786 tok/s, on the same card and
+GGUF file as the llama.cpp figures in the table below. Without MTP it decodes at 127 tok/s, 2.1x llama.cpp. It loads
+the same GGUF files as llama.cpp and ships as one Docker image with an OpenAI-compatible server. How we measured, and which engines we have not compared against yet:
+[FAQ](docs/faq.md#how-does-it-compare-with-other-engines).
 
 Ruby runs GGUF models on gfx906 with its own GPU kernels: native-quant matvecs, int8 prefill GEMMs, fused Gated
 DeltaNet layers, split-K attention and MTP speculative decoding. It repacks the weights losslessly at load and serves
@@ -57,7 +63,7 @@ tokens with the KV cache in host RAM. Details: [Qwen4-35B-A3B](models/qwen4-35b-
   <img alt="New in Ruby 2.0: images and video for Qwen4-35B-A3B and Qwen3.8-27B, image_url and video_url, an opt-in GPU vision encoder." src="assets/v2-vision-light.svg" width="100%">
 </picture>
 
-## Speed
+## Speed on the MI50
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="bench/charts/headline-dark.svg">
@@ -84,7 +90,7 @@ Quality is the mean KL divergence against llama.cpp's own output (0 is identical
 
 Against upstream llama.cpp (54 to 60 tok/s decode). Prefill is Ruby 2.1 (cool card, release image) for IQ2_M, IQ3_XXS, IQ4_XS and Q4_K_XL, and 2.0 for the other three. Sizes are both file parts; the per-layer embeddings part stays
 in system RAM. Quality in brackets is llama.cpp's own noise (its default batch against batch 1); every quant is within it. Context to 1M tokens, logs, and the memory table:
-[models/qwen4-35b-a3b](models/qwen4-35b-a3b).
+[models/qwen4-35b-a3b](models/qwen4-35b-a3b/README.md).
 
 </details>
 
@@ -102,7 +108,7 @@ Against llama.cpp-gfx906 (llama.cpp with the gfx906 kernels from
 [mi50-playground](https://github.com/G0ldd1/mi50-playground)); its MTP drafts nothing on this file, so its plain
 decode (30.3 tok/s) is the comparison. An 8K prompt, sustained, prefills at 289 tok/s (1.50×) on UD-IQ3_XXS. MTP speed depends on the text: the number above is a prose prompt; a code
 prompt gives 55.1. ¹ Measured on development builds (2026-11-30 to 12-02) against llama.cpp-gfx906 numbers from an
-earlier session. Details: [models/qwen3.8-27b](models/qwen3.8-27b); fine-tunes: [docs/fine-tunes.md](docs/fine-tunes.md).
+earlier session. Details: [models/qwen3.8-27b](models/qwen3.8-27b/README.md); fine-tunes: [docs/fine-tunes.md](docs/fine-tunes.md).
 
 </details>
 
@@ -116,7 +122,7 @@ earlier session. Details: [models/qwen3.8-27b](models/qwen3.8-27b); fine-tunes: 
 
 Against upstream llama.cpp (28.1 tok/s decode). ¹ Ruby on a development build (2026-12-02), llama.cpp not measured
 with it. ² A 1.5K-token prompt. Inkling has no MTP head. Fine-tunes: [docs/fine-tunes.md](docs/fine-tunes.md).
-Details: [models/inkling-2-mini](models/inkling-2-mini).
+Details: [models/inkling-2-mini](models/inkling-2-mini/README.md).
 
 </details>
 
@@ -249,7 +255,7 @@ streams the reply, shows the speed after each one, attaches files, pictures and 
 model tools for the folder it runs in; nothing that writes or runs anything happens before you say `y`. It works with
 any OpenAI-compatible server or Anthropic's API too. See [harness/](harness/README.md).
 
-## Quickstart
+## Quickstart: Docker on an MI50, MI60 or Radeon VII
 
 ```bash
 docker pull ghcr.io/g0ldd1/ruby-gfx906:latest
@@ -264,7 +270,7 @@ also runs on its own against any OpenAI-compatible server or Anthropic's API ([h
 For Qwen4-35B-A3B, put both parts of the file in `~/models` and set `MODEL` to the first
 (`Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf`); it needs about 12 GB of free system RAM besides the GPU. For
 faster MTP, also put the new MTP head file in the same folder: Ruby picks it up by itself (see
-[docs/mtp-head.md](docs/mtp-head.md); download location to be announced).
+[docs/mtp-head.md](docs/mtp-head.md); download: [Goldd1/Qwen4-35B-A3B-MTP-GGUF](https://huggingface.co/Goldd1/Qwen4-35B-A3B-MTP-GGUF) on Hugging Face).
 
 Then point any OpenAI client at `http://127.0.0.1:8080/v1`. The prebuilt image runs on any x86-64 CPU with AVX. To
 tune the CPU side (tokenizer, sampler, image encoder) for your own CPU, build it instead: `docker build -t ruby .` in
@@ -282,9 +288,9 @@ ninja -C build g9-server
 build/bin/g9-server Qwen3.8-27B-UD-IQ3_XXS.gguf --mtp 1
 ```
 
-**Hardware:** developed and tested on one and two Instinct MI50 32 GB. A 16 GB card runs Qwen3.8-27B at IQ3_XXS with
+**Hardware:** developed and tested on one and two Instinct MI50 32 GB; a user runs it on two Radeon Pro VII 16 GB ([#22](https://github.com/G0ldd1/ruby-gfx906/issues/22)). A 16 GB card runs Qwen3.8-27B at IQ3_XXS with
 about 38K of context (`--kv q8_0`); two 16 GB cards run Qwen4-35B-A3B UD-Q4_K_XL with the layer split (both checked
-with a simulated 16 GB limit). Other gfx906 cards should work but are untested.
+with a simulated 16 GB limit). The MI60 and Radeon VII have the same chip but are untested; results are welcome in Discussions.
 
 ## What's next
 
