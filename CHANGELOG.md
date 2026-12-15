@@ -2,6 +2,40 @@
 
 Ruby 2.1: see the [release notes](https://github.com/G0ldd1/ruby-gfx906/releases) and the README.
 
+## 2.1.2
+
+Bug fixes, most of them from the community. The GPU code is the same as in 2.1.1, and so are the replies.
+
+**A stopped reply frees the card at once**, by glock2how ([#31](https://github.com/G0ldd1/ruby-gfx906/pull/31)). When a client
+left while its long prompt was being read, Ruby read the prompt to the end for nobody. It now stops within a second, on
+the OpenAI, Ollama and Anthropic endpoints, and a request that was still waiting is dropped. The chat keeps what it had from before.
+One MI50, Qwen4-35B-A3B, prompts of up to 49K tokens left 0.35 to 1.5 s in: the card is free again after
+0.6 to 0.7 s. Before, it took 26 to 35 s.
+
+**Long chats stay in memory** ([#35](https://github.com/G0ldd1/ruby-gfx906/issues/35), reported by aCarr0t). With the checkpoint
+memory full, Ruby threw away the newest checkpoint instead of the oldest, so a chat could be read again in full on every turn.
+
+**A prompt read that fails no longer spoils the next reply** in the same slot.
+
+**`--kv-host` without the long pauses.** The part of a host KV cache that did not fit the driver's pool of pinned memory could be moved by
+Linux, and the driver stopped the GPU each time. The server now pins that part itself. In Docker this needs `--ulimit memlock=-1`;
+the log says so when it is missing. One MI50, two slots of 256K, 13.3 GB outside the pool,
+while another program kept filling and fragmenting the memory, two runs each of about 170 s: the GPU stood still for 74 s
+of each run before, and for 0.1 s or less now. `G9_KV_HOST_PIN=0`: off.
+
+**The n-gram table can stay in RAM** (`G9_PLE_LOCK=1`, opt-in, Qwen4, 11.5 GB): no prompt waits for the disk again after other
+programs have filled the memory. Also needs `--ulimit memlock=-1`.
+
+**Edits and copies of numbered files** (Qwen4 and Qwen3.8-27B with MTP, same replies), by Bryan Smith
+([#32](https://github.com/G0ldd1/ruby-gfx906/pull/32), reviewed by Tan-Kayon; [#33](https://github.com/G0ldd1/ruby-gfx906/pull/33)): coding agents show files
+with line numbers, which the edit does not repeat. Ruby now finds the copied lines anyway and drafts from them, and long copies are
+checked without the MTP head. `G9_LOOKUP_STRIP=0`, `G9_LOOKUP_RUN=0`: off.
+
+**Claude Code and dashboards**, by Bryan Smith ([#34](https://github.com/G0ldd1/ruby-gfx906/pull/34)): `/v1/messages` takes `system` and
+`developer` messages, tool references in tool results and `output_config.effort`, and skips Anthropic's server-side tools, which do
+not exist here (the log names them). `GET /slots` shows what each slot is doing, in llama-server's format, and counts up while a
+prompt is read.
+
 ## 2.1.1
 
 **One chat on two cards** (`G9_RSPLIT=0,1`, opt-in, Qwen4-35B-A3B): both cards work on every token, and one chat is now
