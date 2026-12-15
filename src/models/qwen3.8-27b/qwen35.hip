@@ -2268,6 +2268,7 @@ struct DevScope {   // run allocations on card d (-1: the current card), then sw
 
 #include "tsplit.inc"
 #include "../qwen4-35b-a3b/qwen4_rsplit.inc"
+#include "../qwen4-35b-a3b/rs_mtp.inc"
 
 bool Qwen35::ts_fan() const { return ts_ && !ts_->inside; }
 
@@ -3141,7 +3142,7 @@ void Qwen35::ffn_dense(int il, int nt, const char * gate, const char * up, const
 void Qwen35::layer_moe(int il, int nt) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, F = c.expert_ff, K = c.n_expert_used, NE = c.n_expert, nz = nt * K;
-    const bool rs = rs_ && il < c.n_layer;   // row split: this card's half of the routed experts' rows
+    const bool rs = rs_ && (il < c.n_layer || rs_mtp_moe(il));   // row split: this card's half of the routed experts' rows (rs_mtp.inc: the MTP block's too)
     if (rs && nt <= mv_cols_) {
         if (!q4_moe_rs(il, nt)) throw std::runtime_error("row split: these expert types are not supported");
         return;
@@ -3870,7 +3871,10 @@ void Qwen35::commit(int a) {
 }
 
 const float * Qwen35::mtp(const float * h, const int32_t * toks, int n, int pos0, bool want_logits, const float * embd) {
-    if (ts_fan()) return ts_run([=, v = mtp_vocab](Qwen35 & r) { r.mtp_vocab = v; return r.mtp(h, toks, n, pos0, want_logits, embd); });
+    if (ts_fan()) {
+        rs_mtp_tag(h); const rsm::Scope rs_mtp_clear;   // rs_mtp.inc
+        return ts_run([=, v = mtp_vocab](Qwen35 & r) { r.mtp_vocab = v; return r.mtp(h, toks, n, pos0, want_logits, embd); });
+    }
     const QwenConfig & c = c_;
     const int E = c.n_embd, il = c.n_layer;
     if (c.qwen4) return q4_mtp(h, toks, n, pos0, want_logits, embd);

@@ -205,6 +205,9 @@ private:
     template <class F> auto ts_run(F f);   // f(rank 1) on the worker thread, f(*this) here
     void ts_sum(float * x, size_t n);      // the two ranks' partial block outputs, added (no-op without tensor split)
     const float * ts_h(const float * h, size_t n);   // the MTP head's input: rank 0's rows, on both ranks
+    void rs_mtp_tag(const float * h);                // rs_mtp.inc (G9_RS_MTP): the MTP head on the row split
+    const float * rs_mtp_h(const float * h, size_t n);
+    bool rs_mtp_moe(int il) const;
     DevBuf ts_hin_;
 
     std::unique_ptr<DFlash2> dfl_;
