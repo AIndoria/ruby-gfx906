@@ -3816,16 +3816,18 @@ std::vector<StateRegion> Qwen35::state_regions() {
     return r;
 }
 
+// layer split: each layer's rows on its own card, copied on that card's stream (as state_regions)
 std::vector<StateRegion> Qwen35::seq_regions(int n) {
     std::vector<StateRegion> r;
-    if (kvh_ || split_ || ts_ || q4_pool_pos_.p || n < 0 || n > o_.n_ctx) return r;
+    if (kvh_ || ts_ || q4_pool_pos_.p || n < 0 || n > o_.n_ctx) return r;
+    auto sv = [&](size_t il) -> hipStream_t { return split_ && (int) il < split_ ? far_st() : nullptr; };
     const size_t kb = (size_t) n * c_.n_head_kv * kv_rb_;
     for (size_t il = 0; il < kv_k_.size(); ++il)
-        if (kv_k_[il].p) { r.push_back({kv_k_[il].p, kb}); r.push_back({kv_v_[il].p, kb}); }
+        if (kv_k_[il].p) { r.push_back({kv_k_[il].p, kb, sv(il)}); r.push_back({kv_v_[il].p, kb, sv(il)}); }
     if (idx_on_) {
         const size_t DI = c_.idx_dim, P = c_.idx_pool;
-        for (size_t il = 0; il < ik_.size(); ++il) if (ik_[il].p) r.push_back({ik_[il].p, (size_t) n * DI * 2});
-        for (size_t il = 0; il < ip_.size(); ++il) if (ip_[il].p) r.push_back({ip_[il].p, (size_t) n / P * DI * 2});
+        for (size_t il = 0; il < ik_.size(); ++il) if (ik_[il].p) r.push_back({ik_[il].p, (size_t) n * DI * 2, sv(il)});
+        for (size_t il = 0; il < ip_.size(); ++il) if (ip_[il].p) r.push_back({ip_[il].p, (size_t) n / P * DI * 2, sv(il)});
     }
     return r;
 }

@@ -358,7 +358,9 @@ public:
         m_->use_slot(0);
         if (chat_resume_mb > 0) {   // the KV rows must be plain prefixes on one card, the state copied on the model's stream
             bool one_card = !m_->seq_regions(1).empty();
-            for (auto & r : m_->state_regions()) one_card = one_card && !r.s;
+            // G9_SPLIT_RESUME (default 1): a layer split too, each card's rows and state on that card's stream
+            const bool split_ok = m_->split() && !m_->tsplit() && (!getenv("G9_SPLIT_RESUME") || atoi(getenv("G9_SPLIT_RESUME")) != 0);
+            if (!split_ok) for (auto & r : m_->state_regions()) one_card = one_card && !r.s;
             if (one_card) {
                 arch_ = std::make_unique<ConvArchive>(chat_resume_mb << 20, S_[0].ck->bytes_per_checkpoint());
                 fprintf(stderr, "g9-server: chat resume: up to %zu MB of host RAM for conversations slots let go (%.0f MB state a checkpoint)\n",
