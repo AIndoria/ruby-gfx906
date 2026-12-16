@@ -112,7 +112,7 @@ Ruby has no CPU or system RAM offload: the weights, the KV cache and the work bu
 - Cause: the file is not Qwen3.8-27B (`qwen35`) or Inkling 2 Mini (`inkling2`). Ruby v1.0 runs only these two
   architectures and their fine-tunes.
 - Fix: check with `g9-info MODEL.gguf`; its second line names the architecture. For other models, use llama.cpp.
-  You can ask for a model with a model request issue.
+  You can ask for a model in [Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions/new?category=ideas).
 
 **`v4: unsupported type X`**, **`mv_q8: no kernel for X`**, **`dq8: type X`** or **`dq_f16: type X`**
 
