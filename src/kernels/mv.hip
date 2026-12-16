@@ -968,4 +968,8 @@ bool mv_q8_ids(const DevMat & W, const int * ids, int nz, const void * y, int64_
     }
 }
 
+#define G9_RS_FOLD_MV_TU
+#include "../models/qwen4-35b-a3b/rs_fold.inc"   // G9_RS_FOLD: the row split join folded into k_mv_fast
+#undef G9_RS_FOLD_MV_TU
+
 } // namespace g9

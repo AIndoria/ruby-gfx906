@@ -95,6 +95,133 @@ __global__ void __launch_bounds__(256) k_q4_router_b(const float * __restrict__ 
     }
 }
 
+// G9_D3_RTB (default 0, slower in micro 1216-113527: 17.1 -> 19.7 us a launch): k_q4_router_b's numbers, bit for bit, with less waiting (k_q4_router_d3's changes, for 2..8
+// columns). Row blocks: the wave index in an SGPR (readfirstlane); the row's 8 float4 and column 0's 8 float4 of x issued
+// together (sched_barrier), and column t + 1's x loads issued before column t's sums (k_q4_router_b waited one L2 round
+// trip a column); the sums, butterfly and stores unchanged. Route blocks: wave 0 alone (waves 1..3 leave at once), lane
+// 0 waits and counts as before, then k_q4_router_d3's one-wave route (no barrier, no LDS; block_max / block_sum as the
+// four waves' butterflies combined in wave order; the top-K unchanged). Same grid, arguments and counters (q4_rb_cnt).
+// G9_D3_RTB unset or 0: k_q4_router_b.
+__global__ void __launch_bounds__(256) k_q4_router_b_d3(const float * __restrict__ W, const float * __restrict__ x, int N, float * lg, int K,
+        float scale, const float * __restrict__ ws, int * __restrict__ ids, float * __restrict__ wts, float * __restrict__ sg, int nrb, int nt) {
+    const int w = __builtin_amdgcn_readfirstlane(threadIdx.x / 64), l = threadIdx.x % 64;
+    if ((int) blockIdx.x < nrb) {
+        const int n = blockIdx.x * 4 + w;
+        const float * wr = n < N ? W + (int64_t) n * Q4_E : (n == N ? ws : nullptr);
+        if (wr) {
+            const float4 * w4 = (const float4 *) wr;
+            float4 a4[Q4_E / 256], b4[Q4_E / 256];
+#pragma unroll
+            for (int k = 0; k < Q4_E / 256; ++k) a4[k] = w4[k * 64 + l];
+            {
+                const float4 * x4 = (const float4 *) x;
+#pragma unroll
+                for (int k = 0; k < Q4_E / 256; ++k) b4[k] = x4[k * 64 + l];
+            }
+            __builtin_amdgcn_sched_barrier(0);
+            for (int t = 0; t < nt; ++t) {
+                float4 c4[Q4_E / 256];   // column t + 1's x, in flight during column t's sums
+                if (t + 1 < nt) {
+                    const float4 * x4 = (const float4 *) (x + (int64_t) (t + 1) * Q4_E);
+#pragma unroll
+                    for (int k = 0; k < Q4_E / 256; ++k) c4[k] = x4[k * 64 + l];
+                }
+                __builtin_amdgcn_sched_barrier(0);
+                float a = 0.0f;
+#pragma unroll
+                for (int k = 0; k < Q4_E / 256; ++k) { a += a4[k].x * b4[k].x; a += a4[k].y * b4[k].y; a += a4[k].z * b4[k].z; a += a4[k].w * b4[k].w; }
+#pragma unroll
+                for (int o = 32; o > 0; o >>= 1) a += __shfl_xor(a, o, 64);
+                if (l == 0) {
+                    if (n < N) lg[(int64_t) t * N + n] = a;
+                    else sg[t] = 1.0f / (1.0f + expf(-a));
+                }
+#pragma unroll
+                for (int k = 0; k < Q4_E / 256; ++k) b4[k] = c4[k];
+            }
+        }
+        __threadfence();
+        __syncthreads();
+        if (threadIdx.x == 0) atomicAdd(&q4_rb_cnt[0], 1u);
+        return;
+    }
+    if (w != 0) return;
+    const int t = blockIdx.x - nrb;
+    if (l == 0) {
+        while (__hip_atomic_load(&q4_rb_cnt[0], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < (unsigned) nrb) __builtin_amdgcn_s_sleep(1);
+        if (atomicAdd(&q4_rb_cnt[1], 1u) == (unsigned) nt - 1) { atomicExch(&q4_rb_cnt[1], 0u); atomicExch(&q4_rb_cnt[0], 0u); }
+    }
+    __threadfence();
+    // k_moe_route2's body in one wave (k_q4_router_d3's): lane l, slot j is k_q4_router_b's thread e = l + 64 j
+    const float * lgt = lg + (int64_t) t * N;
+    ids += t * K; wts += t * K;
+    float lv[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) lv[j] = l + 64 * j < N ? __hip_atomic_load(lgt + l + 64 * j, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) : -INFINITY;
+    float mx;
+    {   // block_max<256>
+        float wm[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float v = lv[j];
+#pragma unroll
+            for (int o = 32; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor(v, o, 64));
+            wm[j] = v;
+        }
+        mx = wm[0];
+#pragma unroll
+        for (int j = 1; j < 4; ++j) mx = fmaxf(mx, wm[j]);
+    }
+    float ex[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) ex[j] = l + 64 * j < N ? expf(lv[j] - mx) : 0.0f;
+    float sm;
+    {   // block_sum<256>
+        float wsum[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float v = ex[j];
+#pragma unroll
+            for (int o = 32; o > 0; o >>= 1) v += __shfl_xor(v, o, 64);
+            wsum[j] = v;
+        }
+        sm = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sm += wsum[j];
+    }
+    const int e = l;
+    {
+        float kv[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) { const float p = ex[j] * (1.0f / sm); kv[j] = l + 64 * j < N ? p : -INFINITY; }
+        int myid = 0; float myw = 0.0f, s = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            float bv = kv[0]; int bj = 0;
+#pragma unroll
+            for (int j = 1; j < 4; ++j) if (kv[j] > bv) { bv = kv[j]; bj = j; }
+            float m = bv;
+            m = fmaxf(m, __int_as_float(q4_dppi<0xB1>(__float_as_int(m))));
+            m = fmaxf(m, __int_as_float(q4_dppi<0x4E>(__float_as_int(m))));
+            m = fmaxf(m, __int_as_float(q4_dppi<0x141>(__float_as_int(m))));
+            m = fmaxf(m, __int_as_float(q4_dppi<0x140>(__float_as_int(m))));
+            const int mi = __float_as_int(m);
+            const float mx2 = fmaxf(fmaxf(__int_as_float(__builtin_amdgcn_readlane(mi, 0)), __int_as_float(__builtin_amdgcn_readlane(mi, 16))),
+                                    fmaxf(__int_as_float(__builtin_amdgcn_readlane(mi, 32)), __int_as_float(__builtin_amdgcn_readlane(mi, 48))));
+            int bi = 0x7fffffff;
+            if (mx2 != -INFINITY) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const unsigned long long msk = __ballot(bv == mx2 && bj == j);
+                    if (msk) { const int ln = __ffsll((long long) msk) - 1; bi = ln + 64 * j; if (e == ln) kv[j] = -INFINITY; break; }
+                }
+            }
+            if (e == k) { myid = bi; myw = mx2; }
+            s += mx2;
+        }
+        if (e < K) { ids[e] = myid; wts[e] = myw / fmaxf(s, 6.103515625e-5f) * scale; }
+    }
+}
+
 // ---------------------------------------------------------------- hc mixer down half for B columns (G9_HC_B, default on)
 // k_q4_hcdown<3, C> / k_q4_hcup<12, C> run each column's chain (norm, q8_1, barrier, dot, barrier) one column after the
 // other inside a block (B = 8: ~27 + 27 us a mixer, 81 mixers a step; hcup at 168 VGPRs is one block a CU). Here:

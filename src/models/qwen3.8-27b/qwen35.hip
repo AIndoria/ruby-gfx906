@@ -2268,6 +2268,8 @@ struct DevScope {   // run allocations on card d (-1: the current card), then sw
 
 #include "tsplit.inc"
 #include "../qwen4-35b-a3b/qwen4_rsplit.inc"
+#include "../qwen4-35b-a3b/rs_mtp.inc"
+#include "../qwen4-35b-a3b/rs_fold.inc"
 
 bool Qwen35::ts_fan() const { return ts_ && !ts_->inside; }
 
@@ -2647,7 +2649,8 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         for (int il = 0; il < c.n_layer; ++il)
             if (c.is_recr[il]) { G9_CK(hipSetDevice(ts_dev_)); (void) q4_qkvz_mat(il); G9_CK(hipSetDevice(p.ts_dev_)); (void) p.q4_qkvz_mat(il); break; }
         G9_CK(hipSetDevice(ts_dev_));
-        ts_->worker = std::make_unique<TsWorker>(p.ts_dev_);
+        static const bool bal = rs_ && (getenv("G9_RS_BAL") && atoi(getenv("G9_RS_BAL")) != 0);   // tsplit.inc: TsWorker
+        ts_->worker = std::make_unique<TsWorker>(p.ts_dev_, bal);
     }
     reset();   // tensor split: after the peer and its worker exist (reset fans out to both halves)
 }
@@ -2934,8 +2937,10 @@ void Qwen35::out_gdn(int il, int nt) {
     const DevMat & Wo = M(L(il, "ssm_out.weight"));
     const void * y = q8b_.p;
     if (rs_) {
+        if (rs_out(il, nt, true)) return;
         const int KD = c_.key_dim(), w = KD / 32 * 9;
         part(PGDN);
+        if (rs_fold_gdn(*comm_, ts_rank_, Wo, y, w, nt * (c_.ssm_inner / KD), rsj_.p, t_.as<float>(), nt, st_)) return;   // G9_RS_FOLD
         comm_->join(ts_rank_, y, w, rsj_.p, 2 * w, w, nt * (c_.ssm_inner / KD), st_);
         part(PJOIN);
         y = rsj_.p;
@@ -2968,14 +2973,18 @@ bool Qwen35::rs_out_i8(const std::string & name, const float * x, int kd, int nt
 void Qwen35::out_attn(int il, int nt) {
     const int K = c_.n_head * c_.head_dim;
     if (!rs_) { mv(L(il, "attn_output.weight"), ao_.as<float>(), K, t_.as<float>(), nt); return; }
+    if (rs_out(il, nt, false)) return;
     if (rs_out_i8(L(il, "attn_output.weight"), ao_.as<float>(), K, nt)) return;
     part(PATT);
+    if (rs_fold_attn(*comm_, ts_rank_, M(L(il, "attn_output.weight")), ao_.as<float>(), K, q8_.p, t_.as<float>(), nt, st_)) { q8_src_ = nullptr; return; }   // G9_RS_FOLD
     comm_->join(ts_rank_, ao_.p, K, rsj_.p, 2 * K, K, nt, st_);
     part(PJOIN);
     q8_src_ = nullptr;
     mv(L(il, "attn_output.weight"), rsj_.as<float>(), 2 * (int64_t) K, t_.as<float>(), nt);
     q8_src_ = nullptr;
 }
+
+#include "../qwen4-35b-a3b/rs_gdn.inc"   // G9_RS_GDN: column-split GDN head + fused row-split exchange
 
 void Qwen35::layer_gdn(int il) {
     const QwenConfig & c = c_;
@@ -2990,6 +2999,7 @@ void Qwen35::layer_gdn(int il) {
     const bool fq8 = Wa.L.type == GGML_TYPE_Q8_0 && Wb.L.type == GGML_TYPE_Q8_0, fbf = Wa.L.type == GGML_TYPE_BF16 && Wb.L.type == GGML_TYPE_BF16,
                ff32 = Wa.L.type == GGML_TYPE_F32 && Wb.L.type == GGML_TYPE_F32;
     if (fuse_ && Wa.L.row && Wb.L.row && (fq8 || fbf || ff32) && SV == 128 && c.ssm_conv <= 8) {
+        if (rs_gdn(il, zp)) return;   // rs_gdn.inc (G9_RS_GDN=0: off)
         const size_t half = (size_t) c.conv_dim() * (c.ssm_conv - 1);
         float * cs = conv_[il].as<float>();
         const int p = n_past_ & 1;
@@ -3141,7 +3151,7 @@ void Qwen35::ffn_dense(int il, int nt, const char * gate, const char * up, const
 void Qwen35::layer_moe(int il, int nt) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, F = c.expert_ff, K = c.n_expert_used, NE = c.n_expert, nz = nt * K;
-    const bool rs = rs_ && il < c.n_layer;   // row split: this card's half of the routed experts' rows
+    const bool rs = rs_ && (il < c.n_layer || rs_mtp_moe(il));   // row split: this card's half of the routed experts' rows (rs_mtp.inc: the MTP block's too)
     if (rs && nt <= mv_cols_) {
         if (!q4_moe_rs(il, nt)) throw std::runtime_error("row split: these expert types are not supported");
         return;
@@ -3379,10 +3389,12 @@ void Qwen35::layer_gdn_n(int il, int nt, const int * slots, int C) {
         // k_gdn_head_n's steps spread over more blocks, as a prompt chunk's: 1-3 a block a (head, token), the recurrence 8 blocks a
         // head, the norm a block a (head, token). Same sums; the state and the conv window stay for k_gdn_commit
         float * ks = g, * vs = g + NM * Hk * SV, * gs = g + NM * (Hk * SV + H * SV), * qs = gpf_.as<float>(), * so = qs + (size_t) nt * c.key_dim();
+        if (rs_gdn_ver2(il, nt, qkvs, qst, ks, vs, gs, zp, zst)) return;   // rs_gdn.inc (G9_RS_GDN=1)
         auto * pre = (ff32 ? k_gdn_pf_pre<128, 2> : fbf ? k_gdn_pf_pre<128, 1> : k_gdn_pf_pre<128, 0>);
         pre<<<dim3(H, nt), 512, 0, st_>>>(nt, (const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0), E / 32, (int64_t) Wa.L.row_bytes,
             Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkvs, c.conv_dim(), conv_[il].as<float>() + (n_past_ & 1) * half,
             Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), qs, ks, vs, gs, Hk, H, c.eps, nullptr, qst);
+        if (rs_gdn_ver(il, nt, qs, ks, vs, gs, zp, zst)) return;   // rs_gdn.inc (G9_RS_GDN=1)
         k_gdn_pf_scan_c<128, 256, 8, true><<<dim3(H, 8), 256, 0, st_>>>(nt, ssm_[il].as<float>(), qs, ks, vs, gs, so, Hk, H, 1.0f / sqrtf((float) SV), false);
         k_gdn_pf_post<128><<<dim3(H, nt), 128, 0, st_>>>(so, zp, Vv(L(il, "ssm_norm.weight")), gn_.as<float>(), (block_q8_1 *) q8b_.p, H, c.eps, zst);
     } else {
@@ -3856,6 +3868,7 @@ void Qwen35::commit(int a) {
     if (a < 1 || a > last_n_) throw std::runtime_error("qwen35: commit count");
     const int64_t half = (int64_t) c.conv_dim() * (c.ssm_conv - 1);
     auto run = [&](const DevBuf & cl, int nr) {
+        if (nr > 0 && rs_gdn_commit(cl, nr, a)) return;   // rs_gdn.inc (G9_RS_GDN=1)
         if (nr > 0)
             k_gdn_commit<128><<<dim3(c.ssm_v_heads, nr), 512, 0, st_>>>((const GdnCommitL *) cl.p, a, c.conv_dim(), c.ssm_conv, c.key_dim(),
                 half, n_past_ & 1, (n_past_ + a) & 1, c.ssm_k_heads, c.ssm_v_heads, qst_ > 0 ? qst_ : (int64_t) c.conv_dim());
@@ -3870,7 +3883,10 @@ void Qwen35::commit(int a) {
 }
 
 const float * Qwen35::mtp(const float * h, const int32_t * toks, int n, int pos0, bool want_logits, const float * embd) {
-    if (ts_fan()) return ts_run([=, v = mtp_vocab](Qwen35 & r) { r.mtp_vocab = v; return r.mtp(h, toks, n, pos0, want_logits, embd); });
+    if (ts_fan()) {
+        rs_mtp_tag(h); const rsm::Scope rs_mtp_clear;   // rs_mtp.inc
+        return ts_run([=, v = mtp_vocab](Qwen35 & r) { r.mtp_vocab = v; return r.mtp(h, toks, n, pos0, want_logits, embd); });
+    }
     const QwenConfig & c = c_;
     const int E = c.n_embd, il = c.n_layer;
     if (c.qwen4) return q4_mtp(h, toks, n, pos0, want_logits, embd);
@@ -4107,5 +4123,6 @@ void Qwen35::logits_to_host(float * out) const {
 #include "qwen4_ple_checkpoint.inc"
 #include "qwen4_dflash.inc"
 #include "rsplit27.inc"
+#include "../qwen4-35b-a3b/rs_out.inc"
 
 } // namespace g9

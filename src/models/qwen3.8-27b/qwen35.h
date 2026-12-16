@@ -181,10 +181,16 @@ private:
     DevBuf rsj_;                           // row split: both cards' head outputs, joined
     void out_gdn(int il, int nt);          // ssm_out on the GDN heads' q8_1 output (q8b_) -> t_
     void out_gdn_f(int il, int nt);        // the same from fp32 (gn_)
+    bool rs_gdn(int il, float * zp);       // rs_gdn.inc: GDN decode head, column-split, exchange inside (G9_RS_GDN)
+    bool rs_gdn_ver(int il, int nt, const float * qs, const float * ks, const float * vs, const float * gs, const float * zp, int64_t zst);   // its verify (forward_n) part
+    bool rs_gdn_ver2(int il, int nt, const float * qkvs, int64_t qst, float * ks, float * vs, float * gs, const float * zp, int64_t zst);   // the verify with pre folded in
+    bool rs_gdn_commit(const DevBuf & cl, int nr, int a);   // rs_gdn.inc: commit's k_gdn_commit, loads up front
+    DevBuf rsg_;                           // its counters and step outputs
     bool rs_out_i8(const std::string & name, const float * x, int kd, int nt, float * out = nullptr);   // out null: t_
     void ffn_dense_rs(int il, int nt, const char * gate, const char * up, const char * down, float * out);   // rsplit27.inc
     const float * rs_draft_head(const float * x);
     void out_attn(int il, int nt);         // attn_output on ao_ -> t_
+    bool rs_out(int il, int nt, bool gdn);   // rs_out.inc (G9_RS_OUT): the output matrix cut across the row split's cards
     bool rs_ = false;                      // row split (G9_RSPLIT; qwen4_rsplit.inc): block outputs are whole on both cards
     DevBuf rs_bar_;                        // its kernels' grid barrier counter, and the next arrival round
     unsigned rs_gen_ = 0;
@@ -205,6 +211,9 @@ private:
     template <class F> auto ts_run(F f);   // f(rank 1) on the worker thread, f(*this) here
     void ts_sum(float * x, size_t n);      // the two ranks' partial block outputs, added (no-op without tensor split)
     const float * ts_h(const float * h, size_t n);   // the MTP head's input: rank 0's rows, on both ranks
+    void rs_mtp_tag(const float * h);                // rs_mtp.inc (G9_RS_MTP): the MTP head on the row split
+    const float * rs_mtp_h(const float * h, size_t n);
+    bool rs_mtp_moe(int il) const;
     DevBuf ts_hin_;
 
     std::unique_ptr<DFlash2> dfl_;

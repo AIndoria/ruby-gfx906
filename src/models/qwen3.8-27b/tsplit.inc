@@ -48,6 +48,7 @@ struct TsComm {
     int * err = nullptr;
     float * dbuf[2][2] = {};  // device pointers: [card of rank r][buffer of rank q]
     int * dflags[2] = {};
+    int * dfl[2][2] = {};     // [card of rank r][flags of rank q], slot 0 (rs_p2p.inc may move rank B's into A's VRAM)
     int * derr[2] = {};
     unsigned long long limit[2] = {};
     uint32_t seq[2] = {0, 0};
@@ -57,6 +58,10 @@ struct TsComm {
     uint32_t seq2[2] = {0, 0};
     float * stg[2] = {};      // join through the copy engine: per rank [its packed half][the other half], TS_FLOATS each
     static constexpr size_t FLAG_INTS = (size_t) 2 * 2 * TS_NB * TS_FS;
+    void * p2p_mem = nullptr; int p2p_dev = -1, p2p_b = -1;   // G9_RS_P2P (rs_p2p.inc): rank B's buffers in A's VRAM, B's rank
+    void p2p_init();
+    void p2p_free();
+    int * fl(int r, int q, int slot) const { return dfl[r][q] + (size_t) slot * TS_NB * TS_FS; }
 
     TsComm(int a, int b) {
         dev[0] = a; dev[1] = b;
@@ -65,6 +70,7 @@ struct TsComm {
             G9_CK(hipHostMalloc((void **) &rbuf[r], RS_INTS * 4, fl));
             G9_CK(hipHostMalloc((void **) &rflg[r], RS_FLAGS * 4, fl));
             memset(rflg[r], 0, RS_FLAGS * 4);
+            memset(rbuf[r], 0, RS_INTS * 4);   // k_ffn2's flags live in it
         }
         for (int r = 0; r < 2; ++r) G9_CK(hipHostMalloc((void **) &buf[r], 2 * TS_FLOATS * 4, fl));
         G9_CK(hipHostMalloc((void **) &flags, FLAG_INTS * 4, fl));
@@ -79,15 +85,18 @@ struct TsComm {
                 G9_CK(hipHostGetDevicePointer((void **) &rf[r][q], rflg[q], 0));
             }
             G9_CK(hipHostGetDevicePointer((void **) &dflags[r], flags, 0));
+            for (int q = 0; q < 2; ++q) dfl[r][q] = dflags[r] + (size_t) q * 2 * TS_NB * TS_FS;
             G9_CK(hipHostGetDevicePointer((void **) &derr[r], err, 0));
             G9_CK(hipMalloc((void **) &stg[r], 2 * TS_FLOATS * 4));
             int khz = 0;
             G9_CK(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, dev[r]));
             limit[r] = (unsigned long long) (khz > 0 ? khz : 100000) * 1000ull * 30ull;   // 30 s
         }
+        p2p_init();
         G9_CK(hipSetDevice(dev[0]));
     }
     ~TsComm() {
+        p2p_free();
         for (int r = 0; r < 2; ++r) if (buf[r]) (void) hipHostFree(buf[r]);
         for (int r = 0; r < 2; ++r) { if (rbuf[r]) (void) hipHostFree(rbuf[r]); if (rflg[r]) (void) hipHostFree(rflg[r]); }
         for (int r = 0; r < 2; ++r) if (stg[r]) (void) hipFree(stg[r]);
@@ -101,8 +110,8 @@ struct TsComm {
             const uint32_t q = ++seq[r];
             const int slot = q & 1;
             const int nb = std::max(1, std::min(TS_NB, (m + 2047) / 2048));
-            int * fm = dflags[r] + (size_t) (r * 2 + slot) * TS_NB * TS_FS;
-            int * fo = dflags[r] + (size_t) ((r ^ 1) * 2 + slot) * TS_NB * TS_FS;
+            int * fm = fl(r, r, slot);
+            int * fo = fl(r, r ^ 1, slot);
             k_ts_sum<<<nb, 256, 0, s>>>(x + o, dbuf[r][r] + slot * TS_FLOATS, dbuf[r][r ^ 1] + slot * TS_FLOATS, m, fm, fo, (int) q,
                                         derr[r], limit[r]);
         }
@@ -115,11 +124,16 @@ struct TsComm {
         }
     }
 };
+#include "rs_p2p.inc"   // G9_RS_P2P
 
 // rank 1's host thread: one job at a time
+// bal (G9_RS_BAL, row split, default on): the two host threads wait for each other spinning on the CPU's pause instruction
+// instead of yielding. Traces of the row split's decode (kmap rounds 2c, 15-16 Dec) show both cards' kernels equally long
+// (within 0.2 %): the card whose host thread is late (most often card 2, the worker's) waits less at the exchanges and the
+// other waits for it. A yield on a loaded box can hand the core away, and the posted job starts late. =0: yield as before.
 class TsWorker {
 public:
-    explicit TsWorker(int dev) : th_([this, dev] { loop(dev); }) {}
+    explicit TsWorker(int dev, bool bal = false) : bal_(bal), th_([this, dev] { loop(dev); }) {}
     ~TsWorker() {
         { std::lock_guard<std::mutex> l(m_); quit_ = true; posted_.fetch_add(1); }
         cv_.notify_one();
@@ -131,12 +145,16 @@ public:
     }
     // waits for the posted job; returns what it threw (null: nothing)
     std::exception_ptr wait() {
-        while (done_.load(std::memory_order_acquire) != posted_.load()) std::this_thread::yield();
+        while (done_.load(std::memory_order_acquire) != posted_.load()) relax();
         std::exception_ptr e = ex_;
         ex_ = nullptr;
         return e;
     }
 private:
+    void relax() const {
+        if (bal_) { for (int i = 0; i < 16; ++i) __builtin_ia32_pause(); }
+        else std::this_thread::yield();
+    }
     void loop(int dev) {
         G9_CK(hipSetDevice(dev));
         uint64_t seen = 0;
@@ -144,7 +162,7 @@ private:
             // spin a little (decode posts every few ms), then sleep
             const auto t0 = std::chrono::steady_clock::now();
             while (posted_.load() == seen && std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(2))
-                std::this_thread::yield();
+                relax();
             std::function<void()> f;
             {
                 std::unique_lock<std::mutex> l(m_);
@@ -163,11 +181,13 @@ private:
     std::atomic<uint64_t> posted_{0}, done_{0};
     std::exception_ptr ex_;
     bool quit_ = false;
+    const bool bal_;
     std::thread th_;   // last: starts after the members above exist
 };
 
 // the row split's cut (G9_RSPLIT): the heads' input rows, the trunk's routed experts' and the lm head's output rows
 static TensorSlice ts_slice(const QwenConfig & c, const TensorInfo & t);
+static bool rs_mtp_cut(const QwenConfig & c, const TensorInfo & t);   // rs_mtp.inc
 static TensorSlice rs_slice(const QwenConfig & c, const TensorInfo & t) {
     TensorSlice s;
     auto has = [&](const char * n) { return t.name.find(n) != std::string::npos; };
@@ -175,6 +195,7 @@ static TensorSlice rs_slice(const QwenConfig & c, const TensorInfo & t) {
     else if (t.name.rfind("blk.", 0) != 0) return {};
     else if (has(".attn_q.weight") || has(".attn_k.weight") || has(".attn_v.weight")) s = ts_slice(c, t);   // the MTP block's too
     else if (!c.moe && (has(".ffn_gate.weight") || has(".ffn_up.weight") || has(".ffn_down.weight"))) s = {1, t.ne[1]};   // Qwen3.8-27B, its MTP block's too
+    else if (rs_mtp_cut(c, t)) s = {1, t.ne[1]};   // rs_mtp.inc (G9_RS_MTP): the MTP block's routed experts, cut as the trunk's
     else if (std::stoi(t.name.substr(4)) >= c.n_layer || has(".attn_output.weight") || has(".ssm_out.weight")) return {};   // these two read whole rows of heads
     else if (has(".ffn_gate_exps.weight") || has(".ffn_up_exps.weight") || has(".ffn_down_exps.weight")) s = {1, t.ne[1]};
     else if (has(".attn_") || has(".ssm_")) s = ts_slice(c, t);
