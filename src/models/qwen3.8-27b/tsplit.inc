@@ -48,6 +48,7 @@ struct TsComm {
     int * err = nullptr;
     float * dbuf[2][2] = {};  // device pointers: [card of rank r][buffer of rank q]
     int * dflags[2] = {};
+    int * dfl[2][2] = {};     // [card of rank r][flags of rank q], slot 0 (rs_p2p.inc may move rank B's into A's VRAM)
     int * derr[2] = {};
     unsigned long long limit[2] = {};
     uint32_t seq[2] = {0, 0};
@@ -57,6 +58,10 @@ struct TsComm {
     uint32_t seq2[2] = {0, 0};
     float * stg[2] = {};      // join through the copy engine: per rank [its packed half][the other half], TS_FLOATS each
     static constexpr size_t FLAG_INTS = (size_t) 2 * 2 * TS_NB * TS_FS;
+    void * p2p_mem = nullptr; int p2p_dev = -1, p2p_b = -1;   // G9_RS_P2P (rs_p2p.inc): rank B's buffers in A's VRAM, B's rank
+    void p2p_init();
+    void p2p_free();
+    int * fl(int r, int q, int slot) const { return dfl[r][q] + (size_t) slot * TS_NB * TS_FS; }
 
     TsComm(int a, int b) {
         dev[0] = a; dev[1] = b;
@@ -80,15 +85,18 @@ struct TsComm {
                 G9_CK(hipHostGetDevicePointer((void **) &rf[r][q], rflg[q], 0));
             }
             G9_CK(hipHostGetDevicePointer((void **) &dflags[r], flags, 0));
+            for (int q = 0; q < 2; ++q) dfl[r][q] = dflags[r] + (size_t) q * 2 * TS_NB * TS_FS;
             G9_CK(hipHostGetDevicePointer((void **) &derr[r], err, 0));
             G9_CK(hipMalloc((void **) &stg[r], 2 * TS_FLOATS * 4));
             int khz = 0;
             G9_CK(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, dev[r]));
             limit[r] = (unsigned long long) (khz > 0 ? khz : 100000) * 1000ull * 30ull;   // 30 s
         }
+        p2p_init();
         G9_CK(hipSetDevice(dev[0]));
     }
     ~TsComm() {
+        p2p_free();
         for (int r = 0; r < 2; ++r) if (buf[r]) (void) hipHostFree(buf[r]);
         for (int r = 0; r < 2; ++r) { if (rbuf[r]) (void) hipHostFree(rbuf[r]); if (rflg[r]) (void) hipHostFree(rflg[r]); }
         for (int r = 0; r < 2; ++r) if (stg[r]) (void) hipFree(stg[r]);
@@ -102,8 +110,8 @@ struct TsComm {
             const uint32_t q = ++seq[r];
             const int slot = q & 1;
             const int nb = std::max(1, std::min(TS_NB, (m + 2047) / 2048));
-            int * fm = dflags[r] + (size_t) (r * 2 + slot) * TS_NB * TS_FS;
-            int * fo = dflags[r] + (size_t) ((r ^ 1) * 2 + slot) * TS_NB * TS_FS;
+            int * fm = fl(r, r, slot);
+            int * fo = fl(r, r ^ 1, slot);
             k_ts_sum<<<nb, 256, 0, s>>>(x + o, dbuf[r][r] + slot * TS_FLOATS, dbuf[r][r ^ 1] + slot * TS_FLOATS, m, fm, fo, (int) q,
                                         derr[r], limit[r]);
         }
@@ -116,6 +124,7 @@ struct TsComm {
         }
     }
 };
+#include "rs_p2p.inc"   // G9_RS_P2P
 
 // rank 1's host thread: one job at a time
 // bal (G9_RS_BAL, row split, default on): the two host threads wait for each other spinning on the CPU's pause instruction

@@ -303,7 +303,7 @@ bool Qwen35::rs_gdn(int il, float * zp) {
         const int slot = q & 1;
         J.dst = rsj_.as<int>(); J.ds = 2 * w; J.w = w; J.n = n; J.rank = r;
         J.mine = (int *) comm_->dbuf[r][r] + slot * TS_FLOATS; J.other = (const int *) comm_->dbuf[r][r ^ 1] + slot * TS_FLOATS;
-        J.fm = comm_->dflags[r] + (size_t) (r * 2 + slot) * TS_NB * TS_FS; J.fo = comm_->dflags[r] + (size_t) ((r ^ 1) * 2 + slot) * TS_NB * TS_FS;
+        J.fm = comm_->fl(r, r, slot); J.fo = comm_->fl(r, r ^ 1, slot);
         J.seq = (int) q; J.err = comm_->derr[r]; J.limit = comm_->limit[r];
     }
     const size_t half = (size_t) c.conv_dim() * (c.ssm_conv - 1);
@@ -504,7 +504,7 @@ bool Qwen35::rs_gdn_ver(int il, int nt, const float * qs, const float * ks, cons
         const int slot = q & 1;
         J.dst = rsj_.as<int>(); J.ds = 2 * w; J.w = w; J.n = n; J.rank = r;
         J.mine = (int *) comm_->dbuf[r][r] + slot * TS_FLOATS; J.other = (const int *) comm_->dbuf[r][r ^ 1] + slot * TS_FLOATS;
-        J.fm = comm_->dflags[r] + (size_t) (r * 2 + slot) * TS_NB * TS_FS; J.fo = comm_->dflags[r] + (size_t) ((r ^ 1) * 2 + slot) * TS_NB * TS_FS;
+        J.fm = comm_->fl(r, r, slot); J.fo = comm_->fl(r, r ^ 1, slot);
         J.seq = (int) q; J.err = comm_->derr[r]; J.limit = comm_->limit[r];
     }
 #define RSV_K(PP, JN) k_rsg_ver<128, PP, JN, NTM>
