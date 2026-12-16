@@ -33,8 +33,8 @@
 namespace g9 {
 
 // G9_LOOKUP_IMG (default 1; audit 2): lookup drafts end before an image row. A prompt's image rows are negative ids in the
-// slot's tokens: as a draft, forward_n's embedding throws and the request ends in an error (with the writer budget, every
-// writer's). 0: as 2.1.2
+// slot's tokens: as a draft, forward_n's embedding throws and the reply ends in an error (a greedy retry meets the same
+// drafts). 0: as 2.1.2
 inline bool lookup_img_stop() {
     static const bool on = !getenv("G9_LOOKUP_IMG") || atoi(getenv("G9_LOOKUP_IMG")) != 0;
     return on;
