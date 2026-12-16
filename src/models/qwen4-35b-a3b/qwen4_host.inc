@@ -8,6 +8,8 @@
 
 static const char * q4_lm(const GGUFFile & f) { return f.find("output.weight") ? "output.weight" : "token_embd.weight"; }
 
+#include "rs_hc.inc"   // G9_RS_HC: k_rshc_f in place of k_q4_hcf<3>
+
 // hinj_ holds two halves (the fused mixer reads the previous inject from one and writes the new one to the other); the
 // half with the latest inject
 float * Qwen35::q4_inj() { return hinj_.as<float>() + (size_t) hinj_p_ * (hinj_.n / 8); }
@@ -50,6 +52,7 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
         static const bool hf = !getenv("G9_HC_F") || atoi(getenv("G9_HC_F")) != 0;   // one column: k_q4_hcf (one launch); G9_HC_F=0 off
         // one card only (layer split and tensor split keep the two launches: not tested with k_q4_hcf)
         if (hf && !card_shared && nt == 1 && m == 3 && split_ == 0 && (!comm_ || rs_) && Wd.L.n_rg * 12 >= Q4_E / 64 && Wd.L.n_rg * 12 <= 60) {
+            if (!rs_hc_f(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, (int) Wd.L.n_rg, R, bo, io, inn, nw, hl, ps, NL, sc, c.eps, xo, qo, st_))
             k_q4_hcf<3><<<dim3((unsigned) Wd.L.n_rg * 12), 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, (int) Wd.L.n_rg,
                 R, bo, io, inn, nw, hl, ps, NL, sc, c.eps, xo, qo);
         } else if (q4_cols() && nt > 1 && nt <= 8 && m == 3 && q4_hc_b()) {
@@ -59,6 +62,8 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
             if (nt <= fn && inject && !card_shared && split_ == 0 && (!comm_ || rs_) && Wd.L.n_rg == 5) {
 #define Q4_FN(N_) case N_: k_hcfn<N_><<<60, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, yqd, hl, ps, NL, sc, \
                     c.eps, (block_q8_1 *) q8b_.p, xo, qo); break;
+                if (!rs_hc_fn(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, yqd, hl, ps, NL, sc, c.eps,
+                              (block_q8_1 *) q8b_.p, xo, qo, st_))
                 switch (nt) { Q4_FN(2) Q4_FN(3) Q4_FN(4) Q4_FN(5) Q4_FN(6) Q4_FN(7) default: Q4_FN(8) }
 #undef Q4_FN
                 hinj_p_ ^= 1;
