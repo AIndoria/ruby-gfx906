@@ -378,6 +378,7 @@ public:
         m_->hop_yield = split_hop_;
         // layer split, slots shared: the oldest waiting prompt first (G9_SPLIT_FIFO=0: shortest first, as in 2.1.2)
         split_fifo_ = share && m_->split() && (!getenv("G9_SPLIT_FIFO") || atoi(getenv("G9_SPLIT_FIFO")) != 0);
+        split_train_ = share && m_->split() && (!getenv("G9_READ_TRAIN") || atoi(getenv("G9_READ_TRAIN")) != 0);
         m_->yield_fn = [this, share](bool in_chunk) { gone_check(m_->slot()); if (share) breathe(in_chunk); };
         m_->yield_want = [this, share] { gone_check(m_->slot()); return share && !decoding().empty(); };
         m_->chunk_done = [this] { mark_read(m_->slot(), m_->n_past()); };
@@ -1580,7 +1581,13 @@ private:
                 for (int p; (p = next_prompt(SIZE_MAX)) >= 0;) read_prompt(p);
             } else {
                 const int p = next_prompt(SIZE_MAX);
-                if (p >= 0) { mark_ = clk::now(); read_prompt(p); pay(); continue; }
+                if (p >= 0) {
+                    mark_ = clk::now(); read_prompt(p);
+                    // G9_READ_TRAIN (layer split): the waiting short prompts are read straight after, the decoding slots then
+                    // get the share of them all in one go (one sync and one round instead of one a prompt)
+                    for (int q, k = 0; split_train_ && k < 3 && (q = next_prompt(TRAIN_MAX)) >= 0; ++k) read_prompt(q);
+                    pay(); continue;
+                }
                 owed_ = 0;
             }
             const std::vector<int> act = decoding();
@@ -1611,6 +1618,8 @@ private:
     double rd_ms_tok_ = 0.5;               // measured GPU ms a prompt token (G9_SHARE_GRACE_MS=auto); 0.5: a first guess
     double paid_ms_ = 0;                   // decode time paid inside reads, ms (to leave it out of the read speed)
     bool split_fifo_ = false;              // G9_SPLIT_FIFO: oldest prompt first (next_prompt)
+    bool split_train_ = false;             // G9_READ_TRAIN: short prompts read back to back (loop)
+    static constexpr size_t TRAIN_MAX = 2048;   // a prompt (its unread part) this short joins the train
     std::vector<double> pl_ms_[2];         // plain steps of B slots (alone, beside the reader): running mean time, steps timed
     std::vector<int> pl_n_[2];
     double pr_ms_[2] = {0, 0}, pr_tok_[2] = {0, 0}; int pr_n_[2] = {0, 0};   // MTP cycles of 2 slots together
