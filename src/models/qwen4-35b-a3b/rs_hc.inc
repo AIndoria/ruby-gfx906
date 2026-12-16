@@ -486,8 +486,8 @@ template <int NT> __global__ void __launch_bounds__(256) k_rshc_fn(const uint8_t
 }
 
 // ---------------------------------------------------------------- host
-static bool rs_hc_on() { static const bool on = !getenv("G9_RS_HC") || atoi(getenv("G9_RS_HC")) != 0; return on; }
-static bool rs_hc_fn_on() { static const bool on = !getenv("G9_RS_HC_FN") || atoi(getenv("G9_RS_HC_FN")) != 0; return on; }
+static bool rs_hc_on() { static const bool on = getenv("G9_RS_HC") && atoi(getenv("G9_RS_HC")) != 0; return on; }
+static bool rs_hc_fn_on() { static const bool on = getenv("G9_RS_HC_FN") && atoi(getenv("G9_RS_HC_FN")) != 0; return on; }
 
 // the current device's spin deadline and miss counter (pinned host int, 30 s of wall clock); aborts on an earlier miss
 static bool rs_hc_dev(int *& derr_out, unsigned long long & lim_out) {

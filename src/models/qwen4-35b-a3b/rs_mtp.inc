@@ -23,7 +23,7 @@ static bool rs_mtp_on() {
     return on;
 }
 static bool rs_mtp_moe_on() {
-    static const bool on = rs_mtp_on() && (!getenv("G9_RS_MTP_MOE") || atoi(getenv("G9_RS_MTP_MOE")) != 0);
+    static const bool on = rs_mtp_on() && (getenv("G9_RS_MTP_MOE") && atoi(getenv("G9_RS_MTP_MOE")) != 0);
     return on;
 }
 

@@ -219,7 +219,7 @@ __global__ void __launch_bounds__(512) k_rsg_head(const block_q8_1 * __restrict_
 }
 
 static bool rs_gdn_on() {
-    static const bool on = !getenv("G9_RS_GDN") || atoi(getenv("G9_RS_GDN")) != 0;
+    static const bool on = getenv("G9_RS_GDN") && atoi(getenv("G9_RS_GDN")) != 0;
     return on;
 }
 
