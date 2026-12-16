@@ -374,6 +374,8 @@ public:
         // layer split, Qwen4 (its prefill yields at the hand-off; G9_SPLIT_HOP=0: between chunks, as in 2.1.2)
         split_hop_ = share && m_->split() && mc_.qwen.qwen4 && (!getenv("G9_SPLIT_HOP") || atoi(getenv("G9_SPLIT_HOP")) != 0);
         m_->hop_yield = split_hop_;
+        // layer split, slots shared: the oldest waiting prompt first (G9_SPLIT_FIFO=0: shortest first, as in 2.1.2)
+        split_fifo_ = share && m_->split() && (!getenv("G9_SPLIT_FIFO") || atoi(getenv("G9_SPLIT_FIFO")) != 0);
         m_->yield_fn = [this, share](bool in_chunk) { gone_check(m_->slot()); if (share) breathe(in_chunk); };
         m_->yield_want = [this, share] { gone_check(m_->slot()); return share && !decoding().empty(); };
         m_->chunk_done = [this] { mark_read(m_->slot(), m_->n_past()); };
@@ -1358,11 +1360,15 @@ private:
         }
     }
     // the waiting prompt with the least left to read, under `limit` tokens (one passed over 8 times goes first); -1: none
+    // G9_SPLIT_FIFO (layer split, Qwen4; see split_fifo_): the oldest waiting prompt first. Short-first let the agents
+    // whose first reply was done run all their short turns ahead of the others' first prompts: the last agent then ran
+    // alone, each card half idle (one 8K first prompt waited 32 s beside 3 agents)
     int next_prompt(size_t limit) {
         int best = -1; bool old = false;
         for (int s = 0; s < (int) S_.size(); ++s) {
             const Slot & S = S_[s];
             if (!S.job || S.ready || S.reading || S.need >= limit) continue;
+            if (split_fifo_) { if (best < 0 || S.job->t_in < S_[best].job->t_in) best = s; continue; }
             const bool o = S.skips >= 8;
             if (best < 0 || (o && !old) || (o == old && S.need < S_[best].need)) { best = s; old = o; }
         }
@@ -1372,8 +1378,14 @@ private:
     void read_prompt(int s) {
         Slot & S = S_[s];
         S.reading = true;
+        const double d0 = paid_ms_;
         try { start(s); }
         catch (const std::exception & e) { m_->drop_n(); fail(s, e.what()); }
+        if (S.job && S.job->err.empty()) {
+            const int n = S.job->out.n_prompt - S.job->out.n_reused;
+            const double ms = S.job->out.t_prompt * 1e3 - (paid_ms_ - d0);
+            if (n >= 256 && ms > 0) rd_ms_tok_ += (ms / n - rd_ms_tok_) * 0.25;
+        }
         S.reading = false; S.ready = true;
         if (S.done) finish(s);
     }
@@ -1386,15 +1398,29 @@ private:
         if (act.empty()) { mark_ = waited_ = clk::now(); owed_ = 0; return; }
         auto ms = [](clk::time_point a) { return std::chrono::duration<double, std::milli>(clk::now() - a).count(); };
         if (grace_ms_ > 0 && ms(waited_) < grace_ms_) { mark_ = clk::now(); return; }   // no sync: nothing to time yet
+        if (grace_auto_ && hold_for_reads(ms(waited_))) { mark_ = clk::now(); return; }
         G9_CK(hipStreamSynchronize(m_->stream()));
         owed_ += ms(mark_) * share_ / (1 - share_);
         while (owed_ > 0 && !act.empty()) {
             const auto t0 = clk::now();
             decode_round(act);
-            owed_ -= ms(t0);
+            const double d = ms(t0);
+            owed_ -= d; paid_ms_ += d;
             act = decoding();
         }
         mark_ = clk::now();
+    }
+    // G9_SHARE_GRACE_MS=auto: the decoding slots wait for the reads (the one under way and every waiting prompt) only when
+    // all of them will be done within G9_SHARE_GRACE_MAX ms (1500) of the slots' last round: agents' short turns are read
+    // together and the slots then step together; a long read (or a queue of them) shares at once, as without a grace.
+    // The read time is estimated from the measured GPU ms a prompt token of the last reads (decode rounds left out).
+    bool hold_for_reads(double waited_ms) {
+        size_t left = 0;
+        for (const Slot & S : S_) {
+            if (!S.job || S.ready) continue;
+            left += S.reading ? S.job->T.size() - std::min(S.job->T.size(), (size_t) m_->n_past()) : S.need;
+        }
+        return waited_ms + left * rd_ms_tok_ <= grace_max_;
     }
     // from inside a prefill (Qwen35::yield_fn). Layer split (G9_SPLIT_HOP, default on): the other slots are paid at each
     // chunk's hand-off between the cards (in_chunk), not between chunks. pay()'s sync there finds both cards busy (the far
@@ -1410,7 +1436,7 @@ private:
             admit();
             m.use_slot(s);
             const size_t left = S_[s].job->T.size() - std::min(S_[s].job->T.size(), (size_t) m.n_past());
-            const int p = next_prompt(left);
+            const int p = next_prompt(split_fifo_ ? left / 8 : left);   // FIFO: only a much shorter one jumps in
             if (p >= 0) { read_prompt(p); pay(); }
         }
         m.use_slot(s);
@@ -1577,6 +1603,11 @@ private:
     clk::time_point mark_;
     clk::time_point waited_;               // the decoding slots' last round outside a prefill (G9_SHARE_GRACE_MS)
     const double grace_ms_ = getenv("G9_SHARE_GRACE_MS") ? std::max(0.0, atof(getenv("G9_SHARE_GRACE_MS"))) : 0.0;
+    const bool grace_auto_ = getenv("G9_SHARE_GRACE_MS") && std::string(getenv("G9_SHARE_GRACE_MS")) == "auto";
+    const double grace_max_ = getenv("G9_SHARE_GRACE_MAX") ? std::max(0.0, atof(getenv("G9_SHARE_GRACE_MAX"))) : 1500.0;
+    double rd_ms_tok_ = 0.5;               // measured GPU ms a prompt token (G9_SHARE_GRACE_MS=auto); 0.5: a first guess
+    double paid_ms_ = 0;                   // decode time paid inside reads, ms (to leave it out of the read speed)
+    bool split_fifo_ = false;              // G9_SPLIT_FIFO: oldest prompt first (next_prompt)
     std::vector<double> pl_ms_[2];         // plain steps of B slots (alone, beside the reader): running mean time, steps timed
     std::vector<int> pl_n_[2];
     double pr_ms_[2] = {0, 0}, pr_tok_[2] = {0, 0}; int pr_n_[2] = {0, 0};   // MTP cycles of 2 slots together
