@@ -29,7 +29,7 @@ __global__ void __launch_bounds__(512) k_rsg_head(const block_q8_1 * __restrict_
         int KC, int key_dim, float * __restrict__ S, const float * __restrict__ z, const float * __restrict__ nw,
         float * __restrict__ y, block_q8_1 * yq, int Hk, float eps, float scale,
         float * sog, unsigned * cnt, RsgJoin J) {
-    __shared__ float sq[SV], sk[SV], sv[SV], so[SV], red[16], gb[2];
+    __shared__ float sq[SV], sk[SV], sv[SV], so[SV], red[16], gb[2], rab[8], rl[8];
     __shared__ int last;
     __shared__ block_q8_1 yl[JOIN ? SV / 32 : 1];   // JOIN: this head's q8_1 output
     const int h = blockIdx.x / P, pc = blockIdx.x % P;
@@ -84,47 +84,42 @@ __global__ void __launch_bounds__(512) k_rsg_head(const block_q8_1 * __restrict_
         }
 #pragma unroll
         for (int o = 32; o > 0; o >>= 1) p += __shfl_xor(p, o, 64);
-        if ((t & 63) == 0) red[wv] = p;
-        __syncthreads();
-        if (t == 0 || t == 256) {
-            float s = 0.0f;
-            for (int w = t / 64; w < t / 64 + 4; ++w) s += red[w];
-            if (t == 0) { const float x = s + dth; const float sp = x > 20.0f ? x : log1pf(expf(x)); gb[0] = sp * sah; }
-            else gb[1] = 1.0f / (1.0f + expf(-s));
-        }
+        if ((t & 63) == 0) rab[wv] = p;
     }
-    // 2. conv + silu (the window written by the head's block 0 only)
+    // 2. conv + silu (the window written by the head's block 0 only); 3. l2norm's sums straight from the conv output (the
+    // values v2 reads back from sq / sk: thread t < 2 SV holds q[t] or k[t - SV] itself). Two barriers instead of six.
+    float v = 0.0f;
     if (t < 3 * SV) {
         float s = 0.0f;
 #pragma unroll
         for (int i = 0; i < KCC; ++i) s += win[i] * cwv[i];
         const float o = s / (1.0f + expf(-s));
-        if (cpart == 0) sq[cj] = o; else if (cpart == 1) sk[cj] = o; else sv[cj] = o;
+        if (cpart == 2) sv[cj] = o; else v = o;
         if (pc == 0 && (cpart == 2 || h < Hk)) {
 #pragma unroll
             for (int i = 0; i < KCC - 1; ++i) sout[ch * (KCC - 1) + i] = win[i + 1];
         }
     }
-    __syncthreads();
-    // 3. l2norm q (waves 0-1), k (waves 2-3)
     {
-        float v = 0.0f;
-        if (t < 2 * SV) v = t < SV ? sq[t] : sk[t - SV];
         float s = v * v;
 #pragma unroll
         for (int o = 32; o > 0; o >>= 1) s += __shfl_xor(s, o, 64);
-        if ((t & 63) == 0) red[wv] = s;
-        __syncthreads();
-        float r = 0.0f;
-        if (t < 2 * SV) {
-            const int b0 = t < SV ? 0 : SV / 64;
-            float ss = 0.0f;
-            for (int i = 0; i < SV / 64; ++i) ss += red[b0 + i];
-            const float sc = rsqrtf(ss / SV + eps / SV);
-            r = (v * sc) * (1.0f / sqrtf((float) SV));
-        }
-        __syncthreads();
-        if (t < SV) sq[t] = r; else if (t < 2 * SV) sk[t - SV] = r;
+        if ((t & 63) == 0) rl[wv] = s;
+    }
+    __syncthreads();
+    if (t == 0 || t == 256) {
+        float s = 0.0f;
+        for (int w = t / 64; w < t / 64 + 4; ++w) s += rab[w];
+        if (t == 0) { const float x = s + dth; const float sp = x > 20.0f ? x : log1pf(expf(x)); gb[0] = sp * sah; }
+        else gb[1] = 1.0f / (1.0f + expf(-s));
+    }
+    if (t < 2 * SV) {
+        const int b0 = t < SV ? 0 : SV / 64;
+        float ss = 0.0f;
+        for (int i = 0; i < SV / 64; ++i) ss += rl[b0 + i];
+        const float sc = rsqrtf(ss / SV + eps / SV);
+        const float r = (v * sc) * (1.0f / sqrtf((float) SV));
+        if (t < SV) sq[t] = r; else sk[t - SV] = r;
     }
     __syncthreads();
     // 4. the step on this block's columns: 16 lanes a column, 32 columns a pass
