@@ -260,7 +260,7 @@ bool Qwen35::rs_gdn(int il, float * zp) {
     // the exchange in the launch: TsComm::join's one-chunk, one-block case only (else the v2 join after it)
     const int KD = c.key_dim(), w = KD / 32 * 9, n = c.ssm_inner / KD;
     static const size_t dma = (size_t) (getenv("G9_RS_DMA") ? atoll(getenv("G9_RS_DMA")) : 128) << 10;
-    static const bool jon = getenv("G9_RS_GDN_J") && atoi(getenv("G9_RS_GDN_J")) != 0;   // 0: the exchange stays k_rs_join's
+    static const bool jon = !getenv("G9_RS_GDN_J") || atoi(getenv("G9_RS_GDN_J")) != 0;   // 0: the exchange stays k_rs_join's
     const bool join = jon && rs_ && comm_ && KD % 32 == 0 && c.ssm_inner % KD == 0 && w % 4 == 0 && (size_t) n * w <= 2048 &&
                       (size_t) n * w <= TS_FLOATS && !(dma && (size_t) n * w * 4 >= dma);
     if (P == 1 && !join) return false;   // nothing gained over v2
