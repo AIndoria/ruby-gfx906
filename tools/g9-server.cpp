@@ -1378,11 +1378,15 @@ private:
         if (S.done) finish(s);
     }
     // the decoding slots get their share of the time since mark_ (the prefill's), called while a prefill runs or just after
+    // G9_SHARE_GRACE_MS (default 0: off): the decoding slots' share starts only once they have waited that long since their
+    // last round outside a prefill (or since a read began with none of them waiting). Reads shorter than that run without a
+    // break and the slots then step together, as with G9_SLOT_SCHED=0; a longer read shares as before after the grace.
     void pay() {
         std::vector<int> act = decoding();
-        if (act.empty()) { mark_ = clk::now(); owed_ = 0; return; }
-        G9_CK(hipStreamSynchronize(m_->stream()));
+        if (act.empty()) { mark_ = waited_ = clk::now(); owed_ = 0; return; }
         auto ms = [](clk::time_point a) { return std::chrono::duration<double, std::milli>(clk::now() - a).count(); };
+        if (grace_ms_ > 0 && ms(waited_) < grace_ms_) { mark_ = clk::now(); return; }   // no sync: nothing to time yet
+        G9_CK(hipStreamSynchronize(m_->stream()));
         owed_ += ms(mark_) * share_ / (1 - share_);
         while (owed_ > 0 && !act.empty()) {
             const auto t0 = clk::now();
@@ -1534,7 +1538,7 @@ private:
                 const std::vector<int> act = decoding();
                 rd_share_ = !act.empty();
                 m_->card_shared = rd_slot_ >= 0;
-                if (!act.empty()) decode_round(act);
+                if (!act.empty()) { decode_round(act); waited_ = clk::now(); }
                 else if (rd_slot_ >= 0) {
                     std::unique_lock<std::mutex> lk(qm_);
                     const size_t n = q_.size();
@@ -1551,7 +1555,7 @@ private:
                 owed_ = 0;
             }
             const std::vector<int> act = decoding();
-            if (!act.empty()) decode_round(act);
+            if (!act.empty()) { decode_round(act); waited_ = clk::now(); }
         }
     }
 
@@ -1571,6 +1575,8 @@ private:
     bool split_hop_ = false;               // layer split: the other slots' turn at each chunk's hand-off (breathe)
     double owed_ = 0;                      // decode time owed for prefill time spent, ms
     clk::time_point mark_;
+    clk::time_point waited_;               // the decoding slots' last round outside a prefill (G9_SHARE_GRACE_MS)
+    const double grace_ms_ = getenv("G9_SHARE_GRACE_MS") ? std::max(0.0, atof(getenv("G9_SHARE_GRACE_MS"))) : 0.0;
     std::vector<double> pl_ms_[2];         // plain steps of B slots (alone, beside the reader): running mean time, steps timed
     std::vector<int> pl_n_[2];
     double pr_ms_[2] = {0, 0}, pr_tok_[2] = {0, 0}; int pr_n_[2] = {0, 0};   // MTP cycles of 2 slots together
