@@ -939,6 +939,8 @@ __global__ void k_mmq_red(const float * __restrict__ part, int ks, int N, int T,
     so.y[jj][(int64_t) t * (so.c0[jj + 1] - so.c0[jj]) + (n - so.c0[jj])] = s;
 }
 
+#include "mmq_pf.inc"   // G9_PF_MMQ: k_mmq<1, true, true> with the next k-slice in flight
+
 // V3: wr [N][nsb + 1] from wsd [N][nsb]: wr[s] = D'(s - 1) / D'(s) (wr[0] = 1), wr[nsb] = D'(nsb - 1); D' = the last
 // nonzero D (zero superblocks have zero sub-scales, so any D' works for them)
 __global__ void k_wr(const float * __restrict__ wsd, float * __restrict__ wr, int N, int nsb) {
@@ -1413,7 +1415,12 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
         if (ld) k_mmq3<true><<<gr, 256, 0, st_>>>(wq, wsi, wr, xq, xd, so, (int) N, (int) K, nt, swz);
         else k_mmq3<false><<<gr, 256, 0, st_>>>(wq, wsi, wr, xq, xd, so, (int) N, (int) K, nt, swz);
     } else if (g.q8v) {
-        k_mmq<1, true, true><<<grk, 256, 0, st_>>>(nullptr, nullptr, xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
+        static const bool pfon = !(getenv("G9_PF_MMQ") && !strcmp(getenv("G9_PF_MMQ"), "0"));   // next k-slice in flight
+        bool pf = pfon && (int64_t) nt * K < ((int64_t) 1 << 31);   // k_mmq_pf: 32-bit offsets, one matrix a 128-row tile
+        for (int j = 0; j < g.n && pf; ++j)
+            pf = q8.c0[j] % 128 == 0 && (uint64_t) q8.rg_bytes[j] * (uint64_t) ((g.w[j]->L.N + 63) / 64) < ((uint64_t) 1 << 32);
+        if (pf) k_mmq_pf<<<grk, 256, 0, st_>>>(xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
+        else k_mmq<1, true, true><<<grk, 256, 0, st_>>>(nullptr, nullptr, xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
     } else if (g.sp == 2) {
         if (ld) k_mmq<2, true><<<grk, 256, 0, st_>>>(wq, ws, xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
         else k_mmq<2, false><<<grk, 256, 0, st_>>>(wq, ws, xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
