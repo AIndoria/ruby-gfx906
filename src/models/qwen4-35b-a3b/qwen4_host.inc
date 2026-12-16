@@ -357,6 +357,7 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode) {
             if (pend) hc_post(nt);
             pend = nullptr;
             hop(hres_, (size_t) nt * HW * 4);
+            if (mode == 2) pf_yield(true, true);   // layer split + hop_yield: the other slots get their turn here (pf_yield)
             if (mode == 2 && gemm_) gemm_->begin();
         }
         part(POTHER);

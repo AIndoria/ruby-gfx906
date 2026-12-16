@@ -371,6 +371,9 @@ public:
         // while a prompt is read: is its client still there (between two chunks, and between two layers on one card), and with
         // several slots the steps of the other chats
         const bool share = sched_ && n_slots > 1;
+        // layer split, Qwen4 (its prefill yields at the hand-off; G9_SPLIT_HOP=0: between chunks, as in 2.1.2)
+        split_hop_ = share && m_->split() && mc_.qwen.qwen4 && (!getenv("G9_SPLIT_HOP") || atoi(getenv("G9_SPLIT_HOP")) != 0);
+        m_->hop_yield = split_hop_;
         m_->yield_fn = [this, share](bool in_chunk) { gone_check(m_->slot()); if (share) breathe(in_chunk); };
         m_->yield_want = [this, share] { gone_check(m_->slot()); return share && !decoding().empty(); };
         m_->chunk_done = [this] { mark_read(m_->slot(), m_->n_past()); };
@@ -1233,6 +1236,11 @@ private:
         if (mt.empty()) return PLAIN;
         if (act.size() == 1) return TURNS;
         if (!sched_) return PLAIN;
+        // G9_ROUND=plain|turns|pair (tests only): always that kind of round (pair: when the two slots can pair, else turns)
+        static const std::string fr = getenv("G9_ROUND") ? getenv("G9_ROUND") : "";
+        static const int force = fr == "plain" ? PLAIN : fr == "turns" ? TURNS : fr == "pair" ? PAIR : -1;
+        if (force == PLAIN || force == TURNS) return (Round) force;
+        if (force == PAIR) return can_pair(act, mt) ? PAIR : TURNS;
         const size_t B = act.size();
         const int h = rd_slot_ >= 0;
         const std::vector<double> & pl_ms = pl_ms_[h];
@@ -1384,13 +1392,17 @@ private:
         }
         mark_ = clk::now();
     }
-    // from inside a prefill (Qwen35::yield_fn)
+    // from inside a prefill (Qwen35::yield_fn). Layer split (G9_SPLIT_HOP, default on): the other slots are paid at each
+    // chunk's hand-off between the cards (in_chunk), not between chunks. pay()'s sync there finds both cards busy (the far
+    // one on this chunk's first layers, the home one on the last chunk's last layers); between chunks only the home card
+    // has work queued, so the far one would wait out the home card's part of every chunk. Between chunks: waiting
+    // requests in, and a shorter prompt first, as before.
     void breathe(bool in_chunk) {
         Qwen35 & m = *m_;
         const int s = m.slot();
         if (in_chunk) { in_chunk_ = true; pay(); in_chunk_ = false; }
         else {
-            pay();
+            if (!split_hop_) pay();
             admit();
             m.use_slot(s);
             const size_t left = S_[s].job->T.size() - std::min(S_[s].job->T.size(), (size_t) m.n_past());
@@ -1406,6 +1418,11 @@ private:
     // decode's small ones), else they get the whole card. The chunks, so the arithmetic, are the same either way.
     void open_reader(QwenOptions o) {
         rd_cus_ = getenv("G9_READ_CUS") ? std::max(8, atoi(getenv("G9_READ_CUS"))) : 40;
+        if (sched_ && S_.size() >= 2 && (m_->split() || m_->tsplit())) {
+            fprintf(stderr, "g9-server: prompts are read in turns with decode (no reader beside it on a split across cards%s)\n",
+                    split_hop_ ? "; the other slots step in at each chunk's hand-off between the cards" : "");
+            return;
+        }
         if (!sched_ || S_.size() < 2 || m_->split() || m_->tsplit() || m_->pchunk() <= 0) return;
         // Qwen3.8-27B: measured no gain in total (the reply slows as much as the reading speeds up): opt-in
         if (getenv("G9_OVERLAP") ? atoi(getenv("G9_OVERLAP")) == 0 : !mc_.qwen.qwen4) return;
@@ -1551,6 +1568,7 @@ private:
     // the decoding slots' share of the GPU time while a prompt is read
     const double share_ = std::min(0.95, std::max(0.0, getenv("G9_DECODE_SHARE") ? atof(getenv("G9_DECODE_SHARE")) : 0.5));
     bool in_chunk_ = false;                // inside a prefill chunk (no prefill-sized work)
+    bool split_hop_ = false;               // layer split: the other slots' turn at each chunk's hand-off (breathe)
     double owed_ = 0;                      // decode time owed for prefill time spent, ms
     clk::time_point mark_;
     std::vector<double> pl_ms_[2];         // plain steps of B slots (alone, beside the reader): running mean time, steps timed
