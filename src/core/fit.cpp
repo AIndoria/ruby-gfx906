@@ -16,6 +16,9 @@ static constexpr size_t MISC = 384 * MB;         // logits, split-K partials, to
 
 static double gb(size_t b) { return b / 1e9; }
 
+// audit 2 (split) switches: 0 gives 2.1.2's behaviour
+static bool fit_sw(const char * name, bool def) { const char * e = getenv(name); return e && *e ? atoi(e) != 0 : def; }
+
 size_t FitPlan::need(int n_ctx, int n_slots) const {
     return weights + fixed + (size_t) n_ctx * per_token_all + (size_t) n_slots * (per_slot + (size_t) n_ctx * per_token);
 }
@@ -68,7 +71,7 @@ FitPlan fit_qwen_part(const GGUFFile & f, const QwenConfig & c, bool load_mtp, b
     const size_t rb = kv_q8 ? 16 + c.head_dim : 2 * c.head_dim;
     p.per_token = (size_t) n_attn * 2 * c.n_head_kv * rb;
     p.per_token_all = (size_t) c.n_head * 4;
-    size_t host_slot = 0;
+    size_t host_slot = 0, qsa_fixed = 0;
     if (c.qwen4 && c.idx_pool > 0) {   // QSA (qwen4_qsa.inc): pooled indexer keys, scores; raw keys (n_ctx rows, host KV: a ring)
         const char * kh = getenv("G9_KV_HOST");
         const bool host = kh && atoi(kh) != 0;
@@ -76,7 +79,7 @@ FitPlan fit_qwen_part(const GGUFFile & f, const QwenConfig & c, bool load_mtp, b
         const size_t QG = getenv("G9_QSA_QG") ? std::max(5, atoi(getenv("G9_QSA_QG"))) : 64;
         const size_t S = getenv("G9_KV_SLOTS") ? std::max(4096, atoi(getenv("G9_KV_SLOTS"))) : 8192;
         p.per_token += (size_t) n_attn * DI * 2 / P + QG * 4 / P + (host ? 8 / P : (size_t) n_attn * DI * 2);
-        p.fixed += std::max((size_t) 65 * QG * c.n_head * (c.head_dim + 2) * 4, (size_t) (kv_q8 || host ? 0 : 512) * c.n_head * 2310 * 4);   // attention partials / the prompt kernels (qwen4_qsread.inc)
+        qsa_fixed = std::max((size_t) 65 * QG * c.n_head * (c.head_dim + 2) * 4, (size_t) (kv_q8 || host ? 0 : 512) * c.n_head * 2310 * 4);   // attention partials / the prompt kernels (qwen4_qsread.inc)
         if (host) {
             p.per_token -= (size_t) n_attn * 2 * c.n_head_kv * rb;   // K / V rows in host RAM
             host_slot = (size_t) n_attn * ((2 * H + P * S) * 2 * c.n_head_kv * rb + 2 * H * DI * 2);   // ring + cache, raw-key ring (a slot)
@@ -95,6 +98,9 @@ FitPlan fit_qwen_part(const GGUFFile & f, const QwenConfig & c, bool load_mtp, b
     // MoE rows' padding (up to 7 an expert)
     const size_t FW = c.moe ? std::max<size_t>({F, (size_t) c.conv_dim(), (size_t) 2 * c.n_head * hd}) : F;
     p.fixed = (size_t) CHUNK * row + 2 * (2 * FW * E * 2) + (size_t) 7 * c.n_expert * c.moe_row_bytes() + 512 * MB + SPARE + MISC;
+    // G9_FIT_QSA (audit2-split finding 2, default 0 until the peak is measured): keep the QSA attention partials, which
+    // 2.1.2 computed above and then overwrote here
+    if (fit_sw("G9_FIT_QSA", false)) p.fixed += qsa_fixed;
     int prev = -1;
     if (dev >= 0) { G9_CK(hipGetDevice(&prev)); G9_CK(hipSetDevice(dev)); }
     p.free = device_free_bytes();
@@ -124,6 +130,10 @@ int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool k
     const int n = sscanf(sp, "%d,%d:%d", &a, &b, &k);
     if (n < 2 || a == b || a < 0 || b < 0 || a >= nd || b >= nd)
         throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": want far,home or far,home:K with two of the " + std::to_string(nd) + " visible cards");
+    // G9_SPLIT_DFLASH_CHECK (audit2-split finding 3, default 1): the DFlash2 drafter is refused on a layer split; say so
+    // here, before both cards load the model (2.1.2: the constructor refused it after the load)
+    if (fit_extra > 0 && fit_sw("G9_SPLIT_DFLASH_CHECK", true))
+        throw std::runtime_error("--dflash (the DFlash2 drafter) runs on one card or with the row split G9_RSPLIT, not with the layer split G9_SPLIT");
     const int k_lo = std::max(1, c.qwen4 ? c.ple_layer + 1 : 1), k_hi = c.n_layer - 1;
     auto plans = [&](int kk) {
         return std::make_pair(fit_qwen_part(f, c, load_mtp, kv_q8, 0, mtp_path, 0, kk, false, a),
@@ -155,6 +165,13 @@ int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool k
     if (mx <= 0) {
         line(pp.first, a, "far", 0); line(pp.second, b, "home", 0);
         throw std::runtime_error(model_path + " does not fit on the two cards, not even with a tiny context: a smaller quant is needed.");
+    }
+    // G9_SPLIT_MIN_CTX (audit2-split finding 1, default 1): one card's floor; 2.1.2 started a split with 1024 tokens
+    if (mx < 4096 && fit_sw("G9_SPLIT_MIN_CTX", true)) {
+        line(pp.first, a, "far", mx); line(pp.second, b, "home", mx);
+        throw std::runtime_error(model_path + " does not fit on the two cards with a usable context: the most that fits is --ctx " +
+                                 std::to_string(mx) + (n_slots > 1 ? " per slot" : "") + ", under the 4096 a chat needs.\n"
+                                 "  Try a smaller quant, --kv q8_0 (half the KV cache), fewer --slots, --mtp 0, or close other programs using the GPUs.");
     }
     const int ctx = std::min(n_ctx, mx);
     if (n_ctx > mx && ctx_given) {
@@ -266,6 +283,17 @@ void print_vram_use(const char * tool) {
     const char * e = getenv("G9_VRAM_LIMIT_GB");
     const size_t lim = e && *e ? std::min<size_t>((size_t) (atof(e) * 1073741824.0), tot) : tot;
     fprintf(stderr, "%s: VRAM %.1f of %.1f GB in use\n", tool, gb(lim > fr ? lim - fr : 0), gb(lim));
+    // layer split: the line above is the home card (current); the far card on its own line (audit2-split finding 4)
+    const char * sp = getenv("G9_SPLIT");
+    int a = -1, b = -1, cur = -1, nd = 0;
+    if (!sp || !*sp || sscanf(sp, "%d,%d", &a, &b) != 2 || hipGetDevice(&cur) != hipSuccess || hipGetDeviceCount(&nd) != hipSuccess ||
+        a < 0 || a >= nd || a == cur)
+        return;
+    if (hipSetDevice(a) != hipSuccess) return;
+    const size_t fr2 = device_free_bytes(), tot2 = device_total_bytes();
+    const size_t lim2 = e && *e ? std::min<size_t>((size_t) (atof(e) * 1073741824.0), tot2) : tot2;
+    fprintf(stderr, "%s: VRAM on card %d (layer split, far): %.1f of %.1f GB in use\n", tool, a, gb(lim2 > fr2 ? lim2 - fr2 : 0), gb(lim2));
+    G9_CK(hipSetDevice(cur));
 }
 
 } // namespace g9
