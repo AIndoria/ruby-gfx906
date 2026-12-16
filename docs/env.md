@@ -42,6 +42,7 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | `G9_NORM_PF` | 1 | Qwen only: the fused add + RMS norm + q8 kernel loads its strides before the sum of squares. Covers the 1024-thread launch only (the other block sizes keep the plain loop). `0`: the plain loop (same results). | A/B. | stable |
 | `G9_GDN_PF` | 1 | Qwen GDN decode head kernel loads its state rows at kernel start (in flight during the gate and norm steps). `0`: loaded in the update step (same results). | A/B. | stable |
 | `G9_D3_RT` | 1 | Qwen4 decode, one card: the MoE router + route launch (`k_q4_router_d3`) keeps all of a wave's router-row loads in flight (one memory round trip instead of several), takes one block barrier instead of two and runs the softmax and top-K in one wave with no barriers. Same numbers. `0`: `k_q4_router`. Does not cover `k_q4_router_b` (MTP verify, 2 to 8 columns). | A/B only. | default |
+| `G9_D3_RTB` | 1 | Qwen4 MTP verify and decode_batch, 2 to 8 columns: the router + route launch (`k_q4_router_b_d3`) issues a router row's loads with the first column's input, loads the next column's input during each column's sums, and runs each column's softmax and top-K in one wave with no barriers. Same numbers. `0`: `k_q4_router_b`. | A/B only. | default |
 
 ## Attention and KV cache
 

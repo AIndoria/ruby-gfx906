@@ -598,8 +598,12 @@ bool Qwen35::q4_moe(int il, int nt) {
         // decode_batch B > 1: k_q4_router_b reads the router weights once for all columns (G9_ROUTER_B=0: k_q4_router)
         static const bool rb = !getenv("G9_ROUTER_B") || atoi(getenv("G9_ROUTER_B")) != 0;
         static const bool d3rt = !getenv("G9_D3_RT") || atoi(getenv("G9_D3_RT")) != 0;
+        static const bool d3rtb = !getenv("G9_D3_RTB") || atoi(getenv("G9_D3_RTB")) != 0;
         const int nrb = (NE + (ws ? 1 : 0) + 3) / 4;
-        if (rb && !o_.reader && q4_cols() && nt > 1 && nt <= 8)
+        if (rb && !o_.reader && q4_cols() && nt > 1 && nt <= 8 && d3rtb)   // G9_D3_RTB: k_q4_router_b's numbers, less waiting
+            k_q4_router_b_d3<<<nrb + nt, 256, 0, st_>>>(Vv(L(il, "ffn_gate_inp.weight")), x, NE, mlog_.as<float>(), K, c.expert_weights_scale, ws,
+                                                        ids, wts, sg, nrb, nt);
+        else if (rb && !o_.reader && q4_cols() && nt > 1 && nt <= 8)
             k_q4_router_b<<<nrb + nt, 256, 0, st_>>>(Vv(L(il, "ffn_gate_inp.weight")), x, NE, mlog_.as<float>(), K, c.expert_weights_scale, ws,
                                                      ids, wts, sg, nrb, nt);
         else if (d3rt)   // G9_D3_RT: k_q4_router's numbers, all loads in flight, one barrier, the route in one wave
