@@ -1,5 +1,5 @@
-// GDN decode head, column-split and with the row split's output exchange inside (G9_RS_GDN, default on; =0: the v2
-// path, k_gdn_head then k_rs_join). Included by qwen35.hip just before Qwen35::layer_gdn (inside namespace g9).
+// GDN decode head, column-split and with the row split's output exchange inside (G9_RS_GDN=1; default off until it is
+// measured bit-identical: unset or 0 is the v2 path, k_gdn_head then k_rs_join). Included by qwen35.hip just before Qwen35::layer_gdn (inside namespace g9).
 //
 // v2 runs k_gdn_head as one 512-thread block a v head: 32 blocks on one card, 16 a card with G9_RSPLIT, on 60 CUs, and
 // each block streams its head's whole 128 x 128 state (64 KiB in, 64 KiB out) through one CU. Here a head's 128 state
@@ -14,6 +14,8 @@
 //    numbers as TsComm::join, so it pairs with a k_rs_join on the other card as well.
 // Bit-identical to v2: every number is computed by the same expression in the same order; only who computes it moves.
 // G9_RS_GDN_P=1|2|4 forces P (1: no column split, only the fused exchange).
+// G9_RS_GDN_J=0: the exchange stays a k_rs_join launch. Every global input is loaded at the start (v2 loads the conv
+// window, z and the norm weight only when it gets to them); the cross-block values go through L2 (agent-scope atomics).
 
 struct RsgJoin {
     int * dst; int64_t ds; int w, n, rank;
@@ -25,8 +27,8 @@ __global__ void __launch_bounds__(512) k_rsg_head(const block_q8_1 * __restrict_
         const uint8_t * __restrict__ wb, int nbE, int64_t rowb, const float * __restrict__ dt, const float * __restrict__ sa,
         const float * __restrict__ qkv, const float * __restrict__ sin, float * __restrict__ sout, const float * __restrict__ cw,
         int KC, int key_dim, float * __restrict__ S, const float * __restrict__ z, const float * __restrict__ nw,
-        float * __restrict__ y, block_q8_1 * __restrict__ yq, int Hk, float eps, float scale,
-        float * __restrict__ sog, unsigned * __restrict__ cnt, RsgJoin J) {
+        float * __restrict__ y, block_q8_1 * yq, int Hk, float eps, float scale,
+        float * sog, unsigned * cnt, RsgJoin J) {
     __shared__ float sq[SV], sk[SV], sv[SV], so[SV], red[16], gb[2];
     __shared__ int last;
     const int h = blockIdx.x / P, pc = blockIdx.x % P;
@@ -42,6 +44,21 @@ __global__ void __launch_bounds__(512) k_rsg_head(const block_q8_1 * __restrict_
 #pragma unroll
         for (int r = 0; r < RPL; ++r) mm[pp][r] = row[r * LPC + t % LPC];
     }
+    // everything else the block reads, loaded up front as well (v2 waits for each in turn): the conv window and
+    // weights, z and the norm weight, dt and a. The same values, read earlier: the arithmetic below is unchanged.
+    constexpr int KCC = 4;   // conv width (rs_gdn checks ssm_conv == 4)
+    const int cpart = t / SV, cj = t % SV;
+    const int ch = cpart == 0 ? hk * SV + cj : cpart == 1 ? key_dim + hk * SV + cj : 2 * key_dim + h * SV + cj;
+    float win[KCC], cwv[KCC];
+    if (t < 3 * SV) {
+#pragma unroll
+        for (int i = 0; i < KCC - 1; ++i) win[i] = sin[ch * (KCC - 1) + i];
+        win[KCC - 1] = qkv[ch];
+#pragma unroll
+        for (int i = 0; i < KCC; ++i) cwv[i] = cw[ch * KCC + i];
+    }
+    const float zz = t < SV ? z[h * SV + t] : 0.0f, nwt = t < SV ? nw[t] : 0.0f;
+    const float dth = dt[h], sah = sa[h];
     // 1. alpha (threads 0..255), beta (threads 256..511): gdn_head_body's step 1
     {
         const int i = t & 255;
@@ -71,23 +88,21 @@ __global__ void __launch_bounds__(512) k_rsg_head(const block_q8_1 * __restrict_
         if (t == 0 || t == 256) {
             float s = 0.0f;
             for (int w = t / 64; w < t / 64 + 4; ++w) s += red[w];
-            if (t == 0) { const float x = s + dt[h]; const float sp = x > 20.0f ? x : log1pf(expf(x)); gb[0] = sp * sa[h]; }
+            if (t == 0) { const float x = s + dth; const float sp = x > 20.0f ? x : log1pf(expf(x)); gb[0] = sp * sah; }
             else gb[1] = 1.0f / (1.0f + expf(-s));
         }
     }
     // 2. conv + silu (the window written by the head's block 0 only)
     if (t < 3 * SV) {
-        const int part = t / SV, j = t % SV;
-        const int ch = part == 0 ? hk * SV + j : part == 1 ? key_dim + hk * SV + j : 2 * key_dim + h * SV + j;
-        float win[8];
-        for (int i = 0; i < KC - 1; ++i) win[i] = sin[ch * (KC - 1) + i];
-        win[KC - 1] = qkv[ch];
         float s = 0.0f;
-        for (int i = 0; i < KC; ++i) s += win[i] * cw[ch * KC + i];
+#pragma unroll
+        for (int i = 0; i < KCC; ++i) s += win[i] * cwv[i];
         const float o = s / (1.0f + expf(-s));
-        if (part == 0) sq[j] = o; else if (part == 1) sk[j] = o; else sv[j] = o;
-        if (pc == 0 && (part == 2 || h < Hk))
-            for (int i = 0; i < KC - 1; ++i) sout[ch * (KC - 1) + i] = win[i + 1];
+        if (cpart == 0) sq[cj] = o; else if (cpart == 1) sk[cj] = o; else sv[cj] = o;
+        if (pc == 0 && (cpart == 2 || h < Hk)) {
+#pragma unroll
+            for (int i = 0; i < KCC - 1; ++i) sout[ch * (KCC - 1) + i] = win[i + 1];
+        }
     }
     __syncthreads();
     // 3. l2norm q (waves 0-1), k (waves 2-3)
@@ -133,23 +148,34 @@ __global__ void __launch_bounds__(512) k_rsg_head(const block_q8_1 * __restrict_
             for (int r = 0; r < RPL; ++r) { m[r] = eg * m[r] + sk[r * LPC + lc] * delta; at += m[r] * sq[r * LPC + lc]; }
 #pragma unroll
             for (int o = LPC / 2; o > 0; o >>= 1) at += __shfl_xor(at, o, 64);
-            if (lc == 0) { if constexpr (P > 1) sog[h * SV + col] = at * scale; else so[col] = at * scale; }
+            if (lc == 0) { if constexpr (P > 1) __hip_atomic_store(sog + h * SV + col, at * scale, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); else so[col] = at * scale; }
+            if constexpr (P > 1) {   // stored after the count below
 #pragma unroll
-            for (int r = 0; r < RPL; ++r) row[r * LPC + lc] = m[r];
+                for (int r = 0; r < RPL; ++r) mm[pp][r] = m[r];
+            } else {
+#pragma unroll
+                for (int r = 0; r < RPL; ++r) row[r * LPC + lc] = m[r];
+            }
         }
     }
     if constexpr (P > 1) {   // the head's last block to get here does step 5 on all SV outputs
         __threadfence();
         __syncthreads();
         if (t == 0) {
-            const unsigned o = atomicAdd(cnt + h, 1u);
+            const unsigned o = __hip_atomic_fetch_add(cnt + h, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
             last = o == (unsigned) (P - 1);
-            if (last) cnt[h] = 0u;
+            if (last) __hip_atomic_store(cnt + h, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
+#pragma unroll
+        for (int pp = 0; pp < NP; ++pp) {   // the new state, written while the count is in flight
+            float * row = S + ((int64_t) h * SV + cb + pp * CPP + t / LPC) * SV;
+#pragma unroll
+            for (int r = 0; r < RPL; ++r) row[r * LPC + t % LPC] = mm[pp][r];
         }
         __syncthreads();
         if (!last) return;
-        __builtin_amdgcn_buffer_wbinvl1();
-        if (t < SV) so[t] = sog[h * SV + t];
+        __threadfence();
+        if (t < SV) so[t] = __hip_atomic_load(sog + h * SV + t, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);   // from L2, never a stale L1 line
     }
     __syncthreads();
     // 5. gated rms norm + q8_1: gdn_head_body's step 5
@@ -164,8 +190,7 @@ __global__ void __launch_bounds__(512) k_rsg_head(const block_q8_1 * __restrict_
             float ss = 0.0f;
             for (int i = 0; i < SV / 64; ++i) ss += red[i];
             const float sc = rsqrtf(ss / SV + eps);
-            const float zz = z[h * SV + t];
-            const float yi = (sc * v * nw[t]) * gdn_gate(zz);
+            const float yi = (sc * v * nwt) * gdn_gate(zz);
             const int i = h * SV + t;
             y[i] = yi;
             float amax = fabsf(yi);
@@ -185,20 +210,19 @@ __global__ void __launch_bounds__(512) k_rsg_head(const block_q8_1 * __restrict_
         __threadfence();
         __syncthreads();
         if (t == 0) {
-            const unsigned o = atomicAdd(cnt + 63, 1u);
+            const unsigned o = __hip_atomic_fetch_add(cnt + 63, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
             last = o == (unsigned) (gridDim.x / P - 1);
-            if (last) cnt[63] = 0u;
+            if (last) __hip_atomic_store(cnt + 63, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         }
         __syncthreads();
         if (!last) return;
-        __builtin_amdgcn_buffer_wbinvl1();
-        const int n4 = J.n * J.w / 4, w4 = J.w / 4;
+        __threadfence();
+        const int n4 = J.n * J.w / 4, w4 = J.w / 4, ni = J.n * J.w;
         const int * src = (const int *) yq;
-        for (int i = t; i < n4; i += 512) {
-            const int r = i / w4, c = (i % w4) * 4;
-            const int4 v = ((const int4 *) src)[i];
-            ((int4 *) J.mine)[i] = v;
-            *(int4 *) (J.dst + r * J.ds + J.rank * J.w + c) = v;
+        for (int i = t; i < ni; i += 512) {   // other blocks' q8_1 output: read from L2
+            const int v = __hip_atomic_load(src + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            J.mine[i] = v;
+            J.dst[(i / J.w) * J.ds + J.rank * J.w + i % J.w] = v;
         }
         __threadfence_system();
         __syncthreads();
@@ -219,7 +243,7 @@ __global__ void __launch_bounds__(512) k_rsg_head(const block_q8_1 * __restrict_
 }
 
 static bool rs_gdn_on() {
-    static const bool on = !getenv("G9_RS_GDN") || atoi(getenv("G9_RS_GDN")) != 0;
+    static const bool on = getenv("G9_RS_GDN") && atoi(getenv("G9_RS_GDN")) != 0;   // off until proven bit-identical
     return on;
 }
 
@@ -231,13 +255,14 @@ bool Qwen35::rs_gdn(int il, float * zp) {
     if (!gpf) return false;   // G9_GDN_PF=0 asks for v2's late state loads
     const QwenConfig & c = c_;
     const int E = c.n_embd, H = c.ssm_v_heads, Hk = c.ssm_k_heads, SV = c.ssm_state;
-    if (H > 63 || H < 1 || il < 0 || il >= c.n_layer_all) return false;
+    if (c.ssm_conv != 4 || H > 63 || H < 1 || il < 0 || il >= c.n_layer_all) return false;
     static const int pe = getenv("G9_RS_GDN_P") ? atoi(getenv("G9_RS_GDN_P")) : 0;
     const int P = pe == 1 || pe == 2 || pe == 4 ? pe : H <= 16 ? 4 : H <= 32 ? 2 : 1;
     // the exchange in the launch: TsComm::join's one-chunk, one-block case only (else the v2 join after it)
     const int KD = c.key_dim(), w = KD / 32 * 9, n = c.ssm_inner / KD;
     static const size_t dma = (size_t) (getenv("G9_RS_DMA") ? atoll(getenv("G9_RS_DMA")) : 128) << 10;
-    const bool join = rs_ && comm_ && KD % 32 == 0 && c.ssm_inner % KD == 0 && w % 4 == 0 && (size_t) n * w <= 2048 &&
+    static const bool jon = !getenv("G9_RS_GDN_J") || atoi(getenv("G9_RS_GDN_J")) != 0;   // 0: the exchange stays k_rs_join's
+    const bool join = jon && rs_ && comm_ && KD % 32 == 0 && c.ssm_inner % KD == 0 && w % 4 == 0 && (size_t) n * w <= 2048 &&
                       (size_t) n * w <= TS_FLOATS && !(dma && (size_t) n * w * 4 >= dma);
     if (P == 1 && !join) return false;   // nothing gained over v2
     const DevMat & Wa = M(L(il, "ssm_alpha.weight")), & Wb = M(L(il, "ssm_beta.weight"));
