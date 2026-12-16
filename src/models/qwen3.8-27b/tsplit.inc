@@ -118,9 +118,13 @@ struct TsComm {
 };
 
 // rank 1's host thread: one job at a time
+// bal (G9_RS_BAL, row split, default on): the two host threads wait for each other spinning on the CPU's pause instruction
+// instead of yielding. Traces of the row split's decode (kmap rounds 2c, 15-16 Dec) show both cards' kernels equally long
+// (within 0.2 %): the card whose host thread is late (most often card 2, the worker's) waits less at the exchanges and the
+// other waits for it. A yield on a loaded box can hand the core away, and the posted job starts late. =0: yield as before.
 class TsWorker {
 public:
-    explicit TsWorker(int dev) : th_([this, dev] { loop(dev); }) {}
+    explicit TsWorker(int dev, bool bal = false) : bal_(bal), th_([this, dev] { loop(dev); }) {}
     ~TsWorker() {
         { std::lock_guard<std::mutex> l(m_); quit_ = true; posted_.fetch_add(1); }
         cv_.notify_one();
@@ -132,12 +136,16 @@ public:
     }
     // waits for the posted job; returns what it threw (null: nothing)
     std::exception_ptr wait() {
-        while (done_.load(std::memory_order_acquire) != posted_.load()) std::this_thread::yield();
+        while (done_.load(std::memory_order_acquire) != posted_.load()) relax();
         std::exception_ptr e = ex_;
         ex_ = nullptr;
         return e;
     }
 private:
+    void relax() const {
+        if (bal_) { for (int i = 0; i < 16; ++i) __builtin_ia32_pause(); }
+        else std::this_thread::yield();
+    }
     void loop(int dev) {
         G9_CK(hipSetDevice(dev));
         uint64_t seen = 0;
@@ -145,7 +153,7 @@ private:
             // spin a little (decode posts every few ms), then sleep
             const auto t0 = std::chrono::steady_clock::now();
             while (posted_.load() == seen && std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(2))
-                std::this_thread::yield();
+                relax();
             std::function<void()> f;
             {
                 std::unique_lock<std::mutex> l(m_);
@@ -164,6 +172,7 @@ private:
     std::atomic<uint64_t> posted_{0}, done_{0};
     std::exception_ptr ex_;
     bool quit_ = false;
+    const bool bal_;
     std::thread th_;   // last: starts after the members above exist
 };
 
