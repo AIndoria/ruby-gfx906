@@ -95,13 +95,13 @@ __global__ void __launch_bounds__(256) k_q4_router_b(const float * __restrict__ 
     }
 }
 
-// G9_D3_RTB (default 1): k_q4_router_b's numbers, bit for bit, with less waiting (k_q4_router_d3's changes, for 2..8
+// G9_D3_RTB (default 0, slower in micro 1216-113527: 17.1 -> 19.7 us a launch): k_q4_router_b's numbers, bit for bit, with less waiting (k_q4_router_d3's changes, for 2..8
 // columns). Row blocks: the wave index in an SGPR (readfirstlane); the row's 8 float4 and column 0's 8 float4 of x issued
 // together (sched_barrier), and column t + 1's x loads issued before column t's sums (k_q4_router_b waited one L2 round
 // trip a column); the sums, butterfly and stores unchanged. Route blocks: wave 0 alone (waves 1..3 leave at once), lane
 // 0 waits and counts as before, then k_q4_router_d3's one-wave route (no barrier, no LDS; block_max / block_sum as the
 // four waves' butterflies combined in wave order; the top-K unchanged). Same grid, arguments and counters (q4_rb_cnt).
-// G9_D3_RTB=0: k_q4_router_b.
+// G9_D3_RTB unset or 0: k_q4_router_b.
 __global__ void __launch_bounds__(256) k_q4_router_b_d3(const float * __restrict__ W, const float * __restrict__ x, int N, float * lg, int K,
         float scale, const float * __restrict__ ws, int * __restrict__ ids, float * __restrict__ wts, float * __restrict__ sg, int nrb, int nt) {
     const int w = __builtin_amdgcn_readfirstlane(threadIdx.x / 64), l = threadIdx.x % 64;
