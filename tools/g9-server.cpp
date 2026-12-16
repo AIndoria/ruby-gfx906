@@ -350,13 +350,28 @@ public:
             live_[s].processing.store(false, std::memory_order_relaxed);
             live_[s].n_prompt_cache.store(0, std::memory_order_relaxed);
         }
-        // Opt in only on the tested single-card Qwen4 configuration. Keep the
-        // native controller for the reader, solo, paired and mixed workloads.
-        const char *budget = getenv("G9_MTP_BUDGET");
-        budget_ = budget && atoi(budget) == 1 && sched_ && n_slots >= 3 && n_slots <= VerifyBatch::max_slots &&
-                  bmax_ >= n_slots && mtp_d_ == 2 && kv_q8 && !m_->kv_host() && !m_->has_dflash() &&
-                  !m_->rsplit() && m_->can_verify_batch(2, 2) && (!getenv("G9_WARMUP") || atoi(getenv("G9_WARMUP"))) &&
-                  m_->enable_verify_batch();
+        // Opt in only on the tested single-card Qwen4 configuration, at any MTP depth of 2 or more (the shipped --mtp auto
+        // is 4): the shared rounds cap each writer's drafts by the shared rows, the release scheduler keeps the configured
+        // depth for the reader, solo, paired and mixed workloads. Requested but off: the log says why.
+        if (const char *budget = getenv("G9_MTP_BUDGET"); budget && atoi(budget) == 1) {
+            std::string why;
+            auto need = [&](bool ok, const char *what) { if (!ok) why += (why.empty() ? "" : ", ") + std::string(what); };
+            need(sched_, "slot scheduling is off");
+            need(n_slots >= 3 && n_slots <= VerifyBatch::max_slots, "it needs 3 or 4 slots");
+            need(bmax_ >= n_slots, "--batch-max is below the slot count");
+            need(mtp_d_ >= 2, "it needs MTP at depth 2 or more");
+            need(kv_q8, "it needs --kv q8_0");
+            need(!m_->kv_host(), "host KV");
+            need(!m_->has_dflash(), "the DFlash2 drafter");
+            need(!m_->split() && !m_->tsplit() && !m_->rsplit(), "a split over cards");
+            need(m_->can_verify_batch(2, 2), "batched verify is off (G9_MTP_BATCH=0)");
+            need(!getenv("G9_WARMUP") || atoi(getenv("G9_WARMUP")), "G9_WARMUP=0");
+            if (why.empty() && !m_->enable_verify_batch()) why = "the model has no batched verify here";
+            budget_ = why.empty();
+            if (budget_) fprintf(stderr, "g9-server: writer budget on (G9_MTP_BUDGET=1): 3 or 4 writers share %d verify rows, MTP depth %d otherwise\n",
+                                 VerifyBatch::max_rows, mtp_d_);
+            else fprintf(stderr, "g9-server: writer budget requested (G9_MTP_BUDGET=1) but off: %s\n", why.c_str());
+        }
         const int nv = std::max(1, 4 / n_slots);   // checkpoints a slot kept in VRAM (~160 MB each); the rest go to host RAM
         for (int s = 0; s < n_slots; ++s) {        // each slot's state buffers keep their addresses, so a store per slot
             m_->use_slot(s);
@@ -1105,16 +1120,28 @@ private:
         constexpr int N = VerifyBatch::max_slots;
         const int n = (int)active.size(), width = m.h_width(), k = mtp_gap > 0 ? 2 : 1;
         int vocab[N], look[N]{}, index[N], ids[2*N];
-        int32_t history[N][VerifyBatch::max_drafts];
+        int32_t history[N][VerifyBatch::max_drafts], longer[N][VerifyBatch::max_drafts];
+        int lb[N], lc[N]{};
+        bool copied[N]{};
         float scores[2*N];
         bool more[N]{};
         std::array<int,N> limit{};
         limit.fill(VerifyBatch::max_drafts);
+        static const bool lk_on = !getenv("G9_LOOKUP") || atoi(getenv("G9_LOOKUP")) != 0;
         for (int i = 0; i < n; ++i) {
             Slot &s = S_[active[i]];
             const int size = (int)s.cur.size();
             look[i] = s.ctl.lookup([&](int j){ return j < size ? s.cur[j] : s.y; },
                                    size+1, history[i], VerifyBatch::max_drafts);
+            // 2.1.2's long lookup (lk_find: the reply's own text, then the request's numbered lines without their
+            // numbers), as mtp_cycle offers it: only when no short lookup matched, taken below when the head's first draft
+            // agrees and LookupCtl picks it. A lane takes at most the rows it is given.
+            lb[i] = -1;
+            if (lk_on && look[i] == 0 && s.ctl.ngk == 0) {
+                const int len = lk_find(s, size + 1, longer[i], VerifyBatch::max_drafts, lc[i]);
+                if (len > 0 && lc[i] > 0) lb[i] = LookupCtl::bucket(len);
+            }
+            s.lk_run = false;   // a lookup run starts only from mtp_cycle's own cycles
             more[i] = true;
             vocab[i] = s.ctl.draft_vocab();
         }
@@ -1148,6 +1175,10 @@ private:
                         p.md0=ids[off];
                         p.ng=s.ctl.take(look[i], history[i], p.md0);
                         if (p.ng) std::copy_n(history[i],p.ng,p.drafts.begin());
+                        else if (lb[i] >= 0 && longer[i][0] == p.md0 && lkc_.pick(lb[i])) {
+                            p.ng = lc[i]; copied[i] = true;
+                            std::copy_n(longer[i], p.ng, p.drafts.begin());
+                        }
                     }
                     p.depth=p.ng ? p.ng : d+1;
                     more[i]=!p.ng && d+1 < limit[i] && d+1 < s.ctl.mtp_depth() && (k==1 || scores[off]-scores[off+1]>=mtp_gap);
@@ -1163,7 +1194,8 @@ private:
                     for (int i=0; i<n; ++i) {
                         const auto &ctl = S_[active[i]].ctl;
                         const int want = result[i].ng ? result[i].ng : more[i] ? ctl.mtp_depth() : 1;
-                        const float rate = result[i].ng ? ctl.gng : ctl.a0;
+                        // a long match the head agrees with: the likeliest lane to keep its extra rows
+                        const float rate = copied[i] ? 1.0f : result[i].ng ? ctl.gng : ctl.a0;
                         if (want > limit[i] && rate / limit[i] > score) {
                             best = i;
                             score = rate / limit[i];
