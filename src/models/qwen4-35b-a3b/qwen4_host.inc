@@ -62,6 +62,8 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
             if (nt <= fn && inject && !card_shared && split_ == 0 && (!comm_ || rs_) && Wd.L.n_rg == 5) {
 #define Q4_FN(N_) case N_: k_hcfn<N_><<<60, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, yqd, hl, ps, NL, sc, \
                     c.eps, (block_q8_1 *) q8b_.p, xo, qo); break;
+                if (!rs_hc_fn(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, yqd, hl, ps, NL, sc, c.eps,
+                              (block_q8_1 *) q8b_.p, xo, qo, st_))
                 switch (nt) { Q4_FN(2) Q4_FN(3) Q4_FN(4) Q4_FN(5) Q4_FN(6) Q4_FN(7) default: Q4_FN(8) }
 #undef Q4_FN
                 hinj_p_ ^= 1;
