@@ -162,7 +162,7 @@ __global__ void k_gdn_gates(const float * __restrict__ alpha, const float * __re
 
 // ggml_gated_delta_net, one token, ggml-cuda's decode layout and formula (gated_delta_net_cuda, !KDA):
 // state M[h][col][i] (= S[i][col]); 16 lanes own one column, 8 values each; 4 columns per wave, 4 waves per block.
-//   kv = M[col]Â·k; delta = (v[col] - exp(g) kv) beta; M[col] = exp(g) M[col] + k delta; out[col] = (M[col]Â·q) scale
+//   kv = M[col]·k; delta = (v[col] - exp(g) kv) beta; M[col] = exp(g) M[col] + k delta; out[col] = (M[col]·q) scale
 template <int SV>
 __global__ void __launch_bounds__(256) k_gdn_step(float * __restrict__ S, const float * __restrict__ qc, const float * __restrict__ kc,
                                                   const float * __restrict__ vc, const float * __restrict__ g, const float * __restrict__ beta,
