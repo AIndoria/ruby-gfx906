@@ -6,7 +6,7 @@
 // block 0 runs k_rs_join's steps (one block, flag 0 of the slot), then raises a VRAM flag; the other blocks wait for that
 // flag and then run k_mv_fast's body unchanged on the joined vector. Attention quantises its own half first (q8_1 blocks
 // are 32 values each, the halves are whole blocks, so the joined q8_1 vector is the one-card one), then folds.
-// Same values in, same arithmetic: bit-identical. G9_RS_FOLD=0: the v2 path exactly.
+// Same values in, same arithmetic: bit-identical. Off by default (G9_RS_FOLD=1: on); off is the v2 path exactly.
 //
 // Included twice: by src/kernels/mv.hip (G9_RS_FOLD_MV_TU: the kernel and its launcher, beside k_mv_fast) and by
 // qwen35.hip after qwen4_rsplit.inc (the host side, which owns TsComm). Both inside namespace g9.
@@ -111,7 +111,7 @@ void mv_q8_fold(const DevMat & W, const void * y, int64_t ys, float * out, int64
 #else
 // ---------------------------------------------------------------- host side (qwen35.hip, after TsComm)
 static bool rs_fold_on() {
-    static const bool on = !getenv("G9_RS_FOLD") || atoi(getenv("G9_RS_FOLD")) != 0;
+    static const bool on = getenv("G9_RS_FOLD") && atoi(getenv("G9_RS_FOLD")) != 0;   // off until built and micro-tested on two cards
     return on;
 }
 
