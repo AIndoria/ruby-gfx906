@@ -2268,7 +2268,11 @@ struct DevScope {   // run allocations on card d (-1: the current card), then sw
 
 #include "tsplit.inc"
 #include "../qwen4-35b-a3b/qwen4_rsplit.inc"
+<<<<<<< HEAD
 #include "../qwen4-35b-a3b/rs_mtp.inc"
+=======
+#include "../qwen4-35b-a3b/rs_fold.inc"
+>>>>>>> ss-fold
 
 bool Qwen35::ts_fan() const { return ts_ && !ts_->inside; }
 
@@ -2938,6 +2942,7 @@ void Qwen35::out_gdn(int il, int nt) {
         if (rs_out(il, nt, true)) return;
         const int KD = c_.key_dim(), w = KD / 32 * 9;
         part(PGDN);
+        if (rs_fold_gdn(*comm_, ts_rank_, Wo, y, w, nt * (c_.ssm_inner / KD), rsj_.p, t_.as<float>(), nt, st_)) return;   // G9_RS_FOLD
         comm_->join(ts_rank_, y, w, rsj_.p, 2 * w, w, nt * (c_.ssm_inner / KD), st_);
         part(PJOIN);
         y = rsj_.p;
@@ -2973,6 +2978,7 @@ void Qwen35::out_attn(int il, int nt) {
     if (rs_out(il, nt, false)) return;
     if (rs_out_i8(L(il, "attn_output.weight"), ao_.as<float>(), K, nt)) return;
     part(PATT);
+    if (rs_fold_attn(*comm_, ts_rank_, M(L(il, "attn_output.weight")), ao_.as<float>(), K, q8_.p, t_.as<float>(), nt, st_)) { q8_src_ = nullptr; return; }   // G9_RS_FOLD
     comm_->join(ts_rank_, ao_.p, K, rsj_.p, 2 * K, K, nt, st_);
     part(PJOIN);
     q8_src_ = nullptr;
