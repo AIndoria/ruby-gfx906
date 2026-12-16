@@ -183,6 +183,8 @@ private:
     void out_gdn_f(int il, int nt);        // the same from fp32 (gn_)
     bool rs_gdn(int il, float * zp);       // rs_gdn.inc: GDN decode head, column-split, exchange inside (G9_RS_GDN)
     bool rs_gdn_ver(int il, int nt, const float * qs, const float * ks, const float * vs, const float * gs, const float * zp, int64_t zst);   // its verify (forward_n) part
+    bool rs_gdn_ver2(int il, int nt, const float * qkvs, int64_t qst, float * ks, float * vs, float * gs, const float * zp, int64_t zst);   // the verify with pre folded in
+    bool rs_gdn_commit(const DevBuf & cl, int nr, int a);   // rs_gdn.inc: commit's k_gdn_commit, loads up front
     DevBuf rsg_;                           // its counters and step outputs
     bool rs_out_i8(const std::string & name, const float * x, int kd, int nt, float * out = nullptr);   // out null: t_
     void ffn_dense_rs(int il, int nt, const char * gate, const char * up, const char * down, float * out);   // rsplit27.inc

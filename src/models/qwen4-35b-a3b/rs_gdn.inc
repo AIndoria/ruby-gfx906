@@ -263,7 +263,7 @@ __global__ void __launch_bounds__(512) k_rsg_head(const block_q8_1 * __restrict_
 }
 
 static bool rs_gdn_on() {
-    static const bool on = !getenv("G9_RS_GDN") || atoi(getenv("G9_RS_GDN")) != 0;   // on: rounds 3-5
+    static const bool on = !getenv("G9_RS_GDN") || atoi(getenv("G9_RS_GDN")) != 0;   // on: rounds 3-8
     return on;
 }
 
@@ -518,5 +518,371 @@ bool Qwen35::rs_gdn_ver(int il, int nt, const float * qs, const float * ks, cons
     part(PGDN);
     const DevMat & Wo = M(L(il, "ssm_out.weight"));
     mv_q8(Wo, 0, rsj_.p, Wo.L.K / QK8, t_.as<float>(), Wo.L.N, nt, st_);
+    return true;
+}
+
+// ---- k_rsg_ver2: k_gdn_pf_pre folded in as well (q8_0 alpha / beta with nbE <= 64, conv width 4): one launch a layer for
+// the whole GDN verify. Each block computes pre's steps for its head and all nt tokens itself (the head's P blocks
+// repeat them; q / k depend on h % Hk only), spread over the block: a wave a dot (pre's dot lives in its wave 0, its
+// other three waves add +0 in order: kept), a thread an (token, channel) of the conv, two waves a (token, q or k) for
+// l2norm. The head's block 0 writes ks / vs / gs for k_gdn_commit (ks by the first Hk heads, as pre does).
+template <int SV, int P, bool JOIN, int NTM>
+__global__ void __launch_bounds__(512) k_rsg_ver2(int nt, const block_q8_1 * __restrict__ xq, const uint8_t * __restrict__ wa,
+        const uint8_t * __restrict__ wb, int nbE, int64_t rowb, const float * __restrict__ dt, const float * __restrict__ sa,
+        const float * __restrict__ qkv, int64_t qst, const float * __restrict__ sin, const float * __restrict__ cw, int key_dim,
+        float * __restrict__ ksg, float * __restrict__ vsg, float * __restrict__ gsg, const float * __restrict__ S, int Hk, int H,
+        float scale, const float * __restrict__ z, int64_t zst, const float * __restrict__ nw, float * __restrict__ y, block_q8_1 * yq,
+        float eps, float * sog, unsigned * cnt, RsgJoin J) {
+    constexpr int KC = 4, LPC = 16, RPL = SV / LPC, CPP = 512 / LPC, CPB = SV / P, NP = CPB / CPP, TPR = 512 / SV;
+    static_assert(CPB % CPP == 0 && SV == 128, "k_rsg_ver2 shape");
+    __shared__ float lk[NTM][SV], lq[NTM][SV], lv[NTM][SV], lg[NTM][2], sol[NTM][SV], red[2 * NTM], rab[NTM][2], rl[NTM][4];
+    __shared__ block_q8_1 yl[JOIN ? NTM * SV / 32 : 1];
+    __shared__ int last;
+    const int h = blockIdx.x / P, pc = blockIdx.x % P, t = threadIdx.x, hk = h % Hk, lc = t % LPC, cb = pc * CPB, wv = t / 64, ln = t % 64;
+    float mm[NP][RPL];
+#pragma unroll
+    for (int pp = 0; pp < NP; ++pp) {
+        const float * row = S + ((int64_t) h * SV + cb + pp * CPP + t / LPC) * SV;
+#pragma unroll
+        for (int r = 0; r < RPL; ++r) mm[pp][r] = row[r * LPC + lc];
+    }
+    constexpr int NR = (NTM + TPR - 1) / TPR;
+    float zz[NR];
+    const float nwt = nw[t % SV], dth = dt[h], sah = sa[h];
+#pragma unroll
+    for (int u = 0; u < NR; ++u) { const int tk = t / SV + TPR * u; zz[u] = tk < nt ? z[(int64_t) tk * zst + h * SV + t % SV] : 0.0f; }
+    // pre 1: alpha / beta, dot d = (token d / 2, alpha or beta) on wave d % 8
+    {
+        const uint8_t * w = (ln < nbE) ? ((wv & 1) ? wb : wa) + (int64_t) h * rowb + (int64_t) ln * 34 : nullptr;
+        int wq[8] = {}; float d8 = 0.0f;
+        if (w) {
+            __half_raw hr; hr.x = *(const uint16_t *) w;
+            d8 = __half2float(__half(hr));
+#pragma unroll
+            for (int k = 0; k < 8; ++k) wq[k] = *(const int *) (w + 2 + 4 * k);
+        }
+#pragma unroll
+        for (int u = 0; u < (2 * NTM + 7) / 8; ++u) {
+            const int d = wv + 8 * u, tk = d / 2;
+            if (tk >= nt) break;   // wave-uniform
+            float p = 0.0f;
+            if (w) {
+                const block_q8_1 & xb = xq[(int64_t) tk * nbE + ln];
+                int sumi = 0;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) sumi = __builtin_amdgcn_sdot4(wq[k], *(const int *) (xb.qs + 4 * k), sumi, false);
+                p = d8 * __low2float(xb.ds) * (float) sumi;
+            }
+#pragma unroll
+            for (int o = 32; o > 0; o >>= 1) p += __shfl_xor(p, o, 64);
+            if (ln == 0) rab[tk][d & 1] = p;
+        }
+    }
+    // pre 2: conv + silu, item (token, channel of q k v)
+    constexpr int NCI = (NTM * 3 * SV + 511) / 512;
+#pragma unroll
+    for (int u = 0; u < NCI; ++u) {
+        const int it = t + 512 * u, tk = it / (3 * SV), cc = it % (3 * SV), part = cc / SV, j = cc % SV;
+        if (tk >= nt) break;
+        const int ch = part == 0 ? hk * SV + j : part == 1 ? key_dim + hk * SV + j : 2 * key_dim + h * SV + j;
+        float win[KC];
+#pragma unroll
+        for (int i = 0; i < KC; ++i) {
+            const int r = tk - (KC - 1) + i;
+            win[i] = r < 0 ? sin[ch * (KC - 1) + KC - 1 + r] : qkv[(int64_t) r * qst + ch];
+        }
+        float s = 0.0f;
+#pragma unroll
+        for (int i = 0; i < KC; ++i) s += win[i] * cw[ch * KC + i];
+        const float o = s / (1.0f + expf(-s));
+        if (part == 0) lq[tk][j] = o; else if (part == 1) lk[tk][j] = o; else lv[tk][j] = o;
+    }
+    __syncthreads();
+    // pre 1 (end): g, beta as pre computes them (its waves 1-3 add +0)
+    if (t < 2 * nt) {
+        const int tk = t / 2;
+        float s = 0.0f;
+        s += rab[tk][t & 1]; s += 0.0f; s += 0.0f; s += 0.0f;
+        if ((t & 1) == 0) { const float x = s + dth; const float sp = x > 20.0f ? x : log1pf(expf(x)); lg[tk][0] = sp * sah; }
+        else lg[tk][1] = 1.0f / (1.0f + expf(-s));
+    }
+    // pre 3: l2norm, sums: (token, q / k) on two waves
+    constexpr int NLI = (NTM * 2 * SV + 511) / 512;
+    float lvv[NLI];
+#pragma unroll
+    for (int u = 0; u < NLI; ++u) {
+        const int it = t + 512 * u, tk = it / (2 * SV), j = it % (2 * SV);
+        lvv[u] = 0.0f;
+        if (tk >= nt) break;
+        lvv[u] = j < SV ? lq[tk][j] : lk[tk][j - SV];
+        float s = lvv[u] * lvv[u];
+#pragma unroll
+        for (int o = 32; o > 0; o >>= 1) s += __shfl_xor(s, o, 64);
+        if (ln == 0) rl[tk][j / 64] = s;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int u = 0; u < NLI; ++u) {
+        const int it = t + 512 * u, tk = it / (2 * SV), j = it % (2 * SV);
+        if (tk >= nt) break;
+        const int b0 = j < SV ? 0 : SV / 64;
+        float ss = 0.0f;
+        for (int i = 0; i < SV / 64; ++i) ss += rl[tk][b0 + i];
+        const float sc = rsqrtf(ss / SV + eps / SV);
+        const float r = (lvv[u] * sc) * (1.0f / sqrtf((float) SV));
+        if (j < SV) lq[tk][j] = r;
+        else {
+            lk[tk][j - SV] = r;
+            if (pc == 0 && h < Hk) ksg[((int64_t) tk * Hk + hk) * SV + j - SV] = r;
+        }
+    }
+    if (pc == 0) {   // the saved rows k_gdn_commit reads
+        for (int i = t; i < nt * SV; i += 512) vsg[((int64_t) (i / SV) * H + h) * SV + i % SV] = lv[i / SV][i % SV];
+    }
+    __syncthreads();
+    if (pc == 0 && t < 2 * nt) gsg[((int64_t) (t / 2) * H + h) * 2 + t % 2] = lg[t / 2][t % 2];
+    // scan (k_gdn_pf_scan_c's math, as k_rsg_ver)
+    for (int tt = 0; tt < nt; ++tt) {
+        const float eg = expf(lg[tt][0]), be = lg[tt][1];
+        float k[RPL], q[RPL];
+#pragma unroll
+        for (int r = 0; r < RPL; ++r) { k[r] = lk[tt][r * LPC + lc]; q[r] = lq[tt][r * LPC + lc]; }
+#pragma unroll
+        for (int pp = 0; pp < NP; ++pp) {
+            const int col = cb + pp * CPP + t / LPC;
+            const float v = lv[tt][col];
+            float kv = 0.0f;
+#pragma unroll
+            for (int r = 0; r < RPL; ++r) kv += mm[pp][r] * k[r];
+            kv = row16_sum(kv);
+            const float delta = (v - eg * kv) * be;
+            float at = 0.0f;
+#pragma unroll
+            for (int r = 0; r < RPL; ++r) { mm[pp][r] = eg * mm[pp][r] + k[r] * delta; at += mm[pp][r] * q[r]; }
+            at = row16_sum(at);
+            if (lc == 0) {
+                if constexpr (P > 1) __hip_atomic_store(sog + ((int64_t) tt * H + h) * SV + col, at * scale, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                else sol[tt][col] = at * scale;
+            }
+        }
+    }
+    if constexpr (P > 1) {
+        __threadfence();
+        __syncthreads();
+        if (t == 0) {
+            const unsigned o = __hip_atomic_fetch_add(cnt + h, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+            last = o == (unsigned) (P - 1);
+            if (last) __hip_atomic_store(cnt + h, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
+        __syncthreads();
+        if (!last) return;
+        __threadfence();
+        for (int i = t; i < nt * SV; i += 512)
+            sol[i / SV][i % SV] = __hip_atomic_load(sog + ((int64_t) (i / SV) * H + h) * SV + i % SV, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    __syncthreads();
+    // post (as k_rsg_ver)
+    const int c = t % SV, HS = H * SV;
+    float vv[NR];
+#pragma unroll
+    for (int u = 0; u < NR; ++u) {
+        const int tk = t / SV + TPR * u;
+        vv[u] = tk < nt ? sol[tk][c] : 0.0f;
+        float s = vv[u] * vv[u];
+#pragma unroll
+        for (int o = 32; o > 0; o >>= 1) s += __shfl_xor(s, o, 64);
+        if ((t & 63) == 0 && tk < nt) red[tk * 2 + c / 64] = s;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int u = 0; u < NR; ++u) {
+        const int tk = t / SV + TPR * u;
+        if (tk >= nt) continue;
+        float ss = 0.0f;
+        for (int k2 = 0; k2 < SV / 64; ++k2) ss += red[tk * 2 + k2];
+        const float sc = rsqrtf(ss / SV + eps);
+        const float yi = (sc * vv[u] * nwt) * gdn_gate(zz[u]);
+        const int i = tk * HS + h * SV + c;
+        y[i] = yi;
+        float amax = fabsf(yi);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+        const float d = amax / 127.0f;
+        const int8_t q = amax == 0.0f ? 0 : roundf(yi / d);
+        int sum = q;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 32);
+        block_q8_1 * bq = yq + i / 32;
+        bq->qs[i % 32] = q;
+        if (i % 32 == 0) bq->ds = make_half2(d, d * sum);
+        if constexpr (JOIN) {
+            block_q8_1 & lb = yl[tk * (SV / 32) + c / 32];
+            lb.qs[c % 32] = q;
+            if (c % 32 == 0) lb.ds = make_half2(d, d * sum);
+        }
+    }
+    if constexpr (JOIN) {
+        constexpr int NI = SV / 32 * 9;
+        const int TI = HS / 32 * 9;
+        __syncthreads();
+        for (int x = t; x < nt * NI; x += 512) {
+            const int tk = x / NI, i = tk * TI + h * NI + x % NI, v = ((const int *) yl)[x];
+            J.mine[i] = v;
+            J.dst[(i / J.w) * J.ds + J.rank * J.w + i % J.w] = v;
+        }
+        __threadfence_system();
+        __syncthreads();
+        if (t == 0) {
+            const unsigned o = __hip_atomic_fetch_add(cnt + 63, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+            last = o == (unsigned) (gridDim.x / P - 1);
+            if (last) __hip_atomic_store(cnt + 63, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
+        __syncthreads();
+        if (!last) return;
+        __threadfence_system();
+        if (t == 0) {
+            *(volatile int *) J.fm = J.seq;
+            __threadfence_system();
+            const volatile int * fo = J.fo;
+            const unsigned long long t0 = wall_clock64();
+            while (*fo - J.seq < 0) {
+                __builtin_amdgcn_s_sleep(2);
+                if (wall_clock64() - t0 > J.limit) { *(volatile int *) J.err = J.seq; break; }
+            }
+        }
+        __syncthreads();
+        __threadfence_system();
+        const int n4 = J.n * J.w / 4, w4 = J.w / 4;
+        for (int i = t; i < n4; i += 512) *(int4 *) (J.dst + (i / w4) * J.ds + (J.rank ^ 1) * J.w + (i % w4) * 4) = ((const int4 *) J.other)[i];
+    }
+}
+
+// layer il's whole verify GDN (k_gdn_pf_pre's inputs: qkv rows qst apart, z rows zst apart; ks / vs / gs: the saved rows
+// for k_gdn_commit) + ssm_out into t_; false: not applicable (pre, then rs_gdn_ver or scan_c / post follow).
+// G9_RS_GDN=1 and G9_RS_GDN_V (default 1); G9_RS_GDN_PRE=0 keeps pre a launch of its own.
+bool Qwen35::rs_gdn_ver2(int il, int nt, const float * qkvs, int64_t qst, float * ks, float * vs, float * gs, const float * zp, int64_t zst) {
+    static const bool von = !getenv("G9_RS_GDN_V") || atoi(getenv("G9_RS_GDN_V")) != 0;
+    static const bool pon = !getenv("G9_RS_GDN_PRE") || atoi(getenv("G9_RS_GDN_PRE")) != 0;
+    if (!rs_gdn_on() || !von || !pon || split_) return false;
+    const QwenConfig & c = c_;
+    const int E = c.n_embd, H = c.ssm_v_heads, Hk = c.ssm_k_heads, SV = c.ssm_state;
+    constexpr int NTM = 8;
+    const DevMat & Wa = M(L(il, "ssm_alpha.weight")), & Wb = M(L(il, "ssm_beta.weight"));
+    if (SV != 128 || c.ssm_conv != 4 || nt < 1 || nt > NTM || H > 63 || H < 1 || il < 0 || il >= c.n_layer_all || zst <= 0 ||
+        Wa.L.type != GGML_TYPE_Q8_0 || Wb.L.type != GGML_TYPE_Q8_0 || !Wa.L.row || !Wb.L.row || E / 32 > 64 || E % 32) return false;
+    static const int pe = getenv("G9_RS_GDN_P") ? atoi(getenv("G9_RS_GDN_P")) : 0;
+    const int P = pe == 1 || pe == 2 || pe == 4 ? pe : H <= 16 ? 4 : H <= 32 ? 2 : 1;
+    const int KD = c.key_dim(), w = KD / 32 * 9, n = nt * (c.ssm_inner / KD);
+    static const size_t dma = (size_t) (getenv("G9_RS_DMA") ? atoll(getenv("G9_RS_DMA")) : 128) << 10;
+    static const bool jon = !getenv("G9_RS_GDN_J") || atoi(getenv("G9_RS_GDN_J")) != 0;
+    const bool join = jon && rs_ && comm_ && KD % 32 == 0 && c.ssm_inner % KD == 0 && w % 4 == 0 &&
+                      (size_t) n * w <= TS_FLOATS && !(dma && (size_t) n * w * 4 >= dma);
+    const size_t cb = (size_t) c.n_layer_all * 320 * 4, need = cb + (size_t) NTM * H * SV * 4;
+    if (rsg_.n < need) { rsg_.alloc(need); G9_CK(hipMemsetAsync(rsg_.p, 0, need, st_)); }
+    unsigned * cnt = (unsigned *) rsg_.p + (size_t) il * 320;
+    float * sog = (float *) ((char *) rsg_.p + cb);
+    RsgJoin J{};
+    if (join) {
+        const int r = ts_rank_;
+        const uint32_t q = ++comm_->seq[r];
+        const int slot = q & 1;
+        J.dst = rsj_.as<int>(); J.ds = 2 * w; J.w = w; J.n = n; J.rank = r;
+        J.mine = (int *) comm_->dbuf[r][r] + slot * TS_FLOATS; J.other = (const int *) comm_->dbuf[r][r ^ 1] + slot * TS_FLOATS;
+        J.fm = comm_->fl(r, r, slot); J.fo = comm_->fl(r, r ^ 1, slot);
+        J.seq = (int) q; J.err = comm_->derr[r]; J.limit = comm_->limit[r];
+    }
+    const size_t half = (size_t) c.conv_dim() * (c.ssm_conv - 1);
+#define RSV_K(PP, JN) k_rsg_ver2<128, PP, JN, NTM>
+#define RSV_P(JN) (P == 4 ? RSV_K(4, JN) : P == 2 ? RSV_K(2, JN) : RSV_K(1, JN))
+    auto * kern = join ? RSV_P(true) : RSV_P(false);
+#undef RSV_P
+#undef RSV_K
+    kern<<<H * P, 512, 0, st_>>>(nt, (const block_q8_1 *) q8_.p, Wa.mat(0), Wb.mat(0), E / 32, (int64_t) Wa.L.row_bytes,
+        Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkvs, qst, conv_[il].as<float>() + (n_past_ & 1) * half,
+        Vv(L(il, "ssm_conv1d.weight")), c.key_dim(), ks, vs, gs, ssm_[il].as<float>(), Hk, H, 1.0f / sqrtf((float) SV), zp, zst,
+        Vv(L(il, "ssm_norm.weight")), gn_.as<float>(), (block_q8_1 *) q8b_.p, c.eps, sog, cnt, J);
+    if (!join) { out_gdn(il, nt); return true; }
+    part(PGDN);
+    const DevMat & Wo = M(L(il, "ssm_out.weight"));
+    mv_q8(Wo, 0, rsj_.p, Wo.L.K / QK8, t_.as<float>(), Wo.L.N, nt, st_);
+    return true;
+}
+
+// ---- k_rsg_commit: k_gdn_commit with every load issued up front (v2's waits for each token's k, v, g in turn, a pass
+// of 32 columns at a time: latency, not bytes). Block (h P + pc, layer): columns pc SV / P .. of head h, the same
+// per-column math, lanes and sums (__shfl_xor butterfly); the conv window shift by the head's block 0, as v2's.
+template <int SV, int P, int AM>
+__global__ void __launch_bounds__(512) k_rsg_commit(const GdnCommitL * __restrict__ Ls, int a, int key_dim, int64_t half, int pin,
+        int pout, int Hk, int H, int64_t qst) {
+    constexpr int KC = 4, LPC = 16, RPL = SV / LPC, CPP = 512 / LPC, CPB = SV / P, NP = CPB / CPP;
+    static_assert(CPB % CPP == 0, "k_rsg_commit shape");
+    __shared__ float lk[AM][SV], lv[AM][CPB], lg[AM][2];
+    const GdnCommitL Lr = Ls[blockIdx.y];
+    const int h = blockIdx.x / P, pc = blockIdx.x % P, t = threadIdx.x, hk = h % Hk, lc = t % LPC, cb = pc * CPB;
+    float m[NP][RPL];
+#pragma unroll
+    for (int pp = 0; pp < NP; ++pp) {
+        const float * row = Lr.S + ((int64_t) h * SV + cb + pp * CPP + t / LPC) * SV;
+#pragma unroll
+        for (int r = 0; r < RPL; ++r) m[pp][r] = row[r * LPC + lc];
+    }
+    for (int i = t; i < a * SV; i += 512) lk[i / SV][i % SV] = Lr.ks[((int64_t) (i / SV) * Hk + hk) * SV + i % SV];
+    for (int i = t; i < a * CPB; i += 512) lv[i / CPB][i % CPB] = Lr.vs[(int64_t) (i / CPB) * H * SV + h * SV + cb + i % CPB];
+    if (t < 2 * a) lg[t / 2][t % 2] = Lr.gs[((int64_t) (t / 2) * H + h) * 2 + t % 2];
+    if (pc == 0 && t < 3 * SV) {   // k_gdn_commit's conv window shift
+        const int part = t / SV, j = t % SV;
+        if (part == 2 || h < Hk) {
+            const int ch = part == 0 ? hk * SV + j : part == 1 ? key_dim + hk * SV + j : 2 * key_dim + h * SV + j;
+            float st[KC - 1];
+#pragma unroll
+            for (int i = 0; i < KC - 1; ++i) st[i] = Lr.conv[pin * half + ch * (KC - 1) + i];
+            for (int tk = 0; tk < a; ++tk) {
+#pragma unroll
+                for (int i = 0; i + 1 < KC - 1; ++i) st[i] = st[i + 1];
+                st[KC - 2] = Lr.qkv[(int64_t) tk * qst + ch];
+            }
+#pragma unroll
+            for (int i = 0; i < KC - 1; ++i) Lr.conv[pout * half + ch * (KC - 1) + i] = st[i];
+        }
+    }
+    __syncthreads();
+    for (int tk = 0; tk < a; ++tk) {
+        const float eg = expf(lg[tk][0]), be = lg[tk][1];
+        float kr[RPL];
+#pragma unroll
+        for (int r = 0; r < RPL; ++r) kr[r] = lk[tk][r * LPC + lc];
+#pragma unroll
+        for (int pp = 0; pp < NP; ++pp) {
+            float kv = 0.0f;
+#pragma unroll
+            for (int r = 0; r < RPL; ++r) kv += m[pp][r] * kr[r];
+#pragma unroll
+            for (int o = LPC / 2; o > 0; o >>= 1) kv += __shfl_xor(kv, o, 64);
+            const float delta = (lv[tk][pp * CPP + t / LPC] - eg * kv) * be;
+#pragma unroll
+            for (int r = 0; r < RPL; ++r) m[pp][r] = eg * m[pp][r] + kr[r] * delta;
+        }
+    }
+#pragma unroll
+    for (int pp = 0; pp < NP; ++pp) {
+        float * row = Lr.S + ((int64_t) h * SV + cb + pp * CPP + t / LPC) * SV;
+#pragma unroll
+        for (int r = 0; r < RPL; ++r) row[r * LPC + lc] = m[pp][r];
+    }
+}
+
+// commit()'s k_gdn_commit launch (table cl, nr layers, a tokens); false: not applicable (v2's launch follows).
+// G9_RS_GDN=1 and G9_RS_GDN_C=1 (default off); G9_RS_GDN_CP=1|2|4: columns split over that many blocks a head (default 1)
+bool Qwen35::rs_gdn_commit(const DevBuf & cl, int nr, int a) {
+    static const bool con = getenv("G9_RS_GDN_C") && atoi(getenv("G9_RS_GDN_C")) != 0;   // OFF by default: not bit-identical (micro 1216-044940: MTP 4 round text changed)
+    if (!rs_gdn_on() || !con || split_) return false;
+    const QwenConfig & c = c_;
+    constexpr int AM = 8;
+    if (c.ssm_state != 128 || c.ssm_conv != 4 || a < 1 || a > AM || nr < 1 || !cl.p) return false;
+    static const int pe = getenv("G9_RS_GDN_CP") ? atoi(getenv("G9_RS_GDN_CP")) : 1;
+    const int P = pe == 2 || pe == 4 ? pe : 1;
+    auto * kern = P == 4 ? k_rsg_commit<128, 4, AM> : P == 2 ? k_rsg_commit<128, 2, AM> : k_rsg_commit<128, 1, AM>;
+    kern<<<dim3(c.ssm_v_heads * P, nr), 512, 0, st_>>>((const GdnCommitL *) cl.p, a, c.key_dim(), (int64_t) c.conv_dim() * (c.ssm_conv - 1),
+        n_past_ & 1, (n_past_ + a) & 1, c.ssm_k_heads, c.ssm_v_heads, qst_ > 0 ? qst_ : (int64_t) c.conv_dim());
     return true;
 }
