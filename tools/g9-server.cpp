@@ -1390,15 +1390,16 @@ private:
         if (S.done) finish(s);
     }
     // the decoding slots get their share of the time since mark_ (the prefill's), called while a prefill runs or just after
-    // G9_SHARE_GRACE_MS (default 0: off): the decoding slots' share starts only once they have waited that long since their
+    // G9_SHARE_GRACE_MS (default 0: off; a layer split only): the decoding slots' share starts only once they have waited that long since their
     // last round outside a prefill (or since a read began with none of them waiting). Reads shorter than that run without a
     // break and the slots then step together, as with G9_SLOT_SCHED=0; a longer read shares as before after the grace.
     void pay() {
         std::vector<int> act = decoding();
         if (act.empty()) { mark_ = waited_ = clk::now(); owed_ = 0; return; }
         auto ms = [](clk::time_point a) { return std::chrono::duration<double, std::milli>(clk::now() - a).count(); };
-        if (grace_ms_ > 0 && ms(waited_) < grace_ms_) { mark_ = clk::now(); return; }   // no sync: nothing to time yet
-        if (grace_auto_ && hold_for_reads(ms(waited_))) { mark_ = clk::now(); return; }
+        // the grace is for a layer split only (one card reads beside decode on the reader)
+        if (m_->split() && grace_ms_ > 0 && ms(waited_) < grace_ms_) { mark_ = clk::now(); return; }   // no sync: nothing to time yet
+        if (m_->split() && grace_auto_ && hold_for_reads(ms(waited_))) { mark_ = clk::now(); return; }
         G9_CK(hipStreamSynchronize(m_->stream()));
         owed_ += ms(mark_) * share_ / (1 - share_);
         while (owed_ > 0 && !act.empty()) {
