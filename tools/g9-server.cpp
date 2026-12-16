@@ -2462,6 +2462,15 @@ int main(int argc, char ** argv) {
             fprintf(stderr, "g9-server: %s\n",
                     mtp_settings(hd, mc.qwen.has_mtp || !hd.path.empty(), mtp_d, gap_arg, vocab_arg, false, true, ms).c_str());
             mtp_d = ms.depth; mtp_gap = ms.gap; draft_vocab = ms.vocab; spec_on = ms.spec; mtp_file = mtp_d > 0 ? hd.path : "";
+            // G9_MTP_CLAMP (default 1; audit 2): one verify checks at most NMAX tokens, so NMAX - 1 drafts (g9-gen refuses more).
+            // In 2.1.2 --mtp 8 or more at a fixed depth wrote past an MTP cycle's arrays, and every cycle failed (forward_n throws)
+            if (mtp_d >= Qwen35::NMAX && (!getenv("G9_MTP_CLAMP") || atoi(getenv("G9_MTP_CLAMP")) != 0)) {
+                fprintf(stderr, "g9-server: --mtp %d: a cycle checks at most %d drafts, so depth %d\n", mtp_d, Qwen35::NMAX - 1, Qwen35::NMAX - 1);
+                mtp_d = Qwen35::NMAX - 1;
+            }
+            if (const char * sa = getenv("G9_SPEC_ADAPT"); mtp_d > 2 && (sa ? atoi(sa) != 0 : mc.qwen.qwen4 && spec_on))
+                fprintf(stderr, "g9-server: --mtp %d: the speculation controller drafts 1 or 2 tokens a cycle and the long lookup is off "
+                                "(--mtp auto: the head file's depth; G9_SPEC_ADAPT=0: depth %d)\n", mtp_d, mtp_d);
         }
         if (mc.arch == Arch::QWEN35 && mc.qwen.qwen4 && n_slots > 1 && getenv("G9_KV_HOST") && atoi(getenv("G9_KV_HOST")))
             setenv("G9_KV_SLOTS", "4096", 0);   // host KV: a smaller VRAM block cache a slot (the fit and the model read it)

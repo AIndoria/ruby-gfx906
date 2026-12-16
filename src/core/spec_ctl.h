@@ -32,6 +32,14 @@
 
 namespace g9 {
 
+// G9_LOOKUP_IMG (default 1; audit 2): lookup drafts end before an image row. A prompt's image rows are negative ids in the
+// slot's tokens: as a draft, forward_n's embedding throws and the request ends in an error (with the writer budget, every
+// writer's). 0: as 2.1.2
+inline bool lookup_img_stop() {
+    static const bool on = !getenv("G9_LOOKUP_IMG") || atoi(getenv("G9_LOOKUP_IMG")) != 0;
+    return on;
+}
+
 struct SpecCtl {
     int dmax = 1, ngk = 0, depth = 1, probe = 0;
     bool adapt = false, agree = true;
@@ -71,7 +79,7 @@ struct SpecCtl {
                 while (q < k && h(i + q) == h(n - k + q)) ++q;
                 if (q < k) continue;
                 int c = 0;
-                while (c < nmax && i + k + c < n) { out[c] = h(i + k + c); ++c; }
+                while (c < nmax && i + k + c < n && !(h(i + k + c) < 0 && lookup_img_stop())) { out[c] = h(i + k + c); ++c; }
                 if (c > 0) return c;
             }
         return 0;
@@ -126,8 +134,8 @@ struct LookupCtl {
             if (q > best) { best = q; at = i; }
         }
         if (best < MIN) return 0;
-        while (c < nmax && at + 1 + c < n) { out[c] = h(at + 1 + c); ++c; }
-        return best;
+        while (c < nmax && at + 1 + c < n && !(h(at + 1 + c) < 0 && lookup_img_stop())) { out[c] = h(at + 1 + c); ++c; }
+        return c > 0 || !lookup_img_stop() ? best : 0;
     }
     // the same match of the end of h(0 .. n - 1) in another array a (a's -1 entries end a stretch: no match or draft crosses
     // them); the latest of equals
