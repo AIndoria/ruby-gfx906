@@ -148,7 +148,7 @@ static void rs_fold_mv(TsComm & C, int r, const DevMat & W, const void * src, in
     RsFoldArgs J{};
     J.src = (const int *) src; J.ss = ss; J.dst = (int *) dst; J.ds = ds; J.w = w; J.n = n; J.rank = r;
     J.mine = (int *) C.dbuf[r][r] + slot * TS_FLOATS; J.other = (const int *) C.dbuf[r][r ^ 1] + slot * TS_FLOATS;
-    J.f_mine = C.dflags[r] + (size_t) (r * 2 + slot) * TS_NB * TS_FS; J.f_other = C.dflags[r] + (size_t) ((r ^ 1) * 2 + slot) * TS_NB * TS_FS;
+    J.f_mine = C.fl(r, r, slot); J.f_other = C.fl(r, r ^ 1, slot);
     J.seq = (int) q; J.err = C.derr[r]; J.limit = C.limit[r];
     J.rdy = rs_fold_rdy(&C, r, q, s);
     mv_q8_fold(W, dst, ys, out, os, J, s);
