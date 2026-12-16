@@ -160,7 +160,7 @@ static Scr scratch(int dev, hipStream_t s) {
 // G9_RS_OUT (default 1): the output matrix of layer il's GDN (gdn) or attention on this card's half of the rows, the input and
 // output halves exchanged inside the launch; t_ as out_gdn / out_attn leave it. false: not applicable (nothing run)
 bool Qwen35::rs_out(int il, int nt, bool gdn) {
-    static const bool on = !getenv("G9_RS_OUT") || atoi(getenv("G9_RS_OUT")) != 0;
+    static const bool on = getenv("G9_RS_OUT") && atoi(getenv("G9_RS_OUT")) != 0;
     static const bool generic = getenv("G9_GENERIC") != nullptr;   // mv.hip's g_generic: k_mv_q8, not k_mv_fast
     if (!on || generic || !rs_ || !comm_ || nt != 1) return false;
     const DevMat & W = M(L(il, gdn ? "ssm_out.weight" : "attn_output.weight"));

@@ -60,7 +60,7 @@ inline State & state(const TsComm & C) {
 }
 
 // the switch, read once
-inline bool on() { static const bool v = !getenv("G9_RS_PF") || atoi(getenv("G9_RS_PF")) != 0; return v; }
+inline bool on() { static const bool v = getenv("G9_RS_PF") && atoi(getenv("G9_RS_PF")) != 0; return v; }
 } // namespace rspf
 
 // rank r's join on stream s (TsComm::join's arguments): true when done here, false: v2's join runs

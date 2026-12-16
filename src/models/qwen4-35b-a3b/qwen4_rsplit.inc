@@ -732,7 +732,7 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
         C.seq2[r] += 2;
         return true;
     }
-    static const bool ffn3 = !getenv("G9_RS_FFN3") || atoi(getenv("G9_RS_FFN3"));   // default on; =0: k_ffn
+    static const bool ffn3 = getenv("G9_RS_FFN3") && atoi(getenv("G9_RS_FFN3"));   // default off (round 1: slower than k_ffn); =1: k_ffn3
     if (ffn3) {
         auto * kern3 = tg == GGML_TYPE_Q8_0 && td == GGML_TYPE_Q8_0 ? rs::k_ffn3<GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>
                      : tg == GGML_TYPE_Q4_K && td == GGML_TYPE_Q5_K ? rs::k_ffn3<GGML_TYPE_Q4_K, GGML_TYPE_Q5_K>

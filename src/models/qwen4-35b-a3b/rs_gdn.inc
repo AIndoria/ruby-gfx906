@@ -238,7 +238,7 @@ bool Qwen35::rs_gdn(int il, float * zp) {
     const int KD = c.key_dim(), w = KD / 32 * 9, n = c.ssm_inner / KD;
     static const size_t dma = (size_t) (getenv("G9_RS_DMA") ? atoll(getenv("G9_RS_DMA")) : 128) << 10;
     // G9_RS_OUT on: out_gdn cuts ssm_out by rows with its own input exchange (rs_out.inc), so the join is not fused here
-    static const bool rs_out_on = !getenv("G9_RS_OUT") || atoi(getenv("G9_RS_OUT")) != 0;
+    static const bool rs_out_on = getenv("G9_RS_OUT") && atoi(getenv("G9_RS_OUT")) != 0;
     const bool join = !rs_out_on && rs_ && comm_ && KD % 32 == 0 && c.ssm_inner % KD == 0 && w % 4 == 0 && (size_t) n * w <= 2048 &&
                       (size_t) n * w <= TS_FLOATS && !(dma && (size_t) n * w * 4 >= dma);
     if (P == 1 && !join) return false;   // nothing gained over v2
