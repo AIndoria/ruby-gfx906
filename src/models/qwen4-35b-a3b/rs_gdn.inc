@@ -31,6 +31,7 @@ __global__ void __launch_bounds__(512) k_rsg_head(const block_q8_1 * __restrict_
         float * sog, unsigned * cnt, RsgJoin J) {
     __shared__ float sq[SV], sk[SV], sv[SV], so[SV], red[16], gb[2];
     __shared__ int last;
+    __shared__ block_q8_1 yl[JOIN ? SV / 32 : 1];   // JOIN: this head's q8_1 output
     const int h = blockIdx.x / P, pc = blockIdx.x % P;
     const int t = threadIdx.x, hk = h % Hk, wv = t / 64;
     constexpr int LPC = 16, CPP = 512 / LPC, CPB = SV / P, RPL = SV / LPC, NP = CPB / CPP;
@@ -204,10 +205,21 @@ __global__ void __launch_bounds__(512) k_rsg_head(const block_q8_1 * __restrict_
             block_q8_1 * bq = yq + i / 32;
             bq->qs[i % 32] = q;
             if (i % 32 == 0) bq->ds = make_half2(d, d * sum);
+            if constexpr (JOIN) {   // the same bytes in LDS, for the exchange below
+                yl[t / 32].qs[t % 32] = q;
+                if (t % 32 == 0) yl[t / 32].ds = make_half2(d, d * sum);
+            }
         }
     }
-    if constexpr (JOIN) {   // the last head to finish: k_rs_join's work (one block) on yq [n][w ints]
-        __threadfence();
+    if constexpr (JOIN) {   // k_rs_join's work: each head puts its own ints out, the last head to finish raises the flag
+        constexpr int NI = SV / 32 * 9;   // the head's ints of yq (packed [n][w] = the host buffer's layout)
+        __syncthreads();
+        if (t < NI) {
+            const int i = h * NI + t, v = ((const int *) yl)[t];
+            J.mine[i] = v;
+            J.dst[(i / J.w) * J.ds + J.rank * J.w + i % J.w] = v;
+        }
+        __threadfence_system();
         __syncthreads();
         if (t == 0) {
             const unsigned o = __hip_atomic_fetch_add(cnt + 63, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
@@ -216,16 +228,8 @@ __global__ void __launch_bounds__(512) k_rsg_head(const block_q8_1 * __restrict_
         }
         __syncthreads();
         if (!last) return;
-        __threadfence();
-        const int n4 = J.n * J.w / 4, w4 = J.w / 4, ni = J.n * J.w;
-        const int * src = (const int *) yq;
-        for (int i = t; i < ni; i += 512) {   // other blocks' q8_1 output: read from L2
-            const int v = __hip_atomic_load(src + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-            J.mine[i] = v;
-            J.dst[(i / J.w) * J.ds + J.rank * J.w + i % J.w] = v;
-        }
         __threadfence_system();
-        __syncthreads();
+        const int n4 = J.n * J.w / 4, w4 = J.w / 4;
         if (t == 0) {
             *(volatile int *) J.fm = J.seq;
             __threadfence_system();
