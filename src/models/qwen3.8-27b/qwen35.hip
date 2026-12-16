@@ -2649,7 +2649,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         for (int il = 0; il < c.n_layer; ++il)
             if (c.is_recr[il]) { G9_CK(hipSetDevice(ts_dev_)); (void) q4_qkvz_mat(il); G9_CK(hipSetDevice(p.ts_dev_)); (void) p.q4_qkvz_mat(il); break; }
         G9_CK(hipSetDevice(ts_dev_));
-        static const bool bal = rs_ && (!getenv("G9_RS_BAL") || atoi(getenv("G9_RS_BAL")) != 0);   // tsplit.inc: TsWorker
+        static const bool bal = rs_ && (getenv("G9_RS_BAL") && atoi(getenv("G9_RS_BAL")) != 0);   // tsplit.inc: TsWorker
         ts_->worker = std::make_unique<TsWorker>(p.ts_dev_, bal);
     }
     reset();   // tensor split: after the peer and its worker exist (reset fans out to both halves)
