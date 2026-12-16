@@ -2268,11 +2268,8 @@ struct DevScope {   // run allocations on card d (-1: the current card), then sw
 
 #include "tsplit.inc"
 #include "../qwen4-35b-a3b/qwen4_rsplit.inc"
-<<<<<<< HEAD
 #include "../qwen4-35b-a3b/rs_mtp.inc"
-=======
 #include "../qwen4-35b-a3b/rs_fold.inc"
->>>>>>> ss-fold
 
 bool Qwen35::ts_fan() const { return ts_ && !ts_->inside; }
 
