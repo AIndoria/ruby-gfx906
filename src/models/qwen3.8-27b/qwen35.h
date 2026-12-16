@@ -182,6 +182,7 @@ private:
     void out_gdn(int il, int nt);          // ssm_out on the GDN heads' q8_1 output (q8b_) -> t_
     void out_gdn_f(int il, int nt);        // the same from fp32 (gn_)
     bool rs_gdn(int il, float * zp);       // rs_gdn.inc: GDN decode head, column-split, exchange inside (G9_RS_GDN)
+    bool rs_gdn_ver(int il, int nt, const float * qs, const float * ks, const float * vs, const float * gs, const float * zp, int64_t zst);   // its verify (forward_n) part
     DevBuf rsg_;                           // its counters and step outputs
     bool rs_out_i8(const std::string & name, const float * x, int kd, int nt, float * out = nullptr);   // out null: t_
     void ffn_dense_rs(int il, int nt, const char * gate, const char * up, const char * down, float * out);   // rsplit27.inc
