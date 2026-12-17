@@ -364,7 +364,8 @@ public:
             need(!m_->kv_host(), "host KV");
             need(!m_->has_dflash(), "the DFlash2 drafter");
             need(!m_->split() && !m_->tsplit() && !m_->rsplit(), "a split over cards");
-            need(m_->can_verify_batch(2, 2), "batched verify is off (G9_MTP_BATCH=0)");
+            need(!getenv("G9_MTP_BATCH") || atoi(getenv("G9_MTP_BATCH")), "G9_MTP_BATCH=0");
+            if (why.empty() && !m_->can_verify_batch(2, 2)) why = "the model has no batched verify here";
             need(!getenv("G9_WARMUP") || atoi(getenv("G9_WARMUP")), "G9_WARMUP=0");
             if (why.empty() && !m_->enable_verify_batch()) why = "the model has no batched verify here";
             budget_ = why.empty();
