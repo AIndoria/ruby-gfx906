@@ -1374,12 +1374,20 @@ private:
     // G9_SPLIT_FIFO (layer split, Qwen4; see split_fifo_): the oldest waiting prompt first. Short-first let the agents
     // whose first reply was done run all their short turns ahead of the others' first prompts: the last agent then ran
     // alone, each card half idle (one 8K first prompt waited 32 s beside 3 agents)
+    // FIFO steps aside while chats wait for a slot (q_ not empty): with more chats than slots, shortest first keeps a chat
+    // on the slot that holds its rows (measured, issue 37: FIFO there reused 0-65K tokens instead of 256K, 297.7 s vs 184.7 s)
+    bool fifo_now() {
+        if (!split_fifo_) return false;
+        std::lock_guard<std::mutex> lk(qm_);
+        return q_.empty();
+    }
     int next_prompt(size_t limit) {
         int best = -1; bool old = false;
+        const bool fifo = fifo_now();
         for (int s = 0; s < (int) S_.size(); ++s) {
             const Slot & S = S_[s];
             if (!S.job || S.ready || S.reading || S.need >= limit) continue;
-            if (split_fifo_) { if (best < 0 || S.job->t_in < S_[best].job->t_in) best = s; continue; }
+            if (fifo) { if (best < 0 || S.job->t_in < S_[best].job->t_in) best = s; continue; }
             const bool o = S.skips >= 8;
             if (best < 0 || (o && !old) || (o == old && S.need < S_[best].need)) { best = s; old = o; }
         }
@@ -1448,7 +1456,7 @@ private:
             admit();
             m.use_slot(s);
             const size_t left = S_[s].job->T.size() - std::min(S_[s].job->T.size(), (size_t) m.n_past());
-            const int p = next_prompt(split_fifo_ ? left / 8 : left);   // FIFO: only a much shorter one jumps in
+            const int p = next_prompt(fifo_now() ? left / 8 : left);   // FIFO: only a much shorter one jumps in
             if (p >= 0) { read_prompt(p); pay(); }
         }
         m.use_slot(s);
