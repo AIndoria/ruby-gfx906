@@ -117,7 +117,7 @@ private:
     void rms_q8(int nr, const float * const * x, const float * const * w, float * y, void * yq);   // nr <= 3 [T][n_embd] inputs
     void mvd(const float * W, int K, int N, const float * x, float * out);   // fp32 dense [N][K], T tokens
     void conv(const float * x, const float * w, float * st, int C, const float * dyn, int heads, float * out, const float * res);   // out = res + conv
-    void moe(int blk, const float * x, const void * xq, float * out);
+    void moe(int blk, const float * input, const float * norm, float * out);
     const DevMat & M(const std::string & n) const { return w_.mat(n); }
     const float * V(const std::string & n) const { return w_.vec(n); }
     const float * Vf(const std::string & n) const { return w_.find_vec(n); }

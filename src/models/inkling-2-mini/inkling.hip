@@ -111,6 +111,34 @@ __global__ void k_rms_q8(RmsRows r, int n, float eps) {
     q8_store(yi, r.q[j] + (int64_t) t * (n / 32), i);
 }
 
+// Single-token FFN. Each router row recomputes the same nine-stride RMS
+// so it can start its dot without waiting on a separate normalization grid.
+// The first nine blocks also supply disjoint q8_1 slices to the experts.
+__global__ void k_route_norm(const float * x, const float * norm, const float * router,
+                             float * route, Q8B * q, float eps) {
+    constexpr int E = 2304;
+    const int row = blockIdx.x, tid = threadIdx.x;
+    __shared__ float sh[4];
+    float a[9], b[9], w[9], ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 9; ++j) {
+        const int k = j * 256 + tid;
+        a[j] = x[k]; b[j] = norm[k]; w[j] = router[row * E + k];
+        ss = __fmaf_rn(a[j], a[j], ss);
+    }
+    const float scale = rsqrtf(block_sum<256>(ss, sh) / E + eps);
+    float sum = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 9; ++j)
+        sum = __fmaf_rn(w[j], a[j] * scale * b[j], sum);
+    sum = block_sum<256>(sum, sh);
+    if (!tid) route[row] = sum;
+    if (row < 9) {
+        const int i = row * 256 + tid;
+        q8_store(x[i] * scale * norm[i], q, i);
+    }
+}
+
 constexpr int MAXS = 16;
 struct Ptrs { const float * p[MAXS]; };
 
@@ -2220,12 +2248,20 @@ void Inkling::conv(const float * x, const float * w, float * st, int C, const fl
     k_conv<<<nb(C), 256, 0, st_>>>(x, w, st, C, dyn, heads, scale, out, res, nt_);
 }
 
-// x [T][E] (fp32) and xq (its q8_1); out [T][E] = the weighted sum of the selected experts
-void Inkling::moe(int blk, const float * x, const void * xq, float * out) {
+// Normalize the FFN input and apply the selected experts.
+void Inkling::moe(int blk, const float * input, const float * norm, float * out) {
     const InklingConfig & c = c_;
     const std::string p = "blk." + std::to_string(blk) + ".";
     const int E = c.n_embd, F = c.expert_ff, K = c.n_expert_used, T = nt_;
-    mvd(V(p + "ffn_gate_inp.weight"), E, c.n_expert, x, route_.as<float>());
+    const float * router = V(p + "ffn_gate_inp.weight");
+    void * xq = q8n_.p;
+    if (T == 1 && E == 2304 && c.n_expert == 128 && norm) {
+        k_route_norm<<<128, 256, 0, st_>>>(input, norm, router, route_.as<float>(), (Q8B *) xq, c.eps);
+    } else {
+        float * x = inp_.as<float>();
+        rms_q8(1, &input, &norm, x, xq);
+        mvd(router, E, c.n_expert, x, route_.as<float>());
+    }
     int * ids = sel_.as<int>();
     float * wts = (float *) (sel_.as<int>() + (size_t) T_ * 32);
     if (c.n_expert > 256 || K > 32) throw std::runtime_error("inkling: router sizes");
@@ -2617,10 +2653,7 @@ void Inkling::layer(int vi, const float * const * msgs) {
         control(1, xs, ms, &pre, os);
         mi = ctl_.as<float>();
     }
-    float * xf = inp_.as<float>();
-    const float * mis[1] = {mi}, * fw[1] = {V(p + "ffn_norm.weight")};
-    rms_q8(1, mis, fw, xf, q8n_.p);
-    moe(b, xf, q8n_.p, moe_.as<float>());
+    moe(b, mi, V(p + "ffn_norm.weight"), moe_.as<float>());
     float * out = pool_new();
     conv(moe_.as<float>(), V(p + "ffn_post_conv.weight"), sf, E, nullptr, 1, out, rk);
     curp_ = out;
