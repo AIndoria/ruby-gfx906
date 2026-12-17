@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Ruby 2.0 / 2.1 README cards: assets/v2-{hero,vision,gpus}-{light,dark}.svg, assets/v21-slots-{light,dark}.svg and
-assets/v211-{hero,agents,gpus}-{light,dark}.svg.
+assets/v211-{hero,agents,gpus}-{light,dark}.svg and assets/v213-{hero,gpus}-{light,dark}.svg.
 Every number comes from N below; fill it from the release bench (scratch/relbench/rel.out) and the two-card run
 (scratch/tsplit/SUMMARY) before committing. python3 v2-cards.py OUTDIR"""
 import os, sys
@@ -21,6 +21,10 @@ N = {
     "rs_pp": (1607, 1958), "rs_chat": (158, 175), "rs_edit": (298, 367), "cards8": 563,
     # 2.1.1 headline: the one-chat figures of the release image; llama.cpp (15dd330) as recorded: server 2026-12-09, pp512 2026-12-05
     "h211": (("Editing, MTP", 296, 67.0), ("Code, MTP", 216, 67.6), ("Chat, MTP", 157, 67.4), ("Prefill, 512 tokens", 1786, 1150)),
+    # 2.1.3 cards: the 2.1.3 release image (ghcr 2.1.3), Qwen4 UD-Q4_K_XL, MI50 32 GB at 190 W, cool cards (<= 45 C), 2026-12-17,
+    # medians (scratch/r213/readme/SUMMARY.txt); llama.cpp 15dd330 as recorded (server 2026-12-09, pp512 2026-12-05, 190 W)
+    "h213": (("Editing, MTP", 304, 67.0), ("Code, MTP", 219, 67.6), ("Chat, MTP", 159, 67.4), ("Prefill, 512 tokens", 1813, 1150)),
+    "rs213_pp": (1717, 2073), "rs213_chat": (159, 189), "rs213_edit": (305, 390), "cards8_213": 567,
 }
 THEMES = {
     "light": dict(bg="#FCFCFB", ink="#0B0B0B", ink2="#52514E", muted="#898781", line="#E1E0D9", ruby="#D4143F",
@@ -209,6 +213,34 @@ def gpus211(t):
     return "\n".join(o)
 
 
+def hero213(t):
+    h, tw, gap, x = 250, 214, 12, 28
+    o = head(t, h, "Ruby 2.1.3: Qwen4-35B-A3B on one MI50, " + ", ".join(f"{a} {b} tok/s" for a, b, _ in N["h213"]), "RUBY 2.1.3")
+    o += [f'<text x="28" y="70" font-size="28" font-weight="700" fill="{t["ink"]}">Qwen4-35B-A3B at up to {N["h213"][0][1]} tok/s on one MI50</text>',
+          f'<text x="932" y="38" font-size="13" text-anchor="end" fill="{t["ink2"]}">UD-Q4_K_XL · MI50 32 GB · against llama.cpp</text>']
+    for i, (lab, v, f) in enumerate(N["h213"]):
+        o += tile(t, x + i * (tw + gap), 92, tw, lab, v, "tok/s", "", f"llama.cpp {f:g} tok/s")
+        o.append(mark(t, x + i * (tw + gap) + tw - 16, 120, f"{v / f:.1f}×"))
+    o += [f'<text x="28" y="234" font-size="13" fill="{t["ink2"]}">The more a reply repeats text from the chat, the faster MTP writes it: edits gain most</text>', "</svg>"]
+    return "\n".join(o)
+
+
+def gpus213(t):
+    h, tw, gap, x = 250, 214, 12, 28
+    o = head(t, h, f"Ruby 2.1.3 on two GPUs: one Qwen4 chat on both cards reads {N['rs213_pp'][0]} to {N['rs213_pp'][1]} tok/s, writes chat {N['rs213_chat'][0]} to "
+                   f"{N['rs213_chat'][1]} and edits {N['rs213_edit'][0]} to {N['rs213_edit'][1]} tok/s; a copy on each card writes {N['cards8_213']} tok/s with 8 chats", "RUBY 2.1.3")
+    o += [f'<text x="28" y="70" font-size="28" font-weight="700" fill="{t["ink"]}">One chat, faster on two cards</text>',
+          f'<text x="932" y="38" font-size="13" text-anchor="end" fill="{t["ink2"]}">Qwen4-35B-A3B · two MI50 32 GB · release image</text>']
+    for i, (lab, k) in enumerate((("Reading an 8K prompt", "rs213_pp"), ("Chat", "rs213_chat"), ("Edits", "rs213_edit"))):
+        a, b = N[k]
+        o += tile(t, x + i * (tw + gap), 92, tw, lab, b, "tok/s", "", f"one card {a} tok/s")
+        o.append(mark(t, x + i * (tw + gap) + tw - 16, 192, f"+{100 * (b / a - 1):.0f} %"))
+    o += tile(t, x + 3 * (tw + gap), 92, tw, "8 chats, a copy on each", N["cards8_213"], "tok/s", "", "in total")
+    o += [f'<text x="28" y="234" font-size="13" fill="{t["ink2"]}">One chat on both cards: G9_RSPLIT=0,1 · a copy on each card: G9_CARDS=0,1 · both optional, off by default, '
+          f'same replies as on one card</text>', "</svg>"]
+    return "\n".join(o)
+
+
 os.makedirs(OUT, exist_ok=True)
 for name, t in THEMES.items():
     for card, fn in (("hero", hero), ("vision", vision), ("gpus", gpus)):
@@ -218,5 +250,8 @@ for name, t in THEMES.items():
         f.write(slots(t))
     for card, fn in (("hero", hero211), ("agents", agents), ("gpus", gpus211)):
         with open(os.path.join(OUT, f"v211-{card}-{name}.svg"), "w", encoding="utf-8", newline="\n") as f:
+            f.write(fn(t))
+    for card, fn in (("hero", hero213), ("gpus", gpus213)):
+        with open(os.path.join(OUT, f"v213-{card}-{name}.svg"), "w", encoding="utf-8", newline="\n") as f:
             f.write(fn(t))
 print("wrote", OUT)

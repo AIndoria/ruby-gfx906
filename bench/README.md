@@ -671,13 +671,13 @@ At long context (KLD only where it was measured at that context):
 | | Ruby | llama.cpp-gfx906 | Speed-up | KLD | Measured |
 |---|--:|--:|--:|--:|---|
 | Decode with MTP depth 1 (prose) | **161.5** |  |  |  | 2026-12-05 · `df6d743+wip` · 190 W |
-| Decode | **127.2** | 59.93 | **2.12×** |  | 2026-12-05 · `3a2578e` · 190 W |
+| Decode | **128.6** | 59.93 | **2.15×** |  | 2026-12-17 · `9271139` · 190 W |
 | Prefill, 512 tokens | **1714.1** | 1152.2 | **1.49×** | 0.01757 | 2026-12-05 · `74a2eca` · 190 W |
 | decode-mtp1 | **101.3** |  |  |  | 2026-12-04 · `ee107d0` · 190 W |
 | decode_mtp1 | **160.9** | 59.93 | **2.68×** |  | 2026-12-05 · `3a2578e` · 190 W |
-| server_chat | **157** | 67.4 | **2.33×** |  | 2026-12-13 · `0094df0` · 190 W |
-| server_code | **216** | 67.6 | **3.20×** |  | 2026-12-13 · `0094df0` · 190 W |
-| server_edit | **296** | 67 | **4.42×** |  | 2026-12-13 · `0094df0` · 190 W |
+| server_chat | **158.8** | 67.4 | **2.36×** |  | 2026-12-17 · `9271139` · 190 W |
+| server_code | **219** | 67.6 | **3.24×** |  | 2026-12-17 · `9271139` · 190 W |
+| server_edit | **303.6** | 67 | **4.53×** |  | 2026-12-17 · `9271139` · 190 W |
 
 At long context (KLD only where it was measured at that context):
 
@@ -685,13 +685,18 @@ At long context (KLD only where it was measured at that context):
 |---|--:|--:|--:|--:|---|
 | KLD at 512 | **0.01689** |  |  | 0.01689 | 2026-12-05 · `d9d3359` · 190 W |
 | tune at 512 | **1307.9** |  |  |  | 2026-12-05 · `0cb5ad4` · 190 W |
-| Prefill at 512 | **1786** | 1150.3 | **1.55×** |  | 2026-12-13 · `0094df0` · 190 W |
+| Prefill at 512 | **1813.4** | 1150.3 | **1.58×** |  | 2026-12-17 · `9271139` · 190 W |
 | Prefill at 4096 | **1579.3** | 1149.86 | **1.37×** |  | 2026-12-09 · `c93fd01` · 190 W |
 
-<details><summary>All 28 runs</summary>
+<details><summary>All 33 runs</summary>
 
 | Date | Commit | Metric | Context | Ruby | llama.cpp | KLD | Notes |
 |---|---|---|---|--:|--:|--:|---|
+| 2026-12-17 | `9271139` | Decode | empty | 128.6 | 59.93 |  | v2.1.3 release image (ghcr 2.1.3): g9-gen 256 tokens MTP 0 greedy; cool card (<= 45 C); median of 3 runs 125.0 128.6 128.6 alternated with 2.1.2 (129.3 129.2 128.7); llama.cpp 15dd330 as recorded 2026-12-05 (not the same session) |
+| 2026-12-17 | `9271139` | Prefill | 512 | 1813.4 | 1150.3 |  | v2.1.3 release image (ghcr 2.1.3): g9-gen --pp 512; cool card (<= 45 C); median of 3 runs 1810.3 1813.4 1822.2 alternated with 2.1.2 (1786.3 1758.1 1768.8); llama-bench 15dd330 as recorded 2026-12-05 (not the same session) |
+| 2026-12-17 | `9271139` | server_edit | empty | 303.6 | 67 |  | v2.1.3 release image (ghcr 2.1.3): server 512 tokens; MTP auto; cool card (<= 45 C); median of 3 runs 303.6 303.6 303.6 alternated with 2.1.2 (301.8 303.5 296.9); llama-server 15dd330 as recorded 2026-12-09 (not the same session) |
+| 2026-12-17 | `9271139` | server_code | empty | 219 | 67.6 |  | v2.1.3 release image (ghcr 2.1.3): server 512 tokens; MTP auto; cool card (<= 45 C); median of 3 runs 218.8 219.2 219.0 alternated with 2.1.2 (208.7 218.4 218.6); llama-server 15dd330 as recorded 2026-12-09 (not the same session) |
+| 2026-12-17 | `9271139` | server_chat | empty | 158.8 | 67.4 |  | v2.1.3 release image (ghcr 2.1.3): server 512 tokens; MTP auto; cool card (<= 45 C); median of 3 runs 158.8 159.0 158.7 alternated with 2.1.2 (151.0 158.2 158.4); llama-server 15dd330 as recorded 2026-12-09 (not the same session) |
 | 2026-12-13 | `0094df0` | Prefill | 512 | 1786 | 1150.3 |  | v2.1.1 release image: pp512 in the release gate; llama-bench 15dd330 as recorded 2026-12-05 (not the same session; 1131.7 on 2026-12-13) |
 | 2026-12-13 | `0094df0` | server_edit | empty | 296 | 67 |  | v2.1.1 release image: server 512 tokens; MTP auto; average of 3 runs 297.4 293.8 297.5; llama-server 15dd330 as recorded 2026-12-09 (not the same session; other prompts) |
 | 2026-12-13 | `0094df0` | server_code | empty | 216 | 67.6 |  | v2.1.1 release image: server 512 tokens; MTP auto; average of 3 runs 217.3 212.6 217.4; llama-server 15dd330 as recorded 2026-12-09 (not the same session; other prompts) |

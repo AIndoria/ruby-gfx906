@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <img alt="v2.1.2" src="https://img.shields.io/badge/release-v2.1.2-d4143f">
+  <img alt="v2.1.3" src="https://img.shields.io/badge/release-v2.1.3-d4143f">
   <img alt="gfx906" src="https://img.shields.io/badge/GPU-MI50%20%2F%20MI60%20%2F%20Radeon%20VII-d4143f">
   <img alt="ROCm 7.14" src="https://img.shields.io/badge/ROCm-7.14-informational">
   <img alt="tested on MI50 32 GB" src="https://img.shields.io/badge/tested%20on-1%20or%202%20MI50%2032%20GB-success">
@@ -25,9 +25,9 @@
 
 ---
 
-On one AMD Instinct MI50 32 GB (gfx906, Vega 20), Ruby runs Qwen4-35B-A3B UD-Q4_K_XL at 157 tok/s in chat, 216 in
-code and 296 in edits with MTP speculative decoding, and reads a 512-token prompt at 1786 tok/s, on the same card and
-GGUF file as the llama.cpp figures in the table below. Without MTP it decodes at 127 tok/s, 2.1x llama.cpp. It loads
+On one AMD Instinct MI50 32 GB (gfx906, Vega 20), Ruby runs Qwen4-35B-A3B UD-Q4_K_XL at 159 tok/s in chat, 219 in
+code and 304 in edits with MTP speculative decoding, and reads a 512-token prompt at 1813 tok/s, on the same card and
+GGUF file as the llama.cpp figures in the table below. Without MTP it decodes at 129 tok/s, 2.1x llama.cpp. It loads
 the same GGUF files as llama.cpp and ships as one Docker image with an OpenAI-compatible server. How we measured, and which engines we have not compared against yet:
 [FAQ](docs/faq.md#how-does-it-compare-with-other-engines).
 
@@ -40,20 +40,21 @@ Every kernel is checked against llama.cpp on the same file with a KLD gate, at s
 
 <a href="models/qwen4-35b-a3b/README.md">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/v211-hero-dark.svg">
-    <img alt="Ruby 2.1.1: Qwen4-35B-A3B on one MI50 with MTP at 296 tok/s editing (4.4x llama.cpp), 216 tok/s code (3.2x) and 157 tok/s chat (2.3x); prefill 1786 tok/s (1.6x)." src="assets/v211-hero-light.svg" width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/v213-hero-dark.svg">
+    <img alt="Ruby 2.1.3: Qwen4-35B-A3B on one MI50 with MTP at 304 tok/s editing (4.5x llama.cpp), 219 tok/s code (3.2x) and 159 tok/s chat (2.4x); prefill 1813 tok/s (1.6x)." src="assets/v213-hero-light.svg" width="100%">
   </picture>
 </a>
 
-**Qwen4-35B-A3B on Ruby 2.1.1**, one MI50 32 GB, UD-Q4_K_XL, through the server with MTP ([mtp-head.md](docs/mtp-head.md)), tok/s:
+**Qwen4-35B-A3B on Ruby 2.1.3**, one MI50 32 GB, UD-Q4_K_XL, through the server with MTP ([mtp-head.md](docs/mtp-head.md)), tok/s:
 
 | <img width="1000" height="0"> | Chat <img width="1000" height="0"> | Code <img width="1000" height="0"> | Edit <img width="1000" height="0"> | Prefill 512 <img width="1000" height="0"> |
 |---|--:|--:|--:|--:|
-| Ruby 2.1.1 | **157** (2.3x) | **216** (3.2x) | **296** (4.4x) | **1786** (1.6x) |
-| Ruby 2.1.0 | 148 | 195 | 231 | 1808 |
+| Ruby 2.1.3 | **159** (2.4x) | **219** (3.2x) | **304** (4.5x) | **1813** (1.6x) |
+| Ruby 2.1.2 | 158 | 218 | 302 | 1769 |
 | llama.cpp | 67.4 | 67.6 | 67.0 | 1150 |
 
-Same card and GGUF file; the llama.cpp 15dd330 numbers are from 5 and 9 December and were measured
+Same card and GGUF file, 190 W cap, cool card. Ruby 2.1.3 and 2.1.2: the same session on 17 December, medians of 3 runs
+each, alternated. The llama.cpp 15dd330 numbers are recorded ones, from 5 and 9 December at 190 W, measured
 with other prompts; its speed hardly changes with the text. Ruby's does: an edit repeats much of its input, so MTP drafts more of it. Several chats at once: about
 340 tok/s in total with 8 slots in 2.1 (306 in 2.0). Seven Qwen4 quants are tested, UD-IQ2_M to UD-Q5_K_XL, and context goes up to 1M
 tokens with the KV cache in host RAM. Details: [Qwen4-35B-A3B](models/qwen4-35b-a3b/README.md).
@@ -70,7 +71,7 @@ tokens with the KV cache in host RAM. Details: [Qwen4-35B-A3B](models/qwen4-35b-
   <img alt="Ruby vs llama.cpp, decode and prefill speed, same card and file" src="bench/charts/headline-light.svg" width="100%">
 </picture>
 
-One Instinct MI50 32 GB, both engines on the same card and GGUF file, cool GPU, 190 W cap. Qwen4 rows: Ruby 2.1.1 through the server with MTP; the per-quant tables below are from earlier releases, measured with g9-gen.
+One Instinct MI50 32 GB, both engines on the same card and GGUF file, cool GPU, 190 W cap. Qwen4 rows: Ruby 2.1.3 through the server with MTP; the per-quant tables below are from earlier releases, measured with g9-gen.
 
 Click a model for its quants. Speed is Ruby's, with the speed-up over llama.cpp on the same file in brackets.
 Quality is the mean KL divergence against llama.cpp's own output (0 is identical).
@@ -165,17 +166,17 @@ A single chat does not get faster with the layer split: each token still passes 
 split is refused on Qwen4 in 2.0 (with several slots its replies differed from solo ones, and with one it was slower
 than one card); see [known issues](https://github.com/G0ldd1/ruby-gfx906/issues/24). Numbers and settings: [docs/multi-gpu.md](docs/multi-gpu.md).
 
-New in 2.1.1, for two 32 GB cards and off by default; replies are the same as on one card:
+Since 2.1.1, for two 32 GB cards and off by default; replies are the same as on one card:
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/v211-gpus-dark.svg">
-  <img alt="New in Ruby 2.1.1: one Qwen4 chat on two cards against one: an 8K prompt 1958 vs 1607 tok/s, chat 175 vs 158, edits 367 vs 298. With a copy on each card, 8 chats write 563 tok/s in total." src="assets/v211-gpus-light.svg" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/v213-gpus-dark.svg">
+  <img alt="Ruby 2.1.3: one Qwen4 chat on two cards against one: an 8K prompt 2073 vs 1717 tok/s, chat 189 vs 159, edits 390 vs 305. With a copy on each card, 8 chats write 567 tok/s in total." src="assets/v213-gpus-light.svg" width="100%">
 </picture>
 
 - **Row split** (`-e G9_RSPLIT=0,1`, Qwen4-35B-A3B): both cards work on every token of one chat. Against one card: an 8K prompt
-  is read about 22 % faster (1607 -> 1958 tok/s), edits are written 23 % faster (298 -> 367 tok/s) and chat 11 % faster (158 -> 175).
+  is read about 21 % faster (1717 -> 2073 tok/s), edits are written 28 % faster (305 -> 390 tok/s) and chat 19 % faster (159 -> 189).
 - **A full copy on each card** (`-e G9_CARDS=0,1`): requests run on separate cards behind one server, so they don't slow each other down:
-  563 tok/s in total with 8 chats. One chat isn't faster.
+  567 tok/s in total with 8 chats. One chat isn't faster.
 
 ## Images and video
 
