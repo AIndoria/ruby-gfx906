@@ -1556,6 +1556,60 @@ __global__ void k_softcap(float * __restrict__ x, int64_t n, float cap) {
 
 inline unsigned nb(int64_t n) { return (unsigned) ((n + 255) / 256); }
 
+// A sorted wave holds up to 64 winners. Reverse the second wave to form a
+// bitonic sequence, discard the bottom span and sort the surviving span.
+struct Rank {
+    float v;
+    int id;
+    __device__ Rank better(Rank o, bool high) const {
+        bool take = (o.v > v || (o.v == v && o.id < id)) == high;
+        return {take ? o.v : v, take ? o.id : id};
+    }
+    __device__ Rank flip(int x) const { return {__shfl_xor(v, x, 64), __shfl_xor(id, x, 64)}; }
+    __device__ Rank merge(int lane) const {
+        Rank a = *this;
+#pragma unroll
+        for (int u = 32; u; u >>= 1)
+            a = a.better(a.flip(u), !(lane & u));
+        return a;
+    }
+};
+__global__ void __launch_bounds__(1024) k_tree64(const float * __restrict__ x, const int * __restrict__ xi, int n, int K,
+                                                 float * __restrict__ ov, int * __restrict__ oi, int xs, int os) {
+    const int t = threadIdx.x, l = t % 64, base = blockIdx.x * 4096 + t, row = blockIdx.y * xs;
+    Rank a[4];
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        const int i = base + 1024 * j;
+        a[j] = i < n ? Rank{x[row + i], xi ? xi[row + i] : i} : Rank{-INFINITY, 0x7fffffff};
+    }
+#pragma unroll
+    for (int step = 2; step <= 64; step *= 2)
+#pragma unroll
+        for (int u = step / 2; u; u >>= 1)
+#pragma unroll
+            for (int j = 0; j < 4; j++)
+                a[j] = a[j].better(a[j].flip(u), bool(l & step) == bool(l & u));
+    Rank b = a[0].better(a[1].flip(63), true).merge(l);
+    Rank c = a[2].better(a[3].flip(63), true).merge(l);
+    b = b.better(c.flip(63), true).merge(l);
+    __shared__ Rank tile[512];
+#pragma unroll
+    for (int span = 512; span >= 64; span >>= 1) {
+        if (t >= span && t < 2 * span)
+            tile[t - span] = b;
+        __syncthreads();
+        if (t < span)
+            b = b.better(tile[t ^ 63], true).merge(l);
+        __syncthreads();
+    }
+    if (t < K) {
+        const int j = blockIdx.y * os + blockIdx.x * K + t;
+        ov[j] = b.v;
+        oi[j] = b.id;
+    }
+}
+
 // top-K, two passes (Qwen35's k_topk): blocks of 1024 threads x P values in registers, K rounds of a block argmax
 // (ties: the lower id), the winner knocked out each round
 template <int P>
@@ -2523,10 +2577,15 @@ void Inkling::topk_rows(int B, int K, int32_t * ids, float * vals) {
     // fit in each half of the existing 8 x 128 host buffer.
     float * cv = tkv_.as<float>(), * fv = cv + B * m;
     int * ci = tki_.as<int>(), * fi = ci + B * m;
-    k_topk<4><<<dim3(nb, B), 1024, 0, st_>>>(logit_.as<float>(), nullptr, n, K, cv, ci, c_.n_vocab, m);
-    if (nb <= 64 && K >= 16) k_merge64<<<B, 256, 0, st_>>>(cv, ci, nb, K, fv, fi);
-    else if (m <= 4096) k_topk<4><<<dim3(1, B), 1024, 0, st_>>>(cv, ci, m, K, fv, fi, m, K);
-    else k_topk<16><<<dim3(1, B), 1024, 0, st_>>>(cv, ci, m, K, fv, fi, m, K);
+    if (K >= 32 && m <= 4096) {
+        k_tree64<<<dim3(nb, B), 1024, 0, st_>>>(logit_.as<float>(), nullptr, n, K, cv, ci, c_.n_vocab, m);
+        k_tree64<<<dim3(1, B), 1024, 0, st_>>>(cv, ci, m, K, fv, fi, m, K);
+    } else {
+        k_topk<4><<<dim3(nb, B), 1024, 0, st_>>>(logit_.as<float>(), nullptr, n, K, cv, ci, c_.n_vocab, m);
+        if (nb <= 64 && K >= 16) k_merge64<<<B, 256, 0, st_>>>(cv, ci, nb, K, fv, fi);
+        else if (m <= 4096) k_topk<4><<<dim3(1, B), 1024, 0, st_>>>(cv, ci, m, K, fv, fi, m, K);
+        else k_topk<16><<<dim3(1, B), 1024, 0, st_>>>(cv, ci, m, K, fv, fi, m, K);
+    }
     G9_CK(hipMemcpyAsync(tkh_, fv, B * K * 4, hipMemcpyDeviceToHost, st_));
     G9_CK(hipMemcpyAsync(tkh_ + 512, fi, B * K * 4, hipMemcpyDeviceToHost, st_));
     G9_CK(hipStreamSynchronize(st_));
