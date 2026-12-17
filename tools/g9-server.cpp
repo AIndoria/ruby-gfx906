@@ -424,11 +424,11 @@ public:
         // and a reply beside 3 agents 87.3 tok/s instead of 95.7 (both with G9_SPLIT_FIFO=1)
         split_hop_ = share && m_->split() && mc_.qwen.qwen4 && getenv("G9_SPLIT_HOP") && atoi(getenv("G9_SPLIT_HOP")) != 0;
         m_->hop_yield = split_hop_;
-        // layer split, slots shared, G9_SPLIT_FIFO=1 (default 0, opt-in): the oldest waiting prompt first (default: shortest
-        // first, as in 2.1.2). Measured (issue 37, 2 cards): 4 agents on 4 slots 52.4 s instead of 59.6 s, a reply beside 3 agents
-        // 95.7 tok/s instead of 75.7, the same replies; but 4 pi sessions on 2 slots 297.7 s instead of 184.7 s (the slots
-        // mostly hold another session's rows: 0-65K tokens reused instead of 256K), the replies then vary run to run
-        split_fifo_ = share && m_->split() && getenv("G9_SPLIT_FIFO") && atoi(getenv("G9_SPLIT_FIFO")) != 0;
+        // layer split, slots shared, G9_SPLIT_FIFO (default 1; 0: shortest first, as in 2.1.2): the oldest waiting prompt
+        // first, except while chats wait for a slot (fifo_now). Measured (issue 37, 2 cards, 2 rounds, against 0): 4 agents on
+        // 4 slots 52.3 s instead of 59.0 s, a reply beside 3 agents 95.5 tok/s instead of 77.4, 6 agents on 4 slots 94.8 s
+        // instead of 94.2, 4 pi sessions on 2 slots 184.6 s instead of 192.1; every reply the same, both rounds
+        split_fifo_ = share && m_->split() && (!getenv("G9_SPLIT_FIFO") || atoi(getenv("G9_SPLIT_FIFO")) != 0);
         // G9_READ_TRAIN=1 (default 0, opt-in; see loop): measured (issue 37) no gain; a reply beside 3 agents 79.9 tok/s instead of 86.6
         split_train_ = share && m_->split() && getenv("G9_READ_TRAIN") && atoi(getenv("G9_READ_TRAIN")) != 0;
         m_->yield_fn = [this, share](bool in_chunk) { if (in_chunk) gone_mid(m_->slot()); else gone_edge(m_->slot(), *m_); if (share) breathe(in_chunk); };
@@ -1595,12 +1595,20 @@ private:
     // G9_SPLIT_FIFO (layer split, Qwen4; see split_fifo_): the oldest waiting prompt first. Short-first let the agents
     // whose first reply was done run all their short turns ahead of the others' first prompts: the last agent then ran
     // alone, each card half idle (one 8K first prompt waited 32 s beside 3 agents)
+    // FIFO steps aside while chats wait for a slot (q_ not empty): with more chats than slots, shortest first keeps a chat
+    // on the slot that holds its rows (measured, issue 37: FIFO there reused 0-65K tokens instead of 256K, 297.7 s vs 184.7 s)
+    bool fifo_now() {
+        if (!split_fifo_) return false;
+        std::lock_guard<std::mutex> lk(qm_);
+        return q_.empty();
+    }
     int next_prompt(size_t limit) {
         int best = -1; bool old = false;
+        const bool fifo = fifo_now();
         for (int s = 0; s < (int) S_.size(); ++s) {
             const Slot & S = S_[s];
             if (!S.job || S.ready || S.reading || S.need >= limit) continue;
-            if (split_fifo_) { if (best < 0 || S.job->t_in < S_[best].job->t_in) best = s; continue; }
+            if (fifo) { if (best < 0 || S.job->t_in < S_[best].job->t_in) best = s; continue; }
             const bool o = S.skips >= 8;
             if (best < 0 || (o && !old) || (o == old && S.need < S_[best].need)) { best = s; old = o; }
         }
@@ -1671,7 +1679,7 @@ private:
             admit();
             m.use_slot(s);
             const size_t left = S_[s].job->T.size() - std::min(S_[s].job->T.size(), (size_t) m.n_past());
-            const int p = next_prompt(split_fifo_ ? left / 8 : left);   // FIFO: only a much shorter one jumps in
+            const int p = next_prompt(fifo_now() ? left / 8 : left);   // FIFO: only a much shorter one jumps in
             if (p >= 0) { read_prompt(p); pay(); }
         }
         m.use_slot(s);
