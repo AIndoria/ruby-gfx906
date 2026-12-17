@@ -92,7 +92,7 @@ template <> struct Mmq<GGML_TYPE_Q8_0> {
 #undef MD
 
 // items[blockIdx.y] = (e | nr << 16, r0); out row r0 + t (os floats apart), weight row blockIdx.x * 64 + lane
-template <ggml_type T, int NC>
+template <ggml_type T, int NC, int Step = 8>
 __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(G9_MMQ_WPE))) k_mmq_items(const uint8_t * __restrict__ W0,
         size_t mat_bytes, const int2 * __restrict__ items, const block_q8_1 * __restrict__ y, int64_t ys, float * __restrict__ out, int64_t os,
         int N, int nsb, size_t rg_bytes) {
@@ -117,10 +117,10 @@ __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(G9_MMQ_
         Mmq<T>::decode(wa, q, d);
         const CAS int * yj = y0 + (int64_t) j * SBQ * 9;
 #pragma unroll
-        for (int c = 0; c < NC / 8; ++c)
-            if (c * 8 < nr)   // uniform: nr is a multiple of 8 (rows padded by expert)
+        for (int c = 0; c < NC / Step; ++c)
+            if (c * Step < nr)   // uniform: nr is a multiple of Step (rows padded by expert)
 #pragma unroll
-                for (int t = 0; t < 8; ++t) Mmq<T>::dot(q, d, yj + (int64_t) (c * 8 + t) * yc, acc[c * 8 + t]);
+                for (int t = 0; t < Step; ++t) Mmq<T>::dot(q, d, yj + (int64_t) (c * Step + t) * yc, acc[c * Step + t]);
 #pragma unroll
         for (int w = 0; w < W; ++w) wa[w] = wb[w];
     }
@@ -128,10 +128,10 @@ __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(G9_MMQ_
     if (row >= N) return;
     float * o = out + (int64_t) r0 * os + row;
 #pragma unroll
-    for (int c = 0; c < NC / 8; ++c)
-        if (c * 8 < nr)
+    for (int c = 0; c < NC / Step; ++c)
+        if (c * Step < nr)
 #pragma unroll
-            for (int t = 0; t < 8; ++t) o[(int64_t) (c * 8 + t) * os] = acc[c * 8 + t];
+            for (int t = 0; t < Step; ++t) o[(int64_t) (c * Step + t) * os] = acc[c * Step + t];
 }
 
 // ---- K-quant MMQ (Qwen4-35B-A3B experts: Q4_K / Q5_K gate and up, Q5_K / Q6_K down). Same scheme as k_mmq_items (a

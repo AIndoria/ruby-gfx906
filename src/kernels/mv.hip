@@ -877,17 +877,28 @@ static void launch_mmqk(const DevMat & W, int nc, const int2 * it, int n, const 
     }
 }
 
-template <ggml_type T>
+template <ggml_type T, int Step = 8>
 static void launch_mmq(const DevMat & W, int nc, const int2 * it, int n, const block_q8_1 * y, int64_t ys, float * out, int64_t os, hipStream_t s) {
     const V4Layout & L = W.L;
     for (int i0 = 0; i0 < n; i0 += 65535) {   // grid y <= 65535
         const dim3 grid((unsigned) L.n_rg, (unsigned) std::min(65535, n - i0));
 #define G9_MA W.d, L.mat_bytes, it + i0, y, ys, out, os, (int) L.N, (int) L.nsb_full, L.rg_bytes
         if (nc == 8) k_mmq_items<T, 8><<<grid, 64, 0, s>>>(G9_MA);
-        else if (nc == 16) k_mmq_items<T, 16><<<grid, 64, 0, s>>>(G9_MA);
+        else if (nc == 16) k_mmq_items<T, 16, Step><<<grid, 64, 0, s>>>(G9_MA);
         else if (nc == 64) k_mmq_items<T, 64><<<grid, 64, 0, s>>>(G9_MA);
         else k_mmq_items<T, 32><<<grid, 64, 0, s>>>(G9_MA);
 #undef G9_MA
+    }
+}
+
+bool mv_mmq_pairs(const DevMat & W, const int * items, int n, const void * y, int64_t ys, float * out, int64_t os, hipStream_t s) {
+    if (n < 1 || mv_mmq_cols(W) != 16) return false;
+    const int2 * it = (const int2 *) items;
+    const block_q8_1 * yb = (const block_q8_1 *) y;
+    switch (W.L.type) {
+        case GGML_TYPE_NVFP4: launch_mmq<GGML_TYPE_NVFP4, 2>(W, 16, it, n, yb, ys, out, os, s); return true;
+        case GGML_TYPE_Q8_0:  launch_mmq<GGML_TYPE_Q8_0, 2>(W, 16, it, n, yb, ys, out, os, s); return true;
+        default: return false;
     }
 }
 

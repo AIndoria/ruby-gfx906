@@ -1580,12 +1580,12 @@ __global__ void k_gather(const uint32_t * __restrict__ src, const int * __restri
 }
 
 // prefill MoE on the device: the ns (token, slot) pairs (ids, K a token) grouped by expert into rows, each expert's rows
-// padded to 8 (pad rows: token 0, outputs unused); MMQ items of up to mg / md rows (e | rows << 16, r0) in expert
+// padded to step (pad rows: token 0, outputs unused); MMQ items of up to mg / md rows (e | rows << 16, r0) in expert
 // order, then (0, 0) items (rows 0: the kernel returns) up to gmax / dmax; cnt = rows, gate_up items, down items. The
 // rows of an expert are in atomic order (a row's values do not depend on its place: the same results as the host build).
 __global__ void __launch_bounds__(1024) k_moe_group(const int * __restrict__ ids, int ns, int K, int ne, int mg, int md, int gmax, int dmax,
         int * __restrict__ rtok, int * __restrict__ rexp, int * __restrict__ srow, int2 * __restrict__ igu, int2 * __restrict__ idn,
-        int * __restrict__ cnt) {
+        int * __restrict__ cnt, int step) {
     __shared__ int c[256], off[257], og[257], od[257];
     const int tid = threadIdx.x;
     for (int e = tid; e < ne; e += 1024) c[e] = 0;
@@ -1596,7 +1596,7 @@ __global__ void __launch_bounds__(1024) k_moe_group(const int * __restrict__ ids
         int r = 0, g = 0, d = 0;
         for (int e = 0; e < ne; ++e) {
             off[e] = r; og[e] = g; od[e] = d;
-            const int p = (c[e] + 7) & ~7;
+            const int p = (c[e] + step - 1) & -step;
             r += p; g += (p + mg - 1) / mg; d += (p + md - 1) / md;
         }
         off[ne] = r; og[ne] = g; od[ne] = d;
@@ -2170,7 +2170,7 @@ void Inkling::moe(int blk, const float * x, const void * xq, float * out) {
         // prefill: the ids to the host, the T K (token, slot) pairs grouped by expert into rows; each expert's
         // matrices run once on all its rows
         const int ns = T * K;
-        // rows grouped by expert, each expert's rows padded to a multiple of 8 (pad rows: token 0, outputs unused) so
+        // Rows grouped by expert, usually padded to eight (pad rows use token 0 and their outputs are unused) so
         // one launch a matrix runs every (expert, 8-row tile) item; per-expert launches if a type has no item kernel
         const int ng = mv_q8_items_nt(Wgu), nd = mv_q8_items_nt(Wdn);
         const bool items = ng > 0 && nd > 0 && !getenv("G9_INK_MOE_LOOP");
@@ -2192,11 +2192,17 @@ void Inkling::moe(int blk, const float * x, const void * xq, float * out) {
             int * d = rows_.as<int>();
             int * rtok = d, * rexp = d + rows_max_, * srow = rexp + rows_max_, * igu = srow + ns, * idn = igu + 2 * rows_max_;
             int * cn = d + 6 * rows_max_ + T_ * K;
-            k_moe_group<<<1, 1024, 0, st_>>>(ids, ns, K, c.n_expert, mg, md, gmax, dmax, rtok, rexp, srow, (int2 *) igu, (int2 *) idn, cn);
+            // On short prompts many experts see only one or two tokens. Run both projections
+            // with the same tighter grouping. The existing allocation and launch bounds still
+            // suffice: padding shrinks and a 16-row item covers exactly eight pairs.
+            auto pairs = [](ggml_type t) { return t == GGML_TYPE_NVFP4 || t == GGML_TYPE_Q8_0; };
+            const bool compact = T <= 256 && mg == 16 && md == 16 && pairs(Wgu.L.type) && pairs(Wdn.L.type);
+            auto project = compact ? mv_mmq_pairs : mv_mmq_items;
+            k_moe_group<<<1, 1024, 0, st_>>>(ids, ns, K, c.n_expert, mg, md, gmax, dmax, rtok, rexp, srow, (int2 *) igu, (int2 *) idn, cn, compact ? 2 : 8);
             k_gather<<<nrmax, 256, 0, st_>>>((const uint32_t *) xq, rtok, (int) (q8_bytes(E) / 4), (uint32_t *) yg_.p, cn);
-            mv_mmq_items(Wgu, igu, gmax, yg_.p, E / QK8, gu_.as<float>(), 2 * F, st_);
+            if (!project(Wgu, igu, gmax, yg_.p, E / QK8, gu_.as<float>(), 2 * F, st_)) throw std::runtime_error("inkling: unsupported gate/up tile");
             k_situ<<<dim3(nb(F), nrmax), 256, 0, st_>>>(gu_.as<float>(), F, rexp, sgu, c.situ_beta, c.situ_linear_beta, nullptr, (Q8B *) q8h_.p, cn);
-            mv_mmq_items(Wdn, idn, dmax, q8h_.p, F / QK8, dn_.as<float>(), E, st_);
+            if (!project(Wdn, idn, dmax, q8h_.p, F / QK8, dn_.as<float>(), E, st_)) throw std::runtime_error("inkling: unsupported down tile");
             k_moe_sum<<<dim3(nb(E), T), 256, 0, st_>>>(dn_.as<float>(), K, E, ids, wts, sdn, srow, out);
             return;
         }
