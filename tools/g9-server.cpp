@@ -358,8 +358,10 @@ public:
         m_->use_slot(0);
         if (chat_resume_mb > 0) {   // the KV rows must be plain prefixes on one card, the state copied on the model's stream
             bool one_card = !m_->seq_regions(1).empty();
-            // G9_SPLIT_RESUME (default 1): a layer split too, each card's rows and state on that card's stream
-            const bool split_ok = m_->split() && !m_->tsplit() && (!getenv("G9_SPLIT_RESUME") || atoi(getenv("G9_SPLIT_RESUME")) != 0);
+            // G9_SPLIT_RESUME=1 (default 0, opt-in): a layer split too, each card's rows and state on that card's stream. Measured
+            // (issue 37, 2 cards, 6 agents on 4 slots): 47.3 s instead of 94.9 s, the replies those of kept slots; but against
+            // 2.1.2's re-read (4 pi sessions on 2 slots, greedy) KLD 6-7e-4, top-1 99.7 %, 15 of 16 tool calls valid: not the bar
+            const bool split_ok = m_->split() && !m_->tsplit() && getenv("G9_SPLIT_RESUME") && atoi(getenv("G9_SPLIT_RESUME")) != 0;
             if (!split_ok) for (auto & r : m_->state_regions()) one_card = one_card && !r.s;
             if (one_card) {
                 arch_ = std::make_unique<ConvArchive>(chat_resume_mb << 20, S_[0].ck->bytes_per_checkpoint());
@@ -373,12 +375,18 @@ public:
         // while a prompt is read: is its client still there (between two chunks, and between two layers on one card), and with
         // several slots the steps of the other chats
         const bool share = sched_ && n_slots > 1;
-        // layer split, Qwen4 (its prefill yields at the hand-off; G9_SPLIT_HOP=0: between chunks, as in 2.1.2)
-        split_hop_ = share && m_->split() && mc_.qwen.qwen4 && (!getenv("G9_SPLIT_HOP") || atoi(getenv("G9_SPLIT_HOP")) != 0);
+        // layer split, Qwen4, G9_SPLIT_HOP=1 (default 0, opt-in): its prefill yields at the hand-off (default: between chunks,
+        // as in 2.1.2). Measured (issue 37): a 36K read 22.5 s instead of 25.2 s, but 4 agents 56.6 s instead of 52.4 s
+        // and a reply beside 3 agents 87.3 tok/s instead of 95.7 (both with G9_SPLIT_FIFO=1)
+        split_hop_ = share && m_->split() && mc_.qwen.qwen4 && getenv("G9_SPLIT_HOP") && atoi(getenv("G9_SPLIT_HOP")) != 0;
         m_->hop_yield = split_hop_;
-        // layer split, slots shared: the oldest waiting prompt first (G9_SPLIT_FIFO=0: shortest first, as in 2.1.2)
-        split_fifo_ = share && m_->split() && (!getenv("G9_SPLIT_FIFO") || atoi(getenv("G9_SPLIT_FIFO")) != 0);
-        split_train_ = share && m_->split() && (!getenv("G9_READ_TRAIN") || atoi(getenv("G9_READ_TRAIN")) != 0);
+        // layer split, slots shared, G9_SPLIT_FIFO=1 (default 0, opt-in): the oldest waiting prompt first (default: shortest
+        // first, as in 2.1.2). Measured (issue 37, 2 cards): 4 agents on 4 slots 52.4 s instead of 59.6 s, a reply beside 3 agents
+        // 95.7 tok/s instead of 75.7, the same replies; but 4 pi sessions on 2 slots 297.7 s instead of 184.7 s (the slots
+        // mostly hold another session's rows: 0-65K tokens reused instead of 256K), the replies then vary run to run
+        split_fifo_ = share && m_->split() && getenv("G9_SPLIT_FIFO") && atoi(getenv("G9_SPLIT_FIFO")) != 0;
+        // G9_READ_TRAIN=1 (default 0, opt-in; see loop): measured (issue 37) no gain; a reply beside 3 agents 79.9 tok/s instead of 86.6
+        split_train_ = share && m_->split() && getenv("G9_READ_TRAIN") && atoi(getenv("G9_READ_TRAIN")) != 0;
         m_->yield_fn = [this, share](bool in_chunk) { gone_check(m_->slot()); if (share) breathe(in_chunk); };
         m_->yield_want = [this, share] { gone_check(m_->slot()); return share && !decoding().empty(); };
         m_->chunk_done = [this] { mark_read(m_->slot(), m_->n_past()); };
@@ -1426,7 +1434,7 @@ private:
         }
         return waited_ms + left * rd_ms_tok_ <= grace_max_;
     }
-    // from inside a prefill (Qwen35::yield_fn). Layer split (G9_SPLIT_HOP, default on): the other slots are paid at each
+    // from inside a prefill (Qwen35::yield_fn). Layer split (G9_SPLIT_HOP=1, default off): the other slots are paid at each
     // chunk's hand-off between the cards (in_chunk), not between chunks. pay()'s sync there finds both cards busy (the far
     // one on this chunk's first layers, the home one on the last chunk's last layers); between chunks only the home card
     // has work queued, so the far one would wait out the home card's part of every chunk. Between chunks: waiting
