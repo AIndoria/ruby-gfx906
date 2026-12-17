@@ -116,12 +116,13 @@ Not supported (501 with `{"error": ...}`): `/api/pull`, `/api/push`, `/api/creat
 
 | Field | Supported |
 |---|---|
-| `system` (string or text blocks), `messages` with string or block content | Yes |
-| Blocks: `text`, `image` (base64 source), `tool_use`, `tool_result` (text content, `is_error`), `thinking` | Yes. `redacted_thinking` is dropped; `document` blocks, image URLs and images inside a `tool_result` get 400. |
-| `tools` (client tools with `input_schema`) | Yes. Server tools (web search and so on) get 400. |
+| `system` (string or text blocks), `messages` with string or block content; `system` / `developer` messages inside `messages` | Yes |
+| Blocks: `text`, `image` (base64 source), `tool_use`, `tool_result` (text content, `is_error`), `thinking` | Yes. A `tool_reference` in a `tool_result` becomes the text `Loaded tool: NAME`. `redacted_thinking` and server-tool blocks (`server_tool_use`, `web_search_tool_result`, `tool_search_tool_result`) are dropped; `document` blocks, image URLs and images inside a `tool_result` get 400. |
+| `tools` (client tools with `input_schema`) | Yes. Anthropic's server tools (web search, tool search and so on) are skipped and named in the server log (since 2.1.2). |
 | `tool_choice`: `auto`, `any`, `none`, `{"type": "tool", "name"}`, `disable_parallel_tool_use` | Yes |
 | `max_tokens` (required), `stop_sequences`, `temperature`, `top_p`, `top_k` | Yes |
 | `thinking`: `enabled` / `adaptive` / `disabled` | Thinking on or off. `budget_tokens` is not enforced. Without the field, the server's default is used (thinking on unless `--no-think`). |
+| `output_config.effort` (or a top-level `reasoning_effort`) | Passed on as `reasoning_effort` (`off` / `none`: thinking off). `thinking: {"type": "disabled"}` always keeps thinking off (since 2.1.2). |
 | `stream` | SSE: `message_start`, `content_block_start` / `_delta` / `_stop` (`thinking_delta`, `text_delta`, `input_json_delta`), `message_delta`, `message_stop`, and `ping` while waiting |
 | `metadata`, `service_tier`, cache control | Ignored |
 
