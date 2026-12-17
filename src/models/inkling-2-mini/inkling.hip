@@ -1309,6 +1309,36 @@ static decltype(&k_attn<SP, 0>) attn_kernel(int kq) { return kq == 2 ? k_attn<SP
 
 // router, token blockIdx.x: s = sigmoid(l); the K largest s + b (ties: lower id), in that order; weights
 // s / (sum + 1e-20) * scale. A block of 256 (n <= 256): each expert counts the keys ranked above it.
+// Rank an expert against eight disjoint sets of 16 keys. Each lane counts
+// greater keys and equal keys with a smaller expert id.
+__global__ void __launch_bounds__(1024) k_rank128(const float * __restrict__ lg, const float * __restrict__ b, float scale,
+                                                int * __restrict__ ids, float * __restrict__ wts) {
+    __shared__ float keys[128], pw[8];
+    __shared__ int pi[8];
+    const int t = threadIdx.x, e = t / 8, seg = t % 8;
+    const float sv = 1.0f / (1.0f + expf(-lg[blockIdx.x * 128 + e]));
+    const float key = sv + (b ? b[e] : 0.0f);
+    if (seg == 0) keys[e] = key;
+    __syncthreads();
+    int rank = 0;
+#pragma unroll
+    for (int j = seg; j < 128; j += 8) {
+        const float v = keys[j];
+        rank += v > key || (v == key && j < e);
+    }
+#pragma unroll
+    for (int i = 1; i < 8; i *= 2) rank += __shfl_xor(rank, i, 8);
+    if (seg == 0 && rank < 8) { pi[rank] = e; pw[rank] = sv; }
+    __syncthreads();
+    if (t < 8) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) sum += pw[k];
+        ids[blockIdx.x * 8 + t] = pi[t];
+        wts[blockIdx.x * 8 + t] = pw[t] / (sum + 1e-20f) * scale;
+    }
+}
+
 __global__ void __launch_bounds__(256) k_route(const float * __restrict__ lg, const float * __restrict__ b, int n, int K, float scale,
                                                int * __restrict__ ids, float * __restrict__ wts) {
     __shared__ __attribute__((aligned(16))) float ks[256];
@@ -1831,7 +1861,9 @@ void Inkling::moe(int blk, const float * x, const void * xq, float * out) {
     int * ids = sel_.as<int>();
     float * wts = (float *) (sel_.as<int>() + (size_t) T_ * 32);
     if (c.n_expert > 256 || K > 32) throw std::runtime_error("inkling: router sizes");
-    k_route<<<T, 256, 0, st_>>>(route_.as<float>(), Vf(p + "exp_probs_b.bias"), c.n_expert, K, c.expert_weights_scale, ids, wts);
+    if (c.n_expert == 128 && K == 8 && (T == 1 || bat_))
+        k_rank128<<<T, 1024, 0, st_>>>(route_.as<float>(), Vf(p + "exp_probs_b.bias"), c.expert_weights_scale, ids, wts);
+    else k_route<<<T, 256, 0, st_>>>(route_.as<float>(), Vf(p + "exp_probs_b.bias"), c.n_expert, K, c.expert_weights_scale, ids, wts);
     const DevMat & Wgu = M(p + "ffn_gate_up_exps.weight");
     const DevMat & Wdn = M(p + "ffn_down_exps.weight");
     if (!Wgu.quant() || !Wdn.quant()) throw std::runtime_error("inkling: float expert matrices not supported");
