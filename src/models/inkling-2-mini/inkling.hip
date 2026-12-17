@@ -872,7 +872,7 @@ __global__ void __launch_bounds__(128) k_kvqr(const float * __restrict__ kp, con
 // K and V int8 (2 16-byte loads each) and both scales loaded at the top of the step; V dequantized (e x d_v x int8).
 // q.k: 1 the int8 K in f32 (x d_k after the 32 FMAs); 2 q quantized q8_0 too (a lane's 32 dims, once a block) and
 // q.k = d_q d_k sum sdot4 (llama.cpp's q8_0 attention, and Qwen's KD path, do the same).
-template <bool SP, int KQ, bool DecodeQ8 = false>
+template <bool SP, int KQ, bool DecodeQ8 = false, bool FullQ8 = false>
 __global__ void __launch_bounds__(256) k_attn(const float * __restrict__ q, const __half * __restrict__ kc, const __half * __restrict__ vc,
         int HK, int gqa, int pos0, int nswa, int ring, int R, const float * __restrict__ tbl, int ext, const float * __restrict__ sink,
         float scale, const float * __restrict__ gate, float * __restrict__ o, const int * __restrict__ dpos, Q8B * __restrict__ oq,
@@ -918,7 +918,46 @@ __global__ void __launch_bounds__(256) k_attn(const float * __restrict__ q, cons
     const int8_t * kq8 = (const int8_t *) kc, * vq8 = (const int8_t *) vc;
     const __half * ksc = (const __half *) (kq8 + (int64_t) HK * R * D), * vsc = (const __half *) (vq8 + (int64_t) HK * R * D);
     float m = -INFINITY, z = 0.0f;
-    for (int kp = ks + w * 16 + g; kp <= ke; kp += 64) {
+    if constexpr (FullQ8) {
+        // Stage just the next key. Adding the next value too crosses the 128-VGPR
+        // threshold on MI60, reducing residency from two blocks per CU to one.
+        const int k0 = ks + w * 16 + g, base = hk * R * D + part * DL;
+        struct Line { uint4 x, y; __half d; };
+        auto get = [&](const int8_t * buf, const __half * sc, int kp) {
+            const int r = base + kp * D;
+            const auto * p = (const uint4 *) (buf + r);
+            return Line{p[0], p[1], sc[r >> 5]};
+        };
+        auto at = [](const Line & a, int i) {
+            const uint4 & v = i < 16 ? a.x : a.y;
+            const int j = (i / 4) % 4;
+            const unsigned word = j == 0 ? v.x : j == 1 ? v.y : j == 2 ? v.z : v.w;
+            return (float) (int8_t) (word >> ((i % 4) * 8));
+        };
+        Line next{};
+        if (k0 <= ke) next = get(kq8, ksc, k0);
+#pragma unroll 1
+        for (int kp = k0; kp <= ke; kp += 64) {
+            const Line key = next, val = get(vq8, vsc, kp);
+            const int dist = pos - kp;
+            const float bias = dist < ext ? tbl[(int64_t) h * ext + dist] : 0.0f;
+            float s = 0.0f;
+#pragma unroll
+            for (int i = 0; i < DL; ++i) s += qr[i] * at(key, i);
+            s *= __half2float(key.d);
+            next = get(kq8, ksc, min(kp + 64, ke));
+            s += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(s), 0xB1, 15, 15, false));
+            s += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(s), 0x4E, 15, 15, false));
+            s *= scale;
+            asm("" : "+v"(s));
+            if (dist < ext) s += bias;
+            const float mn = fmaxf(m, s), cf = expf(m - mn), e = expf(s - mn);
+            z = z * cf + e; m = mn;
+            const float ev = e * __half2float(val.d);
+#pragma unroll
+            for (int i = 0; i < DL; ++i) acc[i] = acc[i] * cf + ev * at(val, i);
+        }
+    } else for (int kp = ks + w * 16 + g; kp <= ke; kp += 64) {
         // Start the short relative-bias read alongside K/V, before the dot product.
         const int dist = pos - kp;
         float bias = 0.0f;
@@ -1399,7 +1438,8 @@ __global__ void __launch_bounds__(256) k_attn_dec(const float * __restrict__ q, 
 
 // k_attn for the cache type (kvq_: 0 f16, 1 / 2 q8_0)
 template <bool SP>
-static decltype(&k_attn<SP, 0>) attn_kernel(int kq, bool decode) {
+static decltype(&k_attn<SP, 0>) attn_kernel(int kq, bool decode, bool full = false) {
+    if constexpr (SP) if (full && decode && kq == 1) return k_attn<true, 1, true, true>;
     if (decode && kq == 1) return k_attn<SP, 1, true>;
     return kq == 2 ? k_attn<SP, 2> : kq == 1 ? k_attn<SP, 1> : k_attn<SP, 0>;
 }
@@ -2380,6 +2420,7 @@ void Inkling::layer(int vi, const float * const * msgs) {
     const DevMat & Wo = M(p + "attn_output.weight");
     const bool aq = fz && Wo.quant();   // k_attn writes the q8_1 input of attn_output too
     // SWA layers keep at most n_swa keys: split only when that is above the threshold
+    const bool full_q8 = !ring && (int64_t) HK * vs.kv_rows * D <= INT_MAX;
     const int nsp = T == 1 && asplit_ && (!vs.swa || c.n_swa > att_smin_) ? att_sp_ : 1;
     // prefill, f16 cache, 3 q heads a kv head: k_attn_pf (a block 8 tokens of a kv head, 32-key tiles through LDS; q.k in
     // f16 dot2). Measured (attnlab, 128 / 512 tokens): 2.3x / 3.5x the k_attn grid (H, T) on SWA layers, 2.4x / 3.9x on
@@ -2410,14 +2451,14 @@ void Inkling::layer(int vi, const float * const * msgs) {
                 vs.kv_rows, tbl_.as<float>(), ext, sc, sink_.as<float>(), gate_.as<float>(), att_.as<float>(), nullptr, apart_.as<float>(),
                 (unsigned *) acnt_.p, nullptr, bs, kvs, dlo);
         if (sp_ok)
-            attn_kernel<true>(kvq_, true)<<<dim3(H, T, att_sp_), 256, 0, st_>>>(q, kcache, vcache, HK, H / HK, pos0, vs.swa ? c.n_swa : 0, ring,
+            attn_kernel<true>(kvq_, true, full_q8)<<<dim3(H, T, att_sp_), 256, 0, st_>>>(q, kcache, vcache, HK, H / HK, pos0, vs.swa ? c.n_swa : 0, ring,
                 vs.kv_rows, tbl_.as<float>(), ext, sink_.as<float>(), sc, gate_.as<float>(), att_.as<float>(), nullptr, nullptr, att_smin_,
                 apart_.as<float>(), (unsigned *) acnt_.p, bs, kvs, dlo, slo);
         attn_kernel<false>(kvq_, true)<<<dim3(H, T, 1), 256, 0, st_>>>(q, kcache, vcache, HK, H / HK, pos0, vs.swa ? c.n_swa : 0, ring,
             vs.kv_rows, tbl_.as<float>(), ext, sink_.as<float>(), sc, gate_.as<float>(), att_.as<float>(), nullptr, nullptr, att_smin_,
             apart_.as<float>(), (unsigned *) acnt_.p, bs, kvs, dlo, slo);
     } else {
-    auto * katt = nsp > 1 ? attn_kernel<true>(kvq_, true) : attn_kernel<false>(kvq_, T == 1);
+    auto * katt = nsp > 1 ? attn_kernel<true>(kvq_, true, full_q8) : attn_kernel<false>(kvq_, T == 1);
     katt<<<dim3(H, T, nsp), 256, 0, st_>>>(q, kcache, vcache, HK, H / HK, pos0, vs.swa ? c.n_swa : 0, ring, vs.kv_rows,
                                         tbl_.as<float>(), ext, sink_.as<float>(), 1.0f / sqrtf((float) D), gate_.as<float>(), att_.as<float>(), dpos_,
                                         aq ? (Q8B *) q8_.p : nullptr, att_smin_, apart_.as<float>(), (unsigned *) acnt_.p, nullptr, 0, 0, 0);
