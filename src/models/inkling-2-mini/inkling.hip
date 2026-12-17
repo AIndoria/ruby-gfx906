@@ -116,8 +116,11 @@ __device__ __forceinline__ float conv1(const float * __restrict__ x, const float
 // (mw[z] * sc[ids[z]]) * dn[z][i]) by the same thread, then the conv reads it.
 struct ConvP { const float * x; const float * w; float * st; const float * res; float scale;
                const float * dn; const int * ids; const float * mw; const float * sc; int K; };
-__global__ void k_ares_dot(Ptrs st, const float * __restrict__ q, int nq, int n, float * __restrict__ part, ConvP cv) {
-    __shared__ float sh[5][4];
+template<int Q = 0>
+__global__ void k_ares_dot(Ptrs st, const float * __restrict__ q, int nquery, int n, float * __restrict__ part, ConvP cv) {
+    const int nq = Q ? Q : nquery;
+    constexpr int parts = Q ? Q + 1 : 5;
+    __shared__ float sh[parts][4];
     const int s = blockIdx.x, ch = blockIdx.y, CH = gridDim.y, t = blockIdx.z, i = ch * 256 + threadIdx.x;
     float a[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     if (i < n) {
@@ -140,7 +143,7 @@ __global__ void k_ares_dot(Ptrs st, const float * __restrict__ q, int nq, int n,
     }
     const int w = threadIdx.x >> 6, l = threadIdx.x & 63;
 #pragma unroll
-    for (int j = 0; j < 5; ++j) { a[j] = wave_sum(a[j]); if (l == 0) sh[j][w] = a[j]; }
+    for (int j = 0; j < parts; ++j) { a[j] = wave_sum(a[j]); if (l == 0) sh[j][w] = a[j]; }
     __syncthreads();
     if (threadIdx.x <= nq) {
         const int j = threadIdx.x;
@@ -152,14 +155,19 @@ __global__ void k_ares_dot(Ptrs st, const float * __restrict__ q, int nq, int n,
 // softmax over the states (S <= 16), then the weighted sums; out [nq][T][n]
 // (the chunk partials go through LDS, loaded by all threads at once, and each thread's state values are loaded before
 // the barrier; the same sums in the same order)
-__global__ void k_ares_out(Ptrs st, int S, int CH, const float * __restrict__ part, int nq, int n, float eps, float * __restrict__ out) {
-    __shared__ float wt[4][MAXS], lg[4][MAXS], scs[MAXS], pv[MAXS * 16 * 5];
+// A 2304-wide decode uses nine chunks. Specialize the small reductions
+// without changing the order of the softmax or weighted sum.
+template<int Fixed = 0>
+__global__ void k_ares_out(Ptrs st, int states, int chunks, const float * __restrict__ part, int nq, int n, float eps, float * __restrict__ out) {
+    const int S = Fixed ? Fixed : states, CH = Fixed ? 9 : chunks;
+    constexpr int limit = Fixed ? Fixed : MAXS;
+    __shared__ float wt[4][limit], lg[4][limit], scs[limit], pv[Fixed ? Fixed * 9 * 5 : MAXS * 16 * 5];
     const int t = threadIdx.x, tok = blockIdx.y, T = gridDim.y, i = blockIdx.x * 256 + t;
     part += (int64_t) tok * S * CH * 5;
     for (int k = t; k < S * CH * 5; k += 256) pv[k] = part[k];
-    float v[MAXS];
+    float v[limit];
 #pragma unroll
-    for (int s = 0; s < MAXS; ++s) v[s] = s < S && i < n ? st.p[s][(int64_t) tok * n + i] : 0.0f;
+    for (int s = 0; s < limit; ++s) v[s] = s < S && i < n ? st.p[s][(int64_t) tok * n + i] : 0.0f;
     __syncthreads();
     if (t < S) {
         float a[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -185,7 +193,7 @@ __global__ void k_ares_out(Ptrs st, int S, int CH, const float * __restrict__ pa
     for (int j = 0; j < nq; ++j) {
         float a = 0.0f;
 #pragma unroll
-        for (int s = 0; s < MAXS; ++s) if (s < S) a += wt[j][s] * v[s];
+        for (int s = 0; s < limit; ++s) if (s < S) a += wt[j][s] * v[s];
         out[(int64_t) j * T * n + o] = a;
     }
 }
@@ -1714,8 +1722,18 @@ void Inkling::attn_res(const std::vector<const float *> & states, const float * 
         }
         else flush();
     }
-    k_ares_dot<<<dim3(S, CH, nt_), 256, 0, st_>>>(ps, q, nq, n, ares_.as<float>(), cv);
-    k_ares_out<<<dim3(CH, nt_), 256, 0, st_>>>(ps, S, CH, ares_.as<float>(), nq, n, 1e-6f, out);
+    if ((nt_ == 1 || bat_) && nq == 1)
+        k_ares_dot<1><<<dim3(S, CH, nt_), 256, 0, st_>>>(ps, q, nq, n, ares_.as<float>(), cv);
+    else k_ares_dot<0><<<dim3(S, CH, nt_), 256, 0, st_>>>(ps, q, nq, n, ares_.as<float>(), cv);
+    if (n == 2304 && (nt_ == 1 || bat_)) {
+        switch (S) {
+            case 2: k_ares_out<2><<<dim3(CH, nt_), 256, 0, st_>>>(ps, S, CH, ares_.as<float>(), nq, n, 1e-6f, out); return;
+            case 3: k_ares_out<3><<<dim3(CH, nt_), 256, 0, st_>>>(ps, S, CH, ares_.as<float>(), nq, n, 1e-6f, out); return;
+            case 4: k_ares_out<4><<<dim3(CH, nt_), 256, 0, st_>>>(ps, S, CH, ares_.as<float>(), nq, n, 1e-6f, out); return;
+            case 5: k_ares_out<5><<<dim3(CH, nt_), 256, 0, st_>>>(ps, S, CH, ares_.as<float>(), nq, n, 1e-6f, out); return;
+        }
+    }
+    k_ares_out<0><<<dim3(CH, nt_), 256, 0, st_>>>(ps, S, CH, ares_.as<float>(), nq, n, 1e-6f, out);
 }
 
 void Inkling::mvd(const float * W, int K, int N, const float * x, float * out) {
