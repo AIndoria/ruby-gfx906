@@ -1471,7 +1471,10 @@ inline unsigned nb(int64_t n) { return (unsigned) ((n + 255) / 256); }
 // (ties: the lower id), the winner knocked out each round
 template <int P>
 __global__ void __launch_bounds__(1024) k_topk(const float * __restrict__ x, const int * __restrict__ xi, int n, int K,
-                                               float * __restrict__ ov, int * __restrict__ oi) {
+                                               float * __restrict__ ov, int * __restrict__ oi, int xs = 0, int os = 0) {
+    x += blockIdx.y * xs;
+    if (xi) xi += blockIdx.y * xs;
+    ov += blockIdx.y * os; oi += blockIdx.y * os;
     __shared__ float rv[16]; __shared__ int ri[16]; __shared__ int win;
     const int t = threadIdx.x, base = blockIdx.x * 1024 * P;
     float v[P]; int id[P];
@@ -1504,6 +1507,31 @@ __global__ void __launch_bounds__(1024) k_topk(const float * __restrict__ x, con
 #pragma unroll
         for (int p = 0; p < P; ++p) if (id[p] == win) v[p] = -INFINITY;
         __syncthreads();
+    }
+}
+
+// Merge up to 64 lists produced in pass one. Equal logits still use the smaller token id.
+__global__ void k_merge64(const float * __restrict__ cv, const int * __restrict__ ci, int nb, int K,
+                          float * __restrict__ fv, int * __restrict__ fi) {
+    __shared__ float vs[4096];
+    __shared__ int is[4096];
+    const int t = threadIdx.x, offset = blockIdx.x * nb * K;
+    for (int p = t; p < nb * K; p += 256) { vs[p] = cv[offset + p]; is[p] = ci[offset + p]; }
+    __syncthreads();
+    if (t >= 64) return;
+    int pos = t * K;
+    for (int k = 0; k < K; ++k) {
+        const int id = t < nb ? is[pos] : 0x7fffffff;
+        int bi = id;
+        float bv = t < nb ? vs[pos] : -INFINITY;
+#pragma unroll
+        for (int o = 32; o > 0; o >>= 1) {
+            const float a = __shfl_xor(bv, o, 64);
+            const int ai = __shfl_xor(bi, o, 64);
+            if (a > bv || (a == bv && ai < bi)) { bv = a; bi = ai; }
+        }
+        if (t == 0) { fv[blockIdx.x * K + k] = bv; fi[blockIdx.x * K + k] = bi; }
+        pos += id == bi;
     }
 }
 
@@ -2390,18 +2418,18 @@ void Inkling::topk_rows(int B, int K, int32_t * ids, float * vals) {
         tkv_.alloc((size_t) 8 * 2 * nb * 64 * 4 + 1024); tki_.alloc((size_t) 8 * 2 * nb * 64 * 4 + 1024);
         G9_CK(hipHostMalloc((void **) &tkh_, 8 * 128 * 4, hipHostMallocDefault));
     }
-    for (int b = 0; b < B; ++b) {
-        const float * src = logit_.as<float>() + (size_t) b * c_.n_vocab;
-        float * cv = tkv_.as<float>() + (size_t) b * 2 * nb * 64; int * ci = (int *) tki_.p + (size_t) b * 2 * nb * 64;
-        k_topk<4><<<nb, 1024, 0, st_>>>(src, nullptr, n, K, cv, ci);
-        float * fv = cv + m; int * fi = ci + m;
-        if (m <= 4096) k_topk<4><<<1, 1024, 0, st_>>>(cv, ci, m, K, fv, fi);
-        else k_topk<16><<<1, 1024, 0, st_>>>(cv, ci, m, K, fv, fi);
-        G9_CK(hipMemcpyAsync(tkh_ + b * 128, fv, K * 4, hipMemcpyDeviceToHost, st_));
-        G9_CK(hipMemcpyAsync(tkh_ + b * 128 + 64, fi, K * 4, hipMemcpyDeviceToHost, st_));
-    }
+    // Keep the B candidate rows contiguous. The final B x K winners
+    // fit in each half of the existing 8 x 128 host buffer.
+    float * cv = tkv_.as<float>(), * fv = cv + B * m;
+    int * ci = tki_.as<int>(), * fi = ci + B * m;
+    k_topk<4><<<dim3(nb, B), 1024, 0, st_>>>(logit_.as<float>(), nullptr, n, K, cv, ci, c_.n_vocab, m);
+    if (nb <= 64 && K >= 16) k_merge64<<<B, 256, 0, st_>>>(cv, ci, nb, K, fv, fi);
+    else if (m <= 4096) k_topk<4><<<dim3(1, B), 1024, 0, st_>>>(cv, ci, m, K, fv, fi, m, K);
+    else k_topk<16><<<dim3(1, B), 1024, 0, st_>>>(cv, ci, m, K, fv, fi, m, K);
+    G9_CK(hipMemcpyAsync(tkh_, fv, B * K * 4, hipMemcpyDeviceToHost, st_));
+    G9_CK(hipMemcpyAsync(tkh_ + 512, fi, B * K * 4, hipMemcpyDeviceToHost, st_));
     G9_CK(hipStreamSynchronize(st_));
-    for (int b = 0; b < B; ++b) { memcpy(vals + b * K, tkh_ + b * 128, (size_t) K * 4); memcpy(ids + b * K, tkh_ + b * 128 + 64, (size_t) K * 4); }
+    memcpy(vals, tkh_, B * K * 4); memcpy(ids, tkh_ + 512, B * K * 4);
 }
 
 void Inkling::decode_next() {
