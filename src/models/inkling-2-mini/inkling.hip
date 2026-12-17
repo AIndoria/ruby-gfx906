@@ -788,7 +788,7 @@ __global__ void __launch_bounds__(256) k_rtbl(const float * __restrict__ rv, con
 }
 
 // decode: k_kv (blocks < 2 HK) and k_qr (the 2 H blocks after them) in one launch; the bodies are theirs (bit-identical)
-template <bool Q8>
+template <bool Q8, int Groups = 1>
 __global__ void __launch_bounds__(128) k_kvqr(const float * __restrict__ kp, const float * __restrict__ vp, const float * __restrict__ wk,
         const float * __restrict__ wv, float * __restrict__ sk, float * __restrict__ sv, int HK, const float * __restrict__ dk,
         const float * __restrict__ dv, float scale, float thr, float eps, __half * __restrict__ kc, __half * __restrict__ vc, int pos0, int ring, int R, int T,
@@ -831,14 +831,29 @@ __global__ void __launch_bounds__(128) k_kvqr(const float * __restrict__ kp, con
             q[i] = v * (thr / fmaxf(sqrtf(ss), thr) * tau);
             return;
         }
-        const int h = bx - H;
+        // For a 1024-distance table, eight independent blocks work on the
+        // same head. Each clips the small relative query in sum128 order.
+        const int h = (bx - H) / Groups, first = ((bx - H) % Groups) * 128;
+        if (first > pos) return;
         const float v = t < nr ? rr[(int64_t) tok * H * nr + h * nr + t] * rs[h * nr + t] : 0.0f;
         const float ss = sum128(v * v, sh);
         if (t < nr) rv[t] = v * (rthr / fmaxf(sqrtf(ss), rthr) * tau);
         __syncthreads();
         const int nd = min(ext, pos + 1);
         float * tb = tbl + ((int64_t) tok * H + h) * ext;
-        for (int d = t; d < nd; d += 128) {
+        if constexpr (Groups == 8) {
+            const int d = first + t;
+            if (d < nd) {
+                const float4 * b = (const float4 *) (bias + d * 16);
+                float a = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float4 v = b[i];
+                    a += v.x * rv[4 * i]; a += v.y * rv[4 * i + 1]; a += v.z * rv[4 * i + 2]; a += v.w * rv[4 * i + 3];
+                }
+                tb[d] = a;
+            }
+        } else for (int d = t; d < nd; d += 128) {
             float a = 0.0f;
             for (int r = 0; r < nr; ++r) a += bias[(int64_t) d * nr + r] * rv[r];
             tb[d] = a;
@@ -2270,9 +2285,11 @@ void Inkling::layer(int vi, const float * const * msgs) {
     // K / V: conv (+ dynamic taps), K clip / V rms norm, into the f16 (or q8_0) cache; q clip (x tau); r clip (x tau) + the table
     const float cscale = 1.0f / sqrtf((dk ? 2.0f : 1.0f) * c.l_cache + 1.0f);
     const int ring = vs.swa ? vs.kv_rows : 0;
+    const bool stripes = kvq_ && ext == 1024 && c.rel_length == 16;
+    const int qr_blocks = 2 * HK + (stripes ? 9 : 2) * H;
     if (bat_ && bquad) {   // decode_batch: k_kvqr over the columns (k_kv's and k_qr's bodies, a column each)
-        auto * kkv = kvq_ ? k_kvqr<true> : k_kvqr<false>;
-        kkv<<<dim3(2 * HK + 2 * H, T), 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
+        auto * kkv = stripes ? k_kvqr<true, 8> : kvq_ ? k_kvqr<true> : k_kvqr<false>;
+        kkv<<<dim3(qr_blocks, T), 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
             dk, dv, cscale, c.qk_clip, c.eps, kcache, vcache, pos0, ring, vs.kv_rows, T, nullptr, q, V(p + "attn_q_clip.weight"), rr,
             V(p + "attn_rel_clip.weight"), c.rel_length, c.rel_clip, vs.swa ? nullptr : taus_.as<float>(), V(p + "attn_rel_bias.weight"), ext,
             tbl_.as<float>(), H, bs, (int64_t) convn_, kvs);
@@ -2288,8 +2305,8 @@ void Inkling::layer(int vi, const float * const * msgs) {
         k_conv_shift<<<nb(CK), 256, 0, st_>>>(kc_.as<float>(), T, sk, CK);
         k_conv_shift<<<nb(CK), 256, 0, st_>>>(vc_.as<float>(), T, sv, CK);
     } else if (fz) {
-        auto * kkv = kvq_ ? k_kvqr<true> : k_kvqr<false>;
-        kkv<<<2 * HK + 2 * H, 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
+        auto * kkv = stripes ? k_kvqr<true, 8> : kvq_ ? k_kvqr<true> : k_kvqr<false>;
+        kkv<<<qr_blocks, 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
             dk, dv, cscale, c.qk_clip, c.eps, kcache, vcache, pos0, ring, vs.kv_rows, T, dpos_, q, V(p + "attn_q_clip.weight"), rr,
             V(p + "attn_rel_clip.weight"), c.rel_length, c.rel_clip, vs.swa ? nullptr : taus_.as<float>(), V(p + "attn_rel_bias.weight"), ext,
             tbl_.as<float>(), H, nullptr, 0, 0);
