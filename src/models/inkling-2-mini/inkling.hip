@@ -319,6 +319,53 @@ __global__ void k_ctl_down(Ctl t, int width, int R, float eps, float * __restric
     }
 }
 
+// For the 2304 x 64 loop controller, split a 16-token block across sixteen
+// waves. A wave loads four tokens and sixteen rank rows, retaining the
+// original lane order for the two RMS sums and the two dot products.
+__global__ void __launch_bounds__(64) k_ctl_short(Ctl t, int n, float eps, float * cg, int T) {
+    constexpr int E = 2304;
+    __shared__ float xs[4][33], ms[4][33], wx[16][33], wm[16][33];
+    const int c = blockIdx.x, t0 = blockIdx.y * 4, r0 = blockIdx.z * 16;
+    const int tid = threadIdx.x, tok = tid >> 4, r = tid & 15;
+    const float * w = t.down[c] + r0 * 2 * E;
+    float nx = 0.0f, nm = 0.0f, sx = 0.0f, sm = 0.0f;
+    for (int i = 0; i < E; i += 32) {
+        const int k = tid % 32;
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int v = tid / 32 + u * 2, off = (t0 + v) * E + i + k;
+            xs[v][k] = t0 + v < T ? t.x[c][off] : 0.0f;
+            ms[v][k] = t0 + v < T ? t.m[c][off] : 0.0f;
+        }
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const int row = tid / 32 + u * 2, off = row * 2 * E + i + k;
+            wx[row][k] = w[off];
+            wm[row][k] = w[off + E];
+        }
+        __syncthreads();
+        nx += xs[tok][r] * xs[tok][r] + xs[tok][r + 16] * xs[tok][r + 16];
+        nm += ms[tok][r] * ms[tok][r] + ms[tok][r + 16] * ms[tok][r + 16];
+#pragma unroll 8
+        for (int j = 0; j < 32; ++j) {
+            sx = fmaf(wx[r][j], xs[tok][j], sx);
+            sm = fmaf(wm[r][j], ms[tok][j], sm);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int o = 1; o < 16; o <<= 1) {
+        nx += __shfl_xor(nx, o, 64);
+        nm += __shfl_xor(nm, o, 64);
+    }
+    if (t0 + tok >= T) return;
+    // The existing gfx906 kernel rounds the message product before the
+    // hidden-state FMA. Contracting the other pair changes logits.
+    float message = sm * rsqrtf(nm / n + eps);
+    asm("" : "+v"(message));
+    cg[((t0 + tok) * 4 + c) * 64 + r0 + r] = __fmaf_rn(sx, rsqrtf(nx / n + eps), message);
+}
+
 // prefill k_ctl_down for R == 64, a block a (control blockIdx.x, 16 tokens from blockIdx.y 16): the 16 tokens' x / m and
 // the 64 rank rows' down weights (both halves) through LDS 32 columns at a time; a thread a token and 4 rank rows (j, j +
 // 16, ..), its token's norms summed by the 16 lanes of the token (column j, j + 16 of each step) and combined by shuffles.
@@ -2075,7 +2122,9 @@ void Inkling::control(int nc, const float * const * x, const float * const * msg
     if (nt_ > 1 && v4 && !bat_) {   // (decode_batch: the decode kernels below, a column each)
         // G9_INK_CTLG (default 1): R == 64 through k_ctl_down_g (changes the sums: KLD-gated); 0: k_ctl_down4
         static const bool cgm = !getenv("G9_INK_CTLG") || atoi(getenv("G9_INK_CTLG")) != 0;
-        if (cgm && R == 64) k_ctl_down_g<<<dim3(nc, (nt_ + 15) / 16), 256, 0, st_>>>(t, E, 1e-6f, cg_.as<float>(), nt_);
+        if (cgm && R == 64 && E == 2304 && nt_ <= 256)
+            k_ctl_short<<<dim3(nc, (nt_ + 3) / 4, 4), 64, 0, st_>>>(t, E, 1e-6f, cg_.as<float>(), nt_);
+        else if (cgm && R == 64) k_ctl_down_g<<<dim3(nc, (nt_ + 15) / 16), 256, 0, st_>>>(t, E, 1e-6f, cg_.as<float>(), nt_);
         else k_ctl_down4<<<dim3(R, nc, (nt_ + 3) / 4), 256, 0, st_>>>(t, E, R, 1e-6f, cg_.as<float>(), nt_);
         k_ctl_out8<<<dim3(nb(E), nc, (nt_ + 7) / 8), 256, 0, st_>>>(t, E, R, cg_.as<float>(), nt_);
         return;
