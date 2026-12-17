@@ -9,7 +9,6 @@
 static const char * q4_lm(const GGUFFile & f) { return f.find("output.weight") ? "output.weight" : "token_embd.weight"; }
 
 #include "rs_hc.inc"   // G9_RS_HC: k_rshc_f in place of k_q4_hcf<3>
-#include "d1_hc.inc"   // G9_D1_HC: k_d1hc_fn, the MTP mixer with its up half in blocks of its own
 
 // hinj_ holds two halves (the fused mixer reads the previous inject from one and writes the new one to the other); the
 // half with the latest inject
@@ -53,9 +52,7 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
         static const bool hf = !getenv("G9_HC_F") || atoi(getenv("G9_HC_F")) != 0;   // one column: k_q4_hcf (one launch); G9_HC_F=0 off
         // one card only (layer split and tensor split keep the two launches: not tested with k_q4_hcf)
         if (hf && !card_shared && nt == 1 && m == 3 && split_ == 0 && (!comm_ || rs_) && Wd.L.n_rg * 12 >= Q4_E / 64 && Wd.L.n_rg * 12 <= 60) {
-            if (!rs_hc_f(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, (int) Wd.L.n_rg, R, bo, io, inn, nw, hl, ps, NL, sc, c.eps, xo, qo, st_) &&
-                !(inject && Wd.L.n_rg == 5 && d1_hc_fn(1, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw,
-                                                       (block_q8_1 *) hgate_.p, hl, ps, NL, sc, c.eps, (block_q8_1 *) q8b_.p, xo, qo, st_)))
+            if (!rs_hc_f(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, (int) Wd.L.n_rg, R, bo, io, inn, nw, hl, ps, NL, sc, c.eps, xo, qo, st_))
             k_q4_hcf<3><<<dim3((unsigned) Wd.L.n_rg * 12), 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, (int) Wd.L.n_rg,
                 R, bo, io, inn, nw, hl, ps, NL, sc, c.eps, xo, qo);
         } else if (q4_cols() && nt > 1 && nt <= 8 && m == 3 && q4_hc_b()) {
@@ -66,8 +63,6 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
 #define Q4_FN(N_) case N_: k_hcfn<N_><<<60, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, yqd, hl, ps, NL, sc, \
                     c.eps, (block_q8_1 *) q8b_.p, xo, qo); break;
                 if (!rs_hc_fn(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, yqd, hl, ps, NL, sc, c.eps,
-                              (block_q8_1 *) q8b_.p, xo, qo, st_) &&
-                    !d1_hc_fn(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, yqd, hl, ps, NL, sc, c.eps,
                               (block_q8_1 *) q8b_.p, xo, qo, st_))
                 switch (nt) { Q4_FN(2) Q4_FN(3) Q4_FN(4) Q4_FN(5) Q4_FN(6) Q4_FN(7) default: Q4_FN(8) }
 #undef Q4_FN
@@ -603,18 +598,10 @@ bool Qwen35::q4_moe(int il, int nt) {
         const float * ws = Vv(L(il, "ffn_gate_inp_shexp.weight"));
         // decode_batch B > 1: k_q4_router_b reads the router weights once for all columns (G9_ROUTER_B=0: k_q4_router)
         static const bool rb = !getenv("G9_ROUTER_B") || atoi(getenv("G9_ROUTER_B")) != 0;
-        static const bool d3rt = !getenv("G9_D3_RT") || atoi(getenv("G9_D3_RT")) != 0;
-        static const bool d3rtb = getenv("G9_D3_RTB") && atoi(getenv("G9_D3_RTB")) != 0;   // off: 17.1 -> 19.7 us a launch (micro 1216-113527)
         const int nrb = (NE + (ws ? 1 : 0) + 3) / 4;
-        if (rb && !o_.reader && q4_cols() && nt > 1 && nt <= 8 && d3rtb)   // G9_D3_RTB: k_q4_router_b's numbers, less waiting
-            k_q4_router_b_d3<<<nrb + nt, 256, 0, st_>>>(Vv(L(il, "ffn_gate_inp.weight")), x, NE, mlog_.as<float>(), K, c.expert_weights_scale, ws,
-                                                        ids, wts, sg, nrb, nt);
-        else if (rb && !o_.reader && q4_cols() && nt > 1 && nt <= 8)
+        if (rb && !o_.reader && q4_cols() && nt > 1 && nt <= 8)
             k_q4_router_b<<<nrb + nt, 256, 0, st_>>>(Vv(L(il, "ffn_gate_inp.weight")), x, NE, mlog_.as<float>(), K, c.expert_weights_scale, ws,
                                                      ids, wts, sg, nrb, nt);
-        else if (d3rt)   // G9_D3_RT: k_q4_router's numbers, all loads in flight, one barrier, the route in one wave
-            k_q4_router_d3<<<dim3(nrb, nt), 256, 0, st_>>>(Vv(L(il, "ffn_gate_inp.weight")), x, NE, mlog_.as<float>(), K,
-                                                           c.expert_weights_scale, ws, ids, wts, sg, o_.reader ? 64 : 0);
         else
         k_q4_router<<<dim3(nrb, nt), 256, 0, st_>>>(Vv(L(il, "ffn_gate_inp.weight")), x, NE, mlog_.as<float>(), K,
                                                                            c.expert_weights_scale, ws, ids, wts, sg, o_.reader ? 64 : 0);
