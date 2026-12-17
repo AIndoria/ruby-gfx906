@@ -481,7 +481,7 @@ __global__ void __launch_bounds__(512) k_rsg_ver(int nt, const float * __restric
 // not applicable, nothing run (scan_c, post and out_gdn follow). G9_RS_GDN=1 and G9_RS_GDN_V (default 1) turn it on.
 bool Qwen35::rs_gdn_ver(int il, int nt, const float * qs, const float * ks, const float * vs, const float * gs, const float * zp, int64_t zst) {
     static const bool von = !getenv("G9_RS_GDN_V") || atoi(getenv("G9_RS_GDN_V")) != 0;
-    if (!rs_gdn_on() || !von || split_) return false;
+    if (!rs_gdn_on() || !von || split_ || !rs_) return false;   // row split only: on one card forward_n must match decode() (gate 1217-040401 check-n)
     const QwenConfig & c = c_;
     const int H = c.ssm_v_heads, Hk = c.ssm_k_heads, SV = c.ssm_state;
     constexpr int NTM = 8;
@@ -763,7 +763,7 @@ __global__ void __launch_bounds__(512) k_rsg_ver2(int nt, const block_q8_1 * __r
 bool Qwen35::rs_gdn_ver2(int il, int nt, const float * qkvs, int64_t qst, float * ks, float * vs, float * gs, const float * zp, int64_t zst) {
     static const bool von = !getenv("G9_RS_GDN_V") || atoi(getenv("G9_RS_GDN_V")) != 0;
     static const bool pon = !getenv("G9_RS_GDN_PRE") || atoi(getenv("G9_RS_GDN_PRE")) != 0;
-    if (!rs_gdn_on() || !von || !pon || split_) return false;
+    if (!rs_gdn_on() || !von || !pon || split_ || !rs_) return false;   // row split only (as rs_gdn_ver)
     const QwenConfig & c = c_;
     const int E = c.n_embd, H = c.ssm_v_heads, Hk = c.ssm_k_heads, SV = c.ssm_state;
     constexpr int NTM = 8;
