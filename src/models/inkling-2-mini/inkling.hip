@@ -163,7 +163,7 @@ __global__ void k_ares_dot(Ptrs st, const float * __restrict__ q, int nquery, in
 // One wave writes 64 columns of a single-query decode. All S x 9 chunk pairs fit
 // in one wave. Lanes 0..S-1 reduce their state's chunks in the reference order,
 // then broadcast the normalized weights to the lanes holding the state values.
-template<int S>
+template<int S, bool many = false>
 __global__ void k_mix_wave(Ptrs st, const float * __restrict__ part, float * __restrict__ out) {
     static_assert(S * 9 <= 64, "one lane per chunk");
     const int t = blockIdx.y, l = threadIdx.x, i = t * 2304 + blockIdx.x * 64 + l;
@@ -171,7 +171,7 @@ __global__ void k_mix_wave(Ptrs st, const float * __restrict__ part, float * __r
 #pragma unroll
     for (int j = 0; j < S; ++j) state[j] = st.p[j][i];
     const int a = (t * S * 9 + (l < S * 9 ? l : 0)) * 5;
-    const float v = part[a], d = part[a + 1];
+    const float v = part[a], d = part[a + 1 + (many ? blockIdx.z : 0)];
     const int first = (l < S ? l : 0) * 9;
     float ss = 0.0f, dot = 0.0f;
 #pragma unroll
@@ -195,7 +195,7 @@ __global__ void k_mix_wave(Ptrs st, const float * __restrict__ part, float * __r
     float r = 0.0f;
 #pragma unroll
     for (int j = 0; j < S; ++j) r += __shfl(wt, j, 64) * state[j];
-    out[i] = r;
+    out[i + (many ? blockIdx.z * gridDim.y * 2304 : 0)] = r;
 }
 
 // pass 2, blocks over (n, token): each block sums the chunks (rms scale, logits q_j . norm(s) / sqrt(n)), redoes the
@@ -1937,6 +1937,15 @@ void Inkling::attn_res(const std::vector<const float *> & states, const float * 
         k_ares_dot<1><<<dim3(S, CH, nt_), 256, 0, st_>>>(ps, q, nq, n, ares_.as<float>(), cv);
     else k_ares_dot<0><<<dim3(S, CH, nt_), 256, 0, st_>>>(ps, q, nq, n, ares_.as<float>(), cv);
     if (n == 2304 && (nt_ == 1 || bat_)) {
+        // Each depth query can use a separate wave over the same state rows.
+        if (nq > 1) {
+            switch (S) {
+                case 2: k_mix_wave<2, true><<<dim3(36, nt_, nq), 64, 0, st_>>>(ps, ares_.as<float>(), out); return;
+                case 3: k_mix_wave<3, true><<<dim3(36, nt_, nq), 64, 0, st_>>>(ps, ares_.as<float>(), out); return;
+                case 4: k_mix_wave<4, true><<<dim3(36, nt_, nq), 64, 0, st_>>>(ps, ares_.as<float>(), out); return;
+                case 5: k_mix_wave<5, true><<<dim3(36, nt_, nq), 64, 0, st_>>>(ps, ares_.as<float>(), out); return;
+            }
+        }
         if (nq == 1) {
             switch (S) {
                 case 2: k_mix_wave<2><<<dim3(36, nt_), 64, 0, st_>>>(ps, ares_.as<float>(), out); return;
