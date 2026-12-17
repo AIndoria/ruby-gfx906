@@ -87,11 +87,20 @@ __device__ __forceinline__ void q8_store(float xi, Q8B * __restrict__ row, int k
 // squares (k_rms's order, so the same scale), then writes its slice of y and of y's q8_1 (n % 32 == 0). x and y must
 // not overlap.
 struct RmsRows { const float * x[3]; const float * w[3]; float * y[3]; Q8B * q[3]; };
+template <bool Nine>
 __global__ void k_rms_q8(RmsRows r, int n, float eps) {
     __shared__ float sh[4];
     const int j = blockIdx.y, t = blockIdx.z;
     const float * x = r.x[j] + (int64_t) t * n;
-    float s = strided_dot(n, x, x);
+    float s = 0.0f;
+    if constexpr (Nine) {
+        // Keep the first square rounded before the second FMA, as in the variable-length loop.
+#pragma unroll
+        for (int k = 0; k < 9; ++k) {
+            const float a = x[k * 256 + threadIdx.x];
+            s = __fmaf_rn(a, a, s);
+        }
+    } else s = strided_dot(n, x, x);
     s = block_sum<256>(s, sh);
     const float sc = rsqrtf(s / n + eps);
     const int i = blockIdx.x * 256 + threadIdx.x;
@@ -241,12 +250,23 @@ __global__ void k_ares_out(Ptrs st, int states, int chunks, const float * __rest
 struct Ctl { const float * x[4]; const float * m[4]; const float * down[4]; const float * gain[4]; const float * fgt[4]; float * out[4]; };
 
 // pass 1, a block a (rank row, control, token): each block redoes the two norms (n floats each, from cache)
-__global__ void k_ctl_down(Ctl t, int n, int R, float eps, float * __restrict__ cg) {
+template <bool Nine>
+__global__ void k_ctl_down(Ctl t, int width, int R, float eps, float * __restrict__ cg) {
+    const int n = Nine ? 2304 : width;
     __shared__ float sh[4][4];
     const int r = blockIdx.x, c = blockIdx.y, tok = blockIdx.z;
     const float * x = t.x[c] + (int64_t) tok * n, * m = t.m[c] + (int64_t) tok * n, * w = t.down[c] + (int64_t) r * 2 * n;
     float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (int i0 = threadIdx.x; i0 < n; i0 += 9 * 256) {   // the loads of 9 strides first, the adds in order
+    if constexpr (Nine) {
+#pragma unroll
+        for (int k = 0; k < 9; ++k) {
+            const int i = k * 256 + threadIdx.x;
+            a[0] = __fmaf_rn(x[i], x[i], a[0]);
+            a[1] = __fmaf_rn(m[i], m[i], a[1]);
+            a[2] = __fmaf_rn(w[i], x[i], a[2]);
+            a[3] = __fmaf_rn(w[i + n], m[i], a[3]);
+        }
+    } else for (int i0 = threadIdx.x; i0 < n; i0 += 9 * 256) {   // the loads of 9 strides first, the adds in order
         float xv[9], mv[9], w0[9], w1[9];
 #pragma unroll
         for (int u = 0; u < 9; ++u) {
@@ -264,7 +284,7 @@ __global__ void k_ctl_down(Ctl t, int n, int R, float eps, float * __restrict__ 
     if (threadIdx.x == 0) {
         float s[4];
         for (int j = 0; j < 4; ++j) s[j] = sh[j][0] + sh[j][1] + sh[j][2] + sh[j][3];
-        cg[((int64_t) tok * 4 + c) * R + r] = s[2] * rsqrtf(s[0] / n + eps) + s[3] * rsqrtf(s[1] / n + eps);
+        cg[((int64_t) tok * 4 + c) * R + r] = s[2] * rsqrtf(s[0] / width + eps) + s[3] * rsqrtf(s[1] / width + eps);
     }
 }
 
@@ -1873,7 +1893,8 @@ void Inkling::control(int nc, const float * const * x, const float * const * msg
         k_ctl_out8<<<dim3(nb(E), nc, (nt_ + 7) / 8), 256, 0, st_>>>(t, E, R, cg_.as<float>(), nt_);
         return;
     }
-    k_ctl_down<<<dim3(R, nc, nt_), 256, 0, st_>>>(t, E, R, 1e-6f, cg_.as<float>());
+    auto * down = E == 2304 && (nt_ == 1 || bat_) ? k_ctl_down<true> : k_ctl_down<false>;
+    down<<<dim3(R, nc, nt_), 256, 0, st_>>>(t, E, R, 1e-6f, cg_.as<float>());
     if (small_ && R == 64 && v4 && E % 16 == 0) k_ctl_out16<<<dim3(E / 16, nc, nt_), 64, 0, st_>>>(t, E, cg_.as<float>());
     else if (v4) k_ctl_out<true><<<dim3(nb(E), nc, nt_), 256, 0, st_>>>(t, E, R, cg_.as<float>());
     else k_ctl_out<false><<<dim3(nb(E), nc, nt_), 256, 0, st_>>>(t, E, R, cg_.as<float>());
@@ -1912,7 +1933,8 @@ void Inkling::rms_q8(int nr, const float * const * x, const float * const * w, f
     for (int j = 0; j < nr; ++j) {
         r.x[j] = x[j]; r.w[j] = w[j]; r.y[j] = y + (size_t) j * nt_ * E; r.q[j] = (Q8B *) yq + (size_t) j * nt_ * (E / QK8);
     }
-    k_rms_q8<<<dim3(nb(E), nr, nt_), 256, 0, st_>>>(r, E, c_.eps);
+    auto * norm = E == 2304 && (nt_ == 1 || bat_) ? k_rms_q8<true> : k_rms_q8<false>;
+    norm<<<dim3(nb(E), nr, nt_), 256, 0, st_>>>(r, E, c_.eps);
 }
 
 void Inkling::mvx(const DevMat & W, const float * x, float * out) {
