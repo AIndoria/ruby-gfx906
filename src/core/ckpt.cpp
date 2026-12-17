@@ -312,15 +312,18 @@ bool ConvArchive::put(const std::vector<int32_t> & tokens, const std::vector<Sta
     for (auto & r : rows) { e.row_off.push_back(rb); rb += r.bytes; }
     auto fail = [&] { give(e.rows); for (auto & p : e.pts) give(p.second); return false; };
     if (!take(rb, e.rows)) return fail();
-    for (size_t i = 0; i < rows.size(); ++i) copy(e.rows, e.row_off[i], rows[i].dev, rows[i].bytes, hipMemcpyDeviceToHost, s);
+    // a region with its own stream (a layer split's far card) is copied on that stream
+    auto sync_all = [&] { G9_CK(hipStreamSynchronize(s)); for (auto & r : rows) if (r.s) G9_CK(hipStreamSynchronize(r.s));
+                          for (auto & r : live) if (r.s) G9_CK(hipStreamSynchronize(r.s)); };
+    for (size_t i = 0; i < rows.size(); ++i) copy(e.rows, e.row_off[i], rows[i].dev, rows[i].bytes, hipMemcpyDeviceToHost, rows[i].s ? rows[i].s : s);
     for (auto & p : pts) {
         e.pts.emplace_back(p.n, Chunks{});
-        if (!take(per_, e.pts.back().second)) { G9_CK(hipStreamSynchronize(s)); return fail(); }
+        if (!take(per_, e.pts.back().second)) { sync_all(); return fail(); }
         if (p.src) { copy(e.pts.back().second, 0, p.src, per_, p.host ? hipMemcpyHostToHost : hipMemcpyDeviceToHost, s); continue; }
         size_t off = 0;
-        for (auto & r : live) { copy(e.pts.back().second, off, r.dev, r.bytes, hipMemcpyDeviceToHost, s); off += r.bytes; }
+        for (auto & r : live) { copy(e.pts.back().second, off, r.dev, r.bytes, hipMemcpyDeviceToHost, r.s ? r.s : s); off += r.bytes; }
     }
-    G9_CK(hipStreamSynchronize(s));
+    sync_all();
     items_.push_front(std::move(e));
     return true;
 }
@@ -348,12 +351,14 @@ void ConvArchive::load(const Ref & ref, const std::vector<StateRegion> & rows, c
     for (size_t i = 0; i < rows.size(); ++i) {
         const size_t room = (i + 1 < rows.size() ? it->row_off[i + 1] : it->rows.bytes) - it->row_off[i];
         if (rows[i].bytes > room) throw std::runtime_error("chat resume: rows past the kept ones");
-        copy_back(it->rows, it->row_off[i], rows[i].dev, rows[i].bytes, s);
+        copy_back(it->rows, it->row_off[i], rows[i].dev, rows[i].bytes, rows[i].s ? rows[i].s : s);
     }
     size_t off = 0;
-    for (auto & r : state) { copy_back(it->pts[ref.point].second, off, r.dev, r.bytes, s); off += r.bytes; }
+    for (auto & r : state) { copy_back(it->pts[ref.point].second, off, r.dev, r.bytes, r.s ? r.s : s); off += r.bytes; }
     if (off != per_) throw std::runtime_error("chat resume: state size");
     G9_CK(hipStreamSynchronize(s));
+    for (auto & r : rows) if (r.s) G9_CK(hipStreamSynchronize(r.s));
+    for (auto & r : state) if (r.s) G9_CK(hipStreamSynchronize(r.s));
     items_.splice(items_.begin(), items_, it);
 }
 

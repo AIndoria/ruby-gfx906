@@ -3489,14 +3489,19 @@ void Qwen35::layer_gdn_pf(int il, int nt) {
 // output not yet added (t_) and, qwen4, the latest inject half, the PLE conv input (ple_commit reads it after the chunk)
 // and the n-gram window still to be gathered; every other scratch buffer is written before it is read in each layer. The
 // live buffers are exchanged for small ones (rows of a decode step), so nothing is copied.
-void Qwen35::pf_yield(bool in_chunk) {
+// Layer split (at_hop, hop_yield): only at the hand-off, on the home card, once the hop is queued. Both cards then hold
+// queued work (the far one this chunk's first layers, the home one the last chunk's last layers), so the caller's sync
+// drains them together; between chunks only the home card would be busy. The PLE conv input stays on its own card (it is
+// not one of the swapped buffers), and so does its stand-in.
+void Qwen35::pf_yield(bool in_chunk, bool at_hop) {
     if (!yield_fn || ts_ || comm_) return;
     if (!in_chunk) { yield_fn(false); return; }
-    if (split_ || img_pos_ || !yield_want || !yield_want()) return;
+    if (split_ && (!at_hop || !hop_yield || far_ || dfl_)) return;
+    if (img_pos_ || !yield_want || !yield_want()) return;
     const size_t R = std::max<int>(NMAX, BMAX), E = c_.n_embd, HW = h_width();
     DevBuf * live[5] = {&t_, c_.qwen4 ? &hres_ : &xres_[0], c_.qwen4 ? &hinj_ : &xres_[1], c_.qwen4 && pn_.n ? &pn_ : nullptr, dfl_ ? &dtap_ : nullptr};
     const size_t need[5] = {R * E * 4, R * HW * 4, c_.qwen4 ? 2 * R * c_.hc * 4 : R * E * 4, R * HW * 4, dfl_ ? R * DFlash2::TW * 4 : 0};
-    for (int i = 0; i < 5; ++i) if (live[i] && !yb_[i].n) yb_[i].alloc(need[i]);
+    for (int i = 0; i < 5; ++i) if (live[i] && !yb_[i].n) { DevScope ds(split_ && i == 3 ? owner(c_.ple_layer) : -1); yb_[i].alloc(need[i]); }
     std::vector<int64_t> ple = ple_all_;
     struct Aside {
         Qwen35 & m; DevBuf ** live; std::vector<int64_t> & ple;
@@ -3506,6 +3511,7 @@ void Qwen35::pf_yield(bool in_chunk) {
         ~Aside() { swap(); m.cur_ = cur; m.hinj_p_ = inj; m.ple_n_ = pn; m.ple_B_ = pb; m.pla_need_ = pw; m.ple_all_ = ple; m.q8_src_ = nullptr; }
     } aside(*this, live, ple);
     yield_fn(true);
+    if (split_ && far_) swap_side();   // the set-aside rows go back on the home card
 }
 
 const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float * all_logits) {
@@ -3837,16 +3843,18 @@ std::vector<StateRegion> Qwen35::state_regions() {
     return r;
 }
 
+// layer split: each layer's rows on its own card, copied on that card's stream (as state_regions)
 std::vector<StateRegion> Qwen35::seq_regions(int n) {
     std::vector<StateRegion> r;
-    if (kvh_ || split_ || ts_ || q4_pool_pos_.p || n < 0 || n > o_.n_ctx) return r;
+    if (kvh_ || ts_ || q4_pool_pos_.p || n < 0 || n > o_.n_ctx) return r;
+    auto sv = [&](size_t il) -> hipStream_t { return split_ && (int) il < split_ ? far_st() : nullptr; };
     const size_t kb = (size_t) n * c_.n_head_kv * kv_rb_;
     for (size_t il = 0; il < kv_k_.size(); ++il)
-        if (kv_k_[il].p) { r.push_back({kv_k_[il].p, kb}); r.push_back({kv_v_[il].p, kb}); }
+        if (kv_k_[il].p) { r.push_back({kv_k_[il].p, kb, sv(il)}); r.push_back({kv_v_[il].p, kb, sv(il)}); }
     if (idx_on_) {
         const size_t DI = c_.idx_dim, P = c_.idx_pool;
-        for (size_t il = 0; il < ik_.size(); ++il) if (ik_[il].p) r.push_back({ik_[il].p, (size_t) n * DI * 2});
-        for (size_t il = 0; il < ip_.size(); ++il) if (ip_[il].p) r.push_back({ip_[il].p, (size_t) n / P * DI * 2});
+        for (size_t il = 0; il < ik_.size(); ++il) if (ik_[il].p) r.push_back({ik_[il].p, (size_t) n * DI * 2, sv(il)});
+        for (size_t il = 0; il < ip_.size(); ++il) if (ip_[il].p) r.push_back({ip_[il].p, (size_t) n / P * DI * 2, sv(il)});
     }
     return r;
 }

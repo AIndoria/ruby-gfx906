@@ -148,7 +148,8 @@ public:
     // prefill's chunks (its arithmetic) stay as they are. yield_fn(false): before a chunk (not the first); any call is
     // allowed, another slot's prefill too. yield_fn(true): between two layers of a chunk, only when yield_want() is true
     // (one card, no image rows): decode / decode_batch / forward_n + commit / mtp of at most NMAX pairs on other slots,
-    // no prefill. It must leave this prefill's slot current. Not called with a tensor split.
+    // no prefill. It must leave this prefill's slot current. Not called with a tensor split. On a layer split with
+    // hop_yield set, yield_fn(true) comes once a chunk instead: at the cards' hand-off, on the home card, after the hop.
     std::function<void(bool)> yield_fn;
     std::function<bool()> yield_want;
     std::function<void()> chunk_done;      // prefill(): after each chunk, n_past() moved on
@@ -162,6 +163,7 @@ public:
     void take_back(int s, Qwen35 & r);
     size_t reader_bytes() const { return scratch_b_ + ((size_t) 128 << 20); }   // what a reader allocates (measured, Qwen4 after full chunks: 1.25 GB, scratch_b_ 1.1 to 1.2)
     void set_cus(int n);                   // the stream runs on the card's first n CUs (0: all); waits for the old stream
+    bool hop_yield = false;                // layer split (g9-server G9_SPLIT_HOP): the in-chunk yield at the hand-off (pf_yield)
     bool card_shared = false;              // another stream runs kernels: no kernel that needs all its blocks resident at once
     // MTP verify for S slots in one pass (qwen4, one card): C tokens a slot (toks [S][C]), S * C <= VMAX columns. Column
     // g C + i is slots[g]'s token i: logits_n() / h_n() of it are forward_n's. Then one commit_col a slot (a of its C
@@ -233,7 +235,7 @@ private:
     void dfl_tap(int il, int nt);
     void dfl_feed(int row, int n, int pos);   // tap rows row .. of the last pass: the current slot's tokens at pos ..
 
-    void pf_yield(bool in_chunk);          // prefill(): yield_fn, with the chunk's live rows set aside
+    void pf_yield(bool in_chunk, bool at_hop = false);   // prefill(): yield_fn, with the chunk's live rows set aside
     DevBuf yb_[5];                         // the rows the other slots' steps use meanwhile
     // Unlike the single-token batched head, tentative rows may be rejected.
     struct VerifyBank { DevBuf gates, qkv, table; };
