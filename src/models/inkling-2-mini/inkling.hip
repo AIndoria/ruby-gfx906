@@ -125,7 +125,7 @@ __device__ __forceinline__ float conv1(const float * __restrict__ x, const float
 // (mw[z] * sc[ids[z]]) * dn[z][i]) by the same thread, then the conv reads it.
 struct ConvP { const float * x; const float * w; float * st; const float * res; float scale;
                const float * dn; const int * ids; const float * mw; const float * sc; int K; };
-template<int Q = 0>
+template<int Q = 0, bool Eight = false>
 __global__ void k_ares_dot(Ptrs st, const float * __restrict__ q, int nquery, int n, float * __restrict__ part, ConvP cv) {
     const int nq = Q ? Q : nquery;
     constexpr int parts = Q ? Q + 1 : 5;
@@ -137,7 +137,7 @@ __global__ void k_ares_dot(Ptrs st, const float * __restrict__ q, int nquery, in
         if (cv.x && s == (int) gridDim.x - 1) {
             if (cv.dn) {
                 float m = 0.0f;
-                for (int z = 0; z < cv.K; ++z) m += (cv.mw[z] * (cv.sc ? cv.sc[cv.ids[z]] : 1.0f)) * cv.dn[(int64_t) z * n + i];
+                for (int z = 0; z < (Eight ? 8 : cv.K); ++z) m += (cv.mw[z] * (cv.sc ? cv.sc[cv.ids[z]] : 1.0f)) * cv.dn[(int64_t) z * n + i];
                 const_cast<float *>(cv.x)[i] = m;
                 __threadfence_block();
             }
@@ -1556,13 +1556,14 @@ __global__ void k_situ(const float * __restrict__ gu, int F, const int * __restr
 // token t = blockIdx.y: out[t] = sum over its slots k, in slot order, of (w[t][k] * sc[ids[t][k]]) * dn[row], row =
 // srow[t][k] (null: t K + k). (Fusing the ffn post conv in here changed the results in the last bits, cause not
 // found; kept separate so the arithmetic stays that of k_conv.)
+template <bool Eight = false>
 __global__ void k_moe_sum(const float * __restrict__ dn, int K, int n, const int * __restrict__ ids, const float * __restrict__ w,
                           const float * __restrict__ sc, const int * __restrict__ srow, float * __restrict__ out) {
     const int i = blockIdx.x * 256 + threadIdx.x, t = blockIdx.y;
     if (i >= n) return;
     ids += t * K; w += t * K;
     float a = 0.0f;
-    for (int z = 0; z < K; ++z) {
+    for (int z = 0; z < (Eight ? 8 : K); ++z) {
         const int64_t row = srow ? srow[t * K + z] : (int64_t) t * K + z;
         a += (w[z] * (sc ? sc[ids[z]] : 1.0f)) * dn[row * n + i];
     }
@@ -1964,7 +1965,10 @@ void Inkling::attn_res(const std::vector<const float *> & states, const float * 
         }
         else flush();
     }
-    if ((nt_ == 1 || bat_) && nq == 1)
+    if (cv.dn && cv.K == 8) {
+        auto * dot = nq == 1 ? k_ares_dot<1, true> : k_ares_dot<0, true>;
+        dot<<<dim3(S, CH, nt_), 256, 0, st_>>>(ps, q, nq, n, ares_.as<float>(), cv);
+    } else if ((nt_ == 1 || bat_) && nq == 1)
         k_ares_dot<1><<<dim3(S, CH, nt_), 256, 0, st_>>>(ps, q, nq, n, ares_.as<float>(), cv);
     else k_ares_dot<0><<<dim3(S, CH, nt_), 256, 0, st_>>>(ps, q, nq, n, ares_.as<float>(), cv);
     if (n == 2304 && (nt_ == 1 || bat_)) {
@@ -2095,7 +2099,8 @@ void Inkling::mvx(const DevMat & W, const float * x, float * out) {
 }
 
 void Inkling::moe_sum(const PendMoe & m) {
-    k_moe_sum<<<dim3(nb(c_.n_embd), 1), 256, 0, st_>>>(m.dn, m.K, c_.n_embd, m.ids, m.w, m.sc, nullptr, m.out);
+    auto * sum = m.K == 8 ? k_moe_sum<true> : k_moe_sum<false>;
+    sum<<<dim3(nb(c_.n_embd), 1), 256, 0, st_>>>(m.dn, m.K, c_.n_embd, m.ids, m.w, m.sc, nullptr, m.out);
 }
 
 void Inkling::flush() {
@@ -2157,7 +2162,8 @@ void Inkling::moe(int blk, const float * x, const void * xq, float * out) {
         }
         k_situ<<<dim3(nb(F), T * K), 256, 0, st_>>>(gu_.as<float>(), F, ids, sgu, c.situ_beta, c.situ_linear_beta, nullptr, (Q8B *) q8h_.p);
         if (!mv_q8_ids(Wdn, ids, T * K, q8h_.p, F / QK8, dn_.as<float>(), E, st_)) throw std::runtime_error("inkling: no grouped kernel for down");
-        k_moe_sum<<<dim3(nb(E), T), 256, 0, st_>>>(dn_.as<float>(), K, E, ids, wts, sdn, nullptr, out);
+        auto * sum = K == 8 ? k_moe_sum<true> : k_moe_sum<false>;
+        sum<<<dim3(nb(E), T), 256, 0, st_>>>(dn_.as<float>(), K, E, ids, wts, sdn, nullptr, out);
         return;
     }
     if (T > 1) {
