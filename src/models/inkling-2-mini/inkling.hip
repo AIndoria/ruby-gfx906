@@ -535,6 +535,36 @@ __global__ void k_mv_f32_multi(MvJobs J, int K) {
     if (threadIdx.x == 0) J.y[i][r] = a;
 }
 
+// A 64 x 64 tile leaves too few blocks on the relative-position projection
+// of a short chunk. One wave now covers eight tokens by sixteen output rows.
+// Each lane keeps both accumulators in ascending K order, including partial tiles.
+__global__ void __launch_bounds__(64) k_gemm_short(const float * W, const float * x, float * out, int K, int N, int T) {
+    __shared__ float xs[8][33], ws[16][33];
+    const int tid = threadIdx.x, r = tid / 8, c = tid % 8;
+    const int t0 = blockIdx.y * 8, n0 = blockIdx.x * 16;
+    float a = 0.0f, b = 0.0f;
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        const int k = tid % 32;
+#pragma unroll
+        for (int u = tid / 32; u < 8; u += 2)
+            xs[u][k] = t0 + u < T ? x[(t0 + u) * K + k0 + k] : 0.0f;
+#pragma unroll
+        for (int u = tid / 32; u < 16; u += 2)
+            ws[u][k] = n0 + u < N ? W[(n0 + u) * K + k0 + k] : 0.0f;
+        __syncthreads();
+#pragma unroll 8
+        for (int i = 0; i < 32; ++i) {
+            a = fmaf(xs[r][i], ws[c][i], a);
+            b = fmaf(xs[r][i], ws[c + 8][i], b);
+        }
+        __syncthreads();
+    }
+    if (t0 + r >= T) return;
+    const int offset = (t0 + r) * N + n0 + c;
+    if (n0 + c < N) out[offset] = a;
+    if (n0 + c + 8 < N) out[offset + 8] = b;
+}
+
 // prefill fp32 projections as a GEMM: y[t][n] = sum_k W[n][k] x[t][k] (W [N][K], x [T][K], y [T][N]); a block a tile of
 // 64 tokens x 64 rows, K in steps of 32 through LDS (both operands k-major), a thread 4 tokens x 4 rows; each sum in k
 // order (one FMA chain). k_mv_f32_blk8 read each weight row once a group of 8 tokens: here once a group of 64.
@@ -2015,6 +2045,10 @@ void Inkling::mvd(const float * W, int K, int N, const float * x, float * out) {
         return;
     }
     if (gm && nt_ >= 32 && K >= 256 && N >= 256) {   // narrow N: too few blocks (router 128, sink 24 slower than blk8)
+        if (nt_ <= 256 && K == 2304 && N == 384) {
+            k_gemm_short<<<dim3(N / 16, (nt_ + 7) / 8), 64, 0, st_>>>(W, x, out, K, N, nt_);
+            return;
+        }
         k_gemm_f32<<<dim3((N + 63) / 64, (nt_ + 63) / 64), 256, 0, st_>>>(W, x, out, K, N, nt_);
         return;
     }
