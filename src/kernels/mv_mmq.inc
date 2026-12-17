@@ -92,13 +92,14 @@ template <> struct Mmq<GGML_TYPE_Q8_0> {
 #undef MD
 
 // items[blockIdx.y] = (e | nr << 16, r0); out row r0 + t (os floats apart), weight row blockIdx.x * 64 + lane
-template <ggml_type T, int NC, int Step = 8>
+template <ggml_type T, int NC, int Step = 8, bool Dense = false>
 __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(G9_MMQ_WPE))) k_mmq_items(const uint8_t * __restrict__ W0,
         size_t mat_bytes, const int2 * __restrict__ items, const block_q8_1 * __restrict__ y, int64_t ys, float * __restrict__ out, int64_t os,
         int N, int nsb, size_t rg_bytes) {
     constexpr int BS = QT<T>::bs, G = g_of(BS), W = G * BS / 4, BPQ = QT<T>::qk / QK8_1, SBQ = G * BPQ;
     static_assert(SBQ == 2 && W * 4 == G * BS, "MMQ: a superblock is 64 weights, whole words");
-    const int2 it = items[blockIdx.y];
+    // Dense tiles cover consecutive tokens of matrix zero. Skip the item buffer.
+    const int2 it = Dense ? make_int2(NC << 16, NC * blockIdx.y) : items[blockIdx.y];
     const int e = it.x & 0xFFFF, nr = it.x >> 16, r0 = it.y;
     if (nr == 0) return;   // a (0, 0) filler item: item lists built on the device, launched with an upper-bound count
     const int lane = threadIdx.x;

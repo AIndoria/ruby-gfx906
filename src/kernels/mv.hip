@@ -891,6 +891,19 @@ static void launch_mmq(const DevMat & W, int nc, const int2 * it, int n, const b
     }
 }
 
+bool mv_mmq_short(const DevMat & W, const void * xq, int n, float * out, hipStream_t s) {
+    const auto & L = W.L;
+    if (L.type != GGML_TYPE_Q8_0 || mv_mmq_cols(W) != 16 || L.N > 3072) return false;
+    // The narrow K/V projections expose only 16 row groups. Split their
+    // token columns again to keep twice as many waves in flight.
+    const int tile = L.N <= 1024 ? 2 : 4;
+    auto kernel = tile == 2 ? k_mmq_items<GGML_TYPE_Q8_0, 2, 2, true> : k_mmq_items<GGML_TYPE_Q8_0, 4, 4, true>;
+    const dim3 grid(L.n_rg, (n + tile - 1) / tile);
+    kernel<<<grid, 64, 0, s>>>(
+        W.d, L.mat_bytes, nullptr, (const block_q8_1 *) xq, L.K / 32, out, L.N, (int) L.N, (int) L.nsb_full, L.rg_bytes);
+    return true;
+}
+
 bool mv_mmq_pairs(const DevMat & W, const int * items, int n, const void * y, int64_t ys, float * out, int64_t os, hipStream_t s) {
     if (n < 1 || mv_mmq_cols(W) != 16) return false;
     const int2 * it = (const int2 *) items;

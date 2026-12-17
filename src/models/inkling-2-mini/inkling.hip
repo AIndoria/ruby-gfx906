@@ -2142,6 +2142,7 @@ bool Inkling::mmq_dense(const DevMat & W, const void * xq, float * out) {
     if (!on || bat_ || nt_ < 8 || t8 > T_) return false;   // decode_batch: the matvec kernels (solo-identical)
     const int nc = mv_mmq_cols(W);
     if (!nc) return false;
+    if (nt_ <= 64 && mv_mmq_short(W, xq, nt_, out, st_)) return true;
     if (nc != dit_nc_) {   // items (matrix 0 | rows << 16, first row) for each chunk size t, rows padded to 8
         dit_sl_ = (T_ + 7) / 8;
         dit_h_.assign((size_t) T_ * dit_sl_ * 2, 0);
