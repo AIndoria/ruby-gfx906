@@ -16,6 +16,7 @@
 #include "gguf_file.h"
 #include "model.h"
 #include "ckpt.h"
+#include "verify_batch.h"
 
 namespace g9 {
 
@@ -95,6 +96,13 @@ public:
     // feed n (1..NMAX) tokens at positions n_past .. n_past + n - 1 WITHOUT committing the recurrent state: logits
     // of every token (logits_n(i), device), the output-normed hidden of every token (h_n(i), device); KV rows are
     // written for all n. Per token the arithmetic is decode()'s, so the logits match decode() bit for bit.
+    bool enable_verify_batch();
+    // A cohort uses one vocabulary and one output projection. Packed logits
+    // are transient until the next proposal or target call.
+    const float *project_drafts(float *hidden, int count);
+    void forward_verify(const VerifyBatch & batch);
+    void commit_verify(const int * keep);
+    void discard_verify() { verify_pending_ = {}; last_n_ = 0; }
     void forward_n(const int32_t * toks, int n);
     void commit(int a);                             // keep the first a tokens of the last forward_n (GDN / conv, n_past)
     const float * logits_n(int i) const { return logits_.as<float>() + (size_t) i * c_.n_vocab; }
@@ -227,8 +235,13 @@ private:
 
     void pf_yield(bool in_chunk);          // prefill(): yield_fn, with the chunk's live rows set aside
     DevBuf yb_[5];                         // the rows the other slots' steps use meanwhile
+    // Unlike the single-token batched head, tentative rows may be rejected.
+    struct VerifyBank { DevBuf gates, qkv, table; };
+    std::vector<VerifyBank> verify_banks_;
+    VerifyBatch verify_pending_;
+    bool q4_project_qkvz(const DevMat *w, int rows);
     void layer_gdn(int il);
-    void layer_gdn_n(int il, int nt, const int * slots = nullptr, int C = 0);   // slots: nt / C of them, C columns each              // forward_n: no state write, saves k / v / gates for commit
+    void layer_gdn_n(int il, int nt, const int * slots = nullptr, int C = 0, const float *projected = nullptr);   // slots: nt / C of them, C columns each              // forward_n: no state write, saves k / v / gates for commit
     void layer_gdn_pf(int il, int nt);             // prefill: the chunk's tokens, state committed
     void layer_attn(int il, const int pos4[4], int nt, int pbase);
     void layer_ffn(int il, int nt = 1);
@@ -377,8 +390,8 @@ private:
     int vc_last_ = 0;
     std::vector<int32_t> vtoks_;
     std::map<std::pair<int, int>, DevBuf> vcl_;   // (slot, first column): its k_gdn_commit table
-    void q4_attn_b(int il, const int * slots, int B);
-    bool q4_attn_dense_b(int il, const int * slots, int B);
+    void q4_attn_b(int il, const int * slots, int B, const int *offsets = nullptr);
+    bool q4_attn_dense_b(int il, const int * slots, int B, const int *offsets = nullptr);
     void q4_attn_col(int il, int col);                           // column col's attention on the current slot (decode()'s launches)
     std::vector<int64_t> ple_bat_;                               // decode_batch: per column its n-gram window (ngram - 1 history + the token)
     int ple_B_ = 0;                                              // > 0: ple_gather reads ple_bat_ (B columns), else ple_all_

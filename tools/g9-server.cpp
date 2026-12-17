@@ -371,6 +371,29 @@ public:
             live_[s].processing.store(false, std::memory_order_relaxed);
             live_[s].n_prompt_cache.store(0, std::memory_order_relaxed);
         }
+        // Opt in only on the tested single-card Qwen4 configuration, at any MTP depth of 2 or more (the shipped --mtp auto
+        // is 4): the shared rounds cap each writer's drafts by the shared rows, the release scheduler keeps the configured
+        // depth for the reader, solo, paired and mixed workloads. Requested but off: the log says why.
+        if (const char *budget = getenv("G9_MTP_BUDGET"); budget && atoi(budget) == 1) {
+            std::string why;
+            auto need = [&](bool ok, const char *what) { if (!ok) why += (why.empty() ? "" : ", ") + std::string(what); };
+            need(sched_, "slot scheduling is off");
+            need(n_slots >= 3 && n_slots <= VerifyBatch::max_slots, "it needs 3 or 4 slots");
+            need(bmax_ >= n_slots, "--batch-max is below the slot count");
+            need(mtp_d_ >= 2, "it needs MTP at depth 2 or more");
+            need(kv_q8, "it needs --kv q8_0");
+            need(!m_->kv_host(), "host KV");
+            need(!m_->has_dflash(), "the DFlash2 drafter");
+            need(!m_->split() && !m_->tsplit() && !m_->rsplit(), "a split over cards");
+            need(!getenv("G9_MTP_BATCH") || atoi(getenv("G9_MTP_BATCH")), "G9_MTP_BATCH=0");
+            if (why.empty() && !m_->can_verify_batch(2, 2)) why = "the model has no batched verify here";
+            need(!getenv("G9_WARMUP") || atoi(getenv("G9_WARMUP")), "G9_WARMUP=0");
+            if (why.empty() && !m_->enable_verify_batch()) why = "the model has no batched verify here";
+            budget_ = why.empty();
+            if (budget_) fprintf(stderr, "g9-server: writer budget on (G9_MTP_BUDGET=1): 3 or 4 writers share %d verify rows, MTP depth %d otherwise\n",
+                                 VerifyBatch::max_rows, mtp_d_);
+            else fprintf(stderr, "g9-server: writer budget requested (G9_MTP_BUDGET=1) but off: %s\n", why.c_str());
+        }
         const int nv = std::max(1, 4 / n_slots);   // checkpoints a slot kept in VRAM (~160 MB each); the rest go to host RAM
         for (int s = 0; s < n_slots; ++s) {        // each slot's state buffers keep their addresses, so a store per slot
             m_->use_slot(s);
@@ -440,6 +463,26 @@ public:
         G9_CK(hipStreamSynchronize(st));
         S_[0].ck->clear();
         m.reset();
+        if (budget_) {
+            // Exercise all packed target widths (4..8) before admitting requests.
+            // The synthetic rows use warmup tokens and never enter a slot's history.
+            const auto begin = clk::now();
+            m.use_slot(1);
+            m.reset();
+            for (int total = 2; total <= 2 * VerifyBatch::max_drafts; ++total) {
+                VerifyBatch batch;
+                const int a = total / 2;
+                batch.add(0, w[0], &w[1], a);
+                batch.add(1, w[4], &w[5], total - a);
+                m.forward_verify(batch);
+                int keep[] = {1, total - a + 1};
+                m.commit_verify(keep);
+            }
+            for (int s = 1; s >= 0; --s) { m.use_slot(s); m.reset(); }
+            G9_CK(hipStreamSynchronize(st));
+            fprintf(stderr, "g9-server: batched verify warm-up %.1f ms\n",
+                    std::chrono::duration<double, std::milli>(clk::now() - begin).count());
+        }
         fprintf(stderr, "g9-server: warm-up prefill %.2f s (G9_WARMUP=0 skips)\n", std::chrono::duration<double>(clk::now() - t0).count());
     }
     ~Engine() {
@@ -490,6 +533,7 @@ public:
     }
 
 private:
+    bool budget_ = false;
     struct Slot {
         std::vector<int32_t> cur;                 // the tokens the slot's state holds (its n_past)
         std::unique_ptr<CheckpointStore> ck;
@@ -978,7 +1022,7 @@ private:
     }
     // after the verify of y, d[0 .. D): how many drafts hold, the next token, the commit. col: verify_batch's first column
     // of the slot (-1: a forward_n)
-    void settle(int s, const std::vector<int32_t> & d, int D, int32_t md0, int ng, int col) {
+    void settle(int s, const std::vector<int32_t> & d, int D, int32_t md0, int ng, int col, int *deferred = nullptr) {
         Slot & S = S_[s];
         GenOut & out = S.job->out;
         SpecCtl & ctl = S.ctl;
@@ -1029,7 +1073,9 @@ private:
         const int acc = a;
         for (int k = 0; k < acc; ++k) if (!emit(S, d[k], L0 + (size_t) k * V)) { a = k; nxt = d[k]; break; }
         if (!S.done) emit(S, nxt, L0 + (size_t) a * V);
-        if (col < 0) m.commit(a + 1); else m.commit_col(s, col, a + 1);
+        if (deferred) *deferred = a + 1;
+        else if (col < 0) m.commit(a + 1);
+        else m.commit_col(s, col, a + 1);
         ctl.seen(md0, md0 >= 0 && (a > 0 ? d[0] : nxt) == md0, ng, acc);
         for (int k = 0; k < a; ++k) ctl.tok(d[k]);
         ctl.tok(nxt);
@@ -1085,6 +1131,147 @@ private:
         }
         m.verify_batch(sl.data(), 2, in.data(), C);
         for (int g = 0; g < 2; ++g) settle(sl[g], d[g], (int) d[g].size(), d[g][0], 0, C * g);
+    }
+
+    struct Proposal {
+        std::array<int32_t, Qwen35::NMAX> drafts{};
+        int depth = 0, ng = 0;
+        int32_t md0 = -1;
+    };
+
+    using Proposals = std::array<Proposal, VerifyBatch::max_slots>;
+    void propose_group(const std::vector<int> &active, Proposals &result) {
+        Qwen35 &m = *m_;
+        constexpr int N = VerifyBatch::max_slots;
+        const int n = (int)active.size(), width = m.h_width(), k = mtp_gap > 0 ? 2 : 1;
+        int vocab[N], look[N]{}, index[N], ids[2*N];
+        int32_t history[N][VerifyBatch::max_drafts], longer[N][VerifyBatch::max_drafts];
+        int lb[N], lc[N]{};
+        bool copied[N]{};
+        float scores[2*N];
+        bool more[N]{};
+        std::array<int,N> limit{};
+        limit.fill(VerifyBatch::max_drafts);
+        static const bool lk_on = !getenv("G9_LOOKUP") || atoi(getenv("G9_LOOKUP")) != 0;
+        for (int i = 0; i < n; ++i) {
+            Slot &s = S_[active[i]];
+            const int size = (int)s.cur.size();
+            look[i] = s.ctl.lookup([&](int j){ return j < size ? s.cur[j] : s.y; },
+                                   size+1, history[i], VerifyBatch::max_drafts);
+            // 2.1.2's long lookup (lk_find: the reply's own text, then the request's numbered lines without their
+            // numbers), as mtp_cycle offers it: only when no short lookup matched, taken below when the head's first draft
+            // agrees and LookupCtl picks it. A lane takes at most the rows it is given.
+            lb[i] = -1;
+            if (lk_on && look[i] == 0 && s.ctl.ngk == 0) {
+                const int len = lk_find(s, size + 1, longer[i], VerifyBatch::max_drafts, lc[i]);
+                if (len > 0 && lc[i] > 0) lb[i] = LookupCtl::bucket(len);
+            }
+            s.lk_run = false;   // a lookup run starts only from mtp_cycle's own cycles
+            more[i] = true;
+            vocab[i] = s.ctl.draft_vocab();
+        }
+        for (int d = 0; d < mtp_d_; ++d) {
+            int count = 0;
+            for (int i = 0; i < n; ++i) {
+                if (!more[i]) continue;
+                Slot &s = S_[active[i]];
+                m.use_slot(active[i]);
+                const int np = (int)s.pt.size();
+                if (d == 0) m.mtp(s.ph, s.pt.data(), np, m.n_past()-np+1, false);
+                else m.mtp(m.hcat() + i*width, &result[i].drafts[d-1], 1, m.n_past()+d, false);
+                G9_CK(hipMemcpyAsync(m.hcat()+i*width, m.mtp_h(), width*sizeof(float), hipMemcpyDeviceToDevice, m.stream()));
+                index[count++] = i;
+            }
+            if (!count) break;
+            // Use contiguous runs to avoid gathering residuals a second time.
+            for (int j = 0, end; j < count; j = end) {
+                const int first = index[j];
+                end = j+1;
+                while (end < count && index[end] == index[end-1]+1 && vocab[index[end]] == vocab[first]) ++end;
+                m.mtp_vocab = vocab[first];
+                const float *lg = m.project_drafts(m.hcat()+first*width, end-j);
+                m.topk_rows(lg, m.mtp_nlog(), end-j, k, ids, scores, m.mtp_nlog());
+                for (int z=j; z<end; ++z) {
+                    const int i=index[z], off=(z-j)*k;
+                    Slot &s=S_[active[i]];
+                    Proposal &p=result[i];
+                    p.drafts[d]=ids[off];
+                    if (!d) {
+                        p.md0=ids[off];
+                        p.ng=s.ctl.take(look[i], history[i], p.md0);
+                        if (p.ng) std::copy_n(history[i],p.ng,p.drafts.begin());
+                        else if (lb[i] >= 0 && longer[i][0] == p.md0 && lkc_.pick(lb[i])) {
+                            p.ng = lc[i]; copied[i] = true;
+                            std::copy_n(longer[i], p.ng, p.drafts.begin());
+                        }
+                    }
+                    p.depth=p.ng ? p.ng : d+1;
+                    more[i]=!p.ng && d+1 < limit[i] && d+1 < s.ctl.mtp_depth() && (k==1 || scores[off]-scores[off+1]>=mtp_gap);
+                }
+            }
+            // Each lane has a pending row and at least one proposal. Reserve
+            // any spare target columns for lanes likely to accept an extra token.
+            if (!d) {
+                limit.fill(1);
+                for (int left = VerifyBatch::max_rows - 2*n; left > 0; --left) {
+                    int best = -1;
+                    float score = -1.f;
+                    for (int i=0; i<n; ++i) {
+                        const auto &ctl = S_[active[i]].ctl;
+                        const int want = result[i].ng ? result[i].ng : more[i] ? ctl.mtp_depth() : 1;
+                        // a long match the head agrees with: the likeliest lane to keep its extra rows
+                        const float rate = copied[i] ? 1.0f : result[i].ng ? ctl.gng : ctl.a0;
+                        if (want > limit[i] && rate / limit[i] > score) {
+                            best = i;
+                            score = rate / limit[i];
+                        }
+                    }
+                    if (best < 0) break;
+                    ++limit[best];
+                }
+                for (int i=0; i<n; ++i) {
+                    auto &p = result[i];
+                    if (p.ng) p.ng = p.depth = std::min(p.ng, limit[i]);
+                    if (limit[i] == 1) more[i] = false;
+                }
+            }
+        }
+    }
+
+    // Every active writer must be eligible. Never select a subset of the batch.
+    bool budget_writers(const std::vector<int> &active, size_t drafting) const {
+        if (!budget_ || in_chunk_ || rd_slot_ >= 0 || active.size() != drafting ||
+            active.size() < 3 || active.size() > VerifyBatch::max_slots) return false;
+        for (int s : active) {
+            const auto &S = S_[s];
+            if (S.job->r.sp.penalties() || S.job->r.grammar || !S.job->r.imgs.empty() || S.keep_pairs || !S.ctl.mtp_first() ||
+                S.pt.empty() || S.cur.size()+1+VerifyBatch::max_drafts >= (size_t)n_ctx_) return false;
+        }
+        return true;
+    }
+
+    void budget_round(const std::vector<int> &active) {
+        auto &m = *m_;
+        stash();
+        for (int s : active)
+            if (S_[s].pt.size() > Qwen35::NMAX) feed_pairs(s, Qwen35::NMAX);
+        VerifyBatch batch;
+        Proposals proposals;
+        propose_group(active, proposals);
+        for (int s : active) {
+            const auto &p = proposals[batch.count];
+            batch.add(s, S_[s].y, p.drafts.data(), p.depth);
+        }
+        m.forward_verify(batch);
+        std::array<int,VerifyBatch::max_slots> keep{};
+        for (int i=0; i<batch.count; ++i) {
+            const auto &l = batch.lanes[i];
+            const auto &p = proposals[i];
+            // Reuse the release token sampler, logprob reporting, stop handling and pending-pair bookkeeping.
+            std::vector<int32_t> d(p.drafts.begin(), p.drafts.begin()+p.depth);
+            settle(l.slot, d, p.depth, p.md0, p.ng, l.first, &keep[i]);
+        }
+        m.commit_verify(keep.data());
     }
 
     // pairs still in the model's h rows to their slot's own buffer: before any model call for another slot
@@ -1256,7 +1443,7 @@ private:
 
     // what the decoding slots act do next, mt of them able to use MTP: one batched plain step, MTP cycles in turn, or (2
     // slots) one MTP cycle together, by the measured tokens a ms of each
-    enum Round { PLAIN, TURNS, PAIR };
+    enum Round { PLAIN, TURNS, PAIR, RAGGED };
     Round next_round(const std::vector<int> & act, const std::vector<int> & mt) {
         if (mt.empty()) return PLAIN;
         if (act.size() == 1) return TURNS;
@@ -1301,9 +1488,14 @@ private:
             const size_t n1 = held();
             if (n1 > n0) mean(pl_ms_[h][B], ms * B / (n1 - n0), ++pl_n_[h][B]);   // a layer split's call runs several steps
         };
-        const Round what = next_round(act, mt);
+        const Round what = budget_writers(act, mt.size()) ? RAGGED : next_round(act, mt);
         sw_.begin();
-        if (what == PLAIN) plain(act);
+        if (what == RAGGED) {
+            run(act, [&] {
+                try { budget_round(act); }
+                catch (...) { m_->discard_verify(); throw; }
+            });
+        } else if (what == PLAIN) plain(act);
         else if (what == PAIR) {
             auto held = [&] { size_t n = 0; for (int s : act) n += S_[s].cur.size(); return n; };
             const bool timed = (int) std::max(S_[act[0]].pt.size(), S_[act[1]].pt.size()) <= Qwen35::NMAX;
@@ -1334,7 +1526,7 @@ private:
             }
             if (!pl.empty()) plain(pl);
         }
-        sw_.end([&] { return "decode round of " + std::to_string(act.size()) + " slots, " + (what == PLAIN ? "plain" : what == PAIR ? "MTP together" : "MTP in turns") +
+        sw_.end([&] { return "decode round of " + std::to_string(act.size()) + " slots, " + (what == PLAIN ? "plain" : what == PAIR ? "MTP together" : what == RAGGED ? "ragged" : "MTP in turns") +
                              ", reader " + (h ? "busy" : "idle"); });
         for (int s : act) if (S_[s].job && S_[s].done) finish(s);
     }
