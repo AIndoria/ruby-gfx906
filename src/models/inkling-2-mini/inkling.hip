@@ -160,13 +160,41 @@ __global__ void k_ares_dot(Ptrs st, const float * __restrict__ q, int nquery, in
     }
 }
 
+// A later pass reads all its Q/K/V/FFN messages from the same immutable
+// previous-pass bank. Batch those reductions across layers before consuming
+// any of the messages. Keep the four wave sums and nine chunks in order.
+struct MsgQueries { const float * q[32]; };
+__global__ void k_bank_dot(Ptrs st, MsgQueries queries, int T, float * __restrict__ part) {
+    __shared__ float sh[5][4];
+    const int z = blockIdx.z, i = blockIdx.y * 256 + threadIdx.x;
+    const int t = z % T, s = blockIdx.x;
+    const float v = st.p[s][t * 2304 + i];
+    const float *q = queries.q[z / T];
+    float a[5];
+    a[0] = v * v;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) a[j + 1] = q[j * 2304 + i] * v;
+    const int w = threadIdx.x >> 6, l = threadIdx.x & 63;
+#pragma unroll
+    for (int j = 0; j < 5; ++j) {
+        asm("" : "+v"(a[j]));   // round each product before the first shuffle, as in k_ares_dot
+        a[j] = wave_sum(a[j]);
+        if (l == 0) sh[j][w] = a[j];
+    }
+    __syncthreads();
+    if (threadIdx.x < 5) {
+        const int j = threadIdx.x;
+        part[((z * gridDim.x + s) * 9 + blockIdx.y) * 5 + j] = sh[j][0] + sh[j][1] + sh[j][2] + sh[j][3];
+    }
+}
+
 // One wave writes 64 columns of a single-query decode. All S x 9 chunk pairs fit
 // in one wave. Lanes 0..S-1 reduce their state's chunks in the reference order,
 // then broadcast the normalized weights to the lanes holding the state values.
-template<int S, bool many = false>
-__global__ void k_mix_wave(Ptrs st, const float * __restrict__ part, float * __restrict__ out) {
+template<int S, bool many = false, bool bank = false>
+__global__ void k_mix_wave(Ptrs st, const float * __restrict__ part, float * __restrict__ out, int T = 1) {
     static_assert(S * 9 <= 64, "one lane per chunk");
-    const int t = blockIdx.y, l = threadIdx.x, i = t * 2304 + blockIdx.x * 64 + l;
+    const int t = blockIdx.y, l = threadIdx.x, i = (bank ? t % T : t) * 2304 + blockIdx.x * 64 + l;
     float state[S];
 #pragma unroll
     for (int j = 0; j < S; ++j) state[j] = st.p[j][i];
@@ -195,7 +223,10 @@ __global__ void k_mix_wave(Ptrs st, const float * __restrict__ part, float * __r
     float r = 0.0f;
 #pragma unroll
     for (int j = 0; j < S; ++j) r += __shfl(wt, j, 64) * state[j];
-    out[i + (many ? blockIdx.z * gridDim.y * 2304 : 0)] = r;
+    if constexpr (bank)
+        out[(t / T * 4 + blockIdx.z) * T * 2304 + i] = r;
+    else
+        out[i + (many ? blockIdx.z * gridDim.y * 2304 : 0)] = r;
 }
 
 // pass 2, blocks over (n, token): each block sums the chunks (rms scale, logits q_j . norm(s) / sqrt(n)), redoes the
@@ -2712,11 +2743,33 @@ void Inkling::run(const float * in, int nt, bool all) {
                 curp_ = pre_h;
                 blocks = pre_blocks;
             }
+            const int count = c.loop_end - c.loop_start;
+            const bool batch = pass > 0 && (nt == 1 || bat_) && E == 2304 && count > 1 &&
+                               count <= 33 && count * nt <= T_ && !bank.empty() && bank.size() <= 4;
             for (int b = c.loop_start; b < c.loop_end; ++b) {
                 if (pass == 0) { layer(vi++, nullptr); continue; }
-                std::vector<const float *> st = bank; st.push_back(last);
-                float * m = msg_.as<float>();   // 4 messages: q, k, v, ffn
-                attn_res(st, V("blk." + std::to_string(b) + ".loop_msg_query.weight"), 4, m);
+                float * m = msg_.as<float>();
+                if (!batch || b == c.loop_start) {
+                    std::vector<const float *> st = bank; st.push_back(last);
+                    // The first call consumes the prior pass's pending convolution once.
+                    attn_res(st, V("blk." + std::to_string(b) + ".loop_msg_query.weight"), 4, m);
+                    if (batch) {
+                        const int S = (int) st.size(), rows = (count - 1) * nt;
+                        Ptrs ps{};
+                        MsgQueries qs{};
+                        for (int j = 0; j < S; ++j) ps.p[j] = st[j];
+                        for (int j = 1; j < count; ++j) qs.q[j - 1] = V("blk." + std::to_string(b + j) + ".loop_msg_query.weight");
+                        k_bank_dot<<<dim3(S, 9, rows), 256, 0, st_>>>(ps, qs, nt, ares_.as<float>());
+                        switch (S) {
+                            case 2: k_mix_wave<2, true, true><<<dim3(36, rows, 4), 64, 0, st_>>>(ps, ares_.as<float>(), m + 4 * TE, nt); break;
+                            case 3: k_mix_wave<3, true, true><<<dim3(36, rows, 4), 64, 0, st_>>>(ps, ares_.as<float>(), m + 4 * TE, nt); break;
+                            case 4: k_mix_wave<4, true, true><<<dim3(36, rows, 4), 64, 0, st_>>>(ps, ares_.as<float>(), m + 4 * TE, nt); break;
+                            case 5: k_mix_wave<5, true, true><<<dim3(36, rows, 4), 64, 0, st_>>>(ps, ares_.as<float>(), m + 4 * TE, nt); break;
+                        }
+                    }
+                } else {
+                    m += (b - c.loop_start) * 4 * TE;
+                }
                 const float * msgs[4] = {m, m + TE, m + 2 * TE, m + 3 * TE};
                 layer(vi++, msgs);
             }
